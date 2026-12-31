@@ -208,6 +208,11 @@ struct CliArgs {
     #[arg(long, default_value_t = 1 << 25)]
     max_tree_size: usize,
 
+    /// Tokens per KV block that the vLLM workers reuse. If set, cache_aware
+    /// ranks prefix matches by full blocks instead of tokens.
+    #[arg(long)]
+    cache_block_size: Option<usize>,
+
     /// Softmax temperature for kv_aware (0 selects the minimum cost).
     #[arg(long, default_value_t = 0.0)]
     router_temperature: f64,
@@ -562,6 +567,7 @@ impl CliArgs {
                 balance_rel_threshold: self.balance_rel_threshold,
                 eviction_interval_secs: self.eviction_interval,
                 max_tree_size: self.max_tree_size,
+                cache_block_size: self.cache_block_size,
             },
             "kv_aware" => PolicyConfig::KvAware {
                 router_temperature: self.router_temperature,
@@ -1311,6 +1317,25 @@ mod tests {
         assert_eq!(set.decode_session_affinity, Some(Soft));
         assert_eq!(set.prefill_session_affinity_ttl_secs, Some(60));
         assert_eq!(set.decode_session_affinity_ttl_secs, Some(90));
+    }
+
+    #[test]
+    fn cache_block_size_reaches_the_cache_aware_policy() {
+        for (extra, expected) in [(&[][..], None), (&["--cache-block-size", "16"], Some(16))] {
+            let base = [
+                "vllm-router",
+                "--worker-urls",
+                "http://worker:8000",
+                "--policy",
+                "cache_aware",
+            ];
+            let args = CliArgs::try_parse_from(base.iter().chain(extra)).unwrap();
+            let config = args.to_router_config(vec![]).unwrap();
+            assert!(matches!(
+                config.policy,
+                PolicyConfig::CacheAware { cache_block_size, .. } if cache_block_size == expected
+            ));
+        }
     }
 
     #[test]

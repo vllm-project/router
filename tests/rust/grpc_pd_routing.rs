@@ -1590,6 +1590,7 @@ async fn check_grpc_deferred_decode(cache_aware: bool, new_worker: bool) {
             balance_rel_threshold: 1.1,
             eviction_interval_secs: 3600,
             max_tree_size: 100_000,
+            cache_block_size: None,
         }
     } else {
         kv_decode_policy()

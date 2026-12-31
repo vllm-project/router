@@ -235,11 +235,28 @@ struct Node {
     text: RwLock<NodeText>,
     /// Per-tenant last access epoch for LRU ordering. Using TenantId (Arc<str>) for cheap cloning.
     tenant_last_access_time: DashMap<TenantId, u64>,
+    /// Tenants with an inserted text that ends at this node. A node without
+    /// children can also be what eviction left of longer texts.
+    entry_ends: parking_lot::RwLock<Vec<TenantId>>,
     /// Parent pointer for upward traversal during timestamp updates
     parent: RwLock<Option<NodeRef>>,
     /// Cached last-accessed tenant for O(1) lookup during prefix match.
     /// Avoids O(shards) DashMap iteration in the common case.
     last_tenant: parking_lot::RwLock<Option<TenantId>>,
+}
+
+impl Node {
+    fn add_entry_end(&self, tenant: &TenantId) {
+        let mut ends = self.entry_ends.write();
+        if !ends.contains(tenant) {
+            ends.push(Arc::clone(tenant));
+        }
+    }
+
+    fn remove_tenant(&self, tenant: &str) {
+        self.tenant_last_access_time.remove(tenant);
+        self.entry_ends.write().retain(|t| t.as_ref() != tenant);
+    }
 }
 
 #[derive(Debug)]
@@ -352,6 +369,7 @@ impl Tree {
                 ),
                 text: RwLock::new(NodeText::empty()),
                 tenant_last_access_time: DashMap::with_shard_amount(ROOT_SHARD_COUNT),
+                entry_ends: parking_lot::RwLock::new(Vec::new()),
                 parent: RwLock::new(None),
                 last_tenant: parking_lot::RwLock::new(None),
             }),
@@ -405,6 +423,7 @@ impl Tree {
                         children: new_children_map(),
                         text: RwLock::new(NodeText::new(remaining.to_string())),
                         tenant_last_access_time: new_tenant_map(),
+                        entry_ends: parking_lot::RwLock::new(vec![Arc::clone(&tenant_id)]),
                         parent: RwLock::new(Some(Arc::clone(&prev))),
                         last_tenant: parking_lot::RwLock::new(Some(Arc::clone(&tenant_id))),
                     });
@@ -446,6 +465,8 @@ impl Tree {
                             children: new_children_map(),
                             parent: RwLock::new(Some(Arc::clone(&prev))),
                             tenant_last_access_time: matched_node.tenant_last_access_time.clone(),
+                            // Existing entries end in or below the second half.
+                            entry_ends: parking_lot::RwLock::new(Vec::new()),
                             last_tenant: parking_lot::RwLock::new(
                                 matched_node.last_tenant.read().clone(),
                             ),
@@ -524,6 +545,7 @@ impl Tree {
         let epoch = get_epoch();
         prev.tenant_last_access_time
             .insert(Arc::clone(&tenant_id), epoch);
+        prev.add_entry_end(&tenant_id);
     }
 
     /// Performs prefix matching and returns detailed result with char counts.
@@ -628,7 +650,7 @@ impl Tree {
 
     #[allow(dead_code)]
     pub fn prefix_match_tenant(&self, text: &str, tenant: &str) -> String {
-        let (matched_chars, curr, tenant_id) = self.prefix_match_tenant_state(text, tenant);
+        let (matched_chars, curr, tenant_id, _) = self.prefix_match_tenant_state(text, tenant);
 
         // Only update timestamp if we found a match for the specified tenant.
         // Update matched node only - ancestor propagation is unnecessary.
@@ -650,11 +672,51 @@ impl Tree {
         self.prefix_match_tenant_state(text, tenant).0
     }
 
-    fn prefix_match_tenant_state(&self, text: &str, tenant: &str) -> (usize, NodeRef, TenantId) {
+    /// Like `prefix_match_tenant_char_count`, and the length of the longest
+    /// entry of this tenant that `text` continues. It is 0 if there is none,
+    /// or if the tenant already has a longer entry below that one.
+    pub(crate) fn prefix_match_tenant_continuation(
+        &self,
+        text: &str,
+        tenant: &str,
+    ) -> (usize, usize) {
+        let (matched_chars, _, tenant_id, last_entry) =
+            self.prefix_match_tenant_state(text, tenant);
+        let continued_chars = last_entry
+            .filter(|(node, _)| !Self::has_longer_entry(node, &tenant_id))
+            .map_or(0, |(_, chars)| chars);
+        (matched_chars, continued_chars)
+    }
+
+    /// Whether an entry of `tenant` ends below `node`. Without eviction every
+    /// path of a tenant leads to one, so this usually stops early.
+    fn has_longer_entry(node: &NodeRef, tenant: &TenantId) -> bool {
+        let mut stack = vec![Arc::clone(node)];
+        while let Some(node) = stack.pop() {
+            for child in node.children.iter() {
+                if child.entry_ends.read().contains(tenant) {
+                    return true;
+                }
+                if child.tenant_last_access_time.contains_key(tenant.as_ref()) {
+                    stack.push(Arc::clone(child.value()));
+                }
+            }
+        }
+        false
+    }
+
+    /// The last element is the deepest node on the path where an entry of
+    /// `tenant` ends before `text` does, with the characters up to there.
+    fn prefix_match_tenant_state(
+        &self,
+        text: &str,
+        tenant: &str,
+    ) -> (usize, NodeRef, TenantId, Option<(NodeRef, usize)>) {
         let tenant_id = intern_tenant(tenant);
         let mut remaining = text;
         let mut matched_chars = 0;
         let mut previous = Arc::clone(&self.root);
+        let mut last_entry = None;
         while !remaining.is_empty() {
             let first_char = remaining.chars().next().unwrap();
             let Some(matched_node) = previous
@@ -680,8 +742,11 @@ impl Tree {
                 break;
             }
             remaining = advance_by_chars(remaining, shared_chars);
+            if !remaining.is_empty() && previous.entry_ends.read().contains(&tenant_id) {
+                last_entry = Some((Arc::clone(&previous), matched_chars));
+            }
         }
-        (matched_chars, previous, tenant_id)
+        (matched_chars, previous, tenant_id, last_entry)
     }
 
     /// Return the list of tenants for which this node is a leaf.
@@ -766,7 +831,7 @@ impl Tree {
                 });
 
             // Remove tenant from node
-            node.tenant_last_access_time.remove(tenant.as_ref());
+            node.remove_tenant(tenant.as_ref());
 
             // Get parent reference outside of the borrow scope
             let parent_opt = node.parent.read().unwrap().clone();
@@ -846,7 +911,7 @@ impl Tree {
         // 2. Start from the leaves and traverse up to the root, removing the tenant from each node
         while let Some(curr) = queue.pop_front() {
             // Remove tenant from node
-            curr.tenant_last_access_time.remove(tenant_id.as_ref());
+            curr.remove_tenant(tenant_id.as_ref());
 
             // Get parent reference outside of the borrow scope
             let parent_opt = curr.parent.read().unwrap().clone();
@@ -1087,6 +1152,58 @@ mod tests {
 
         assert_eq!(matched_text, "");
         assert_eq!(tenant, "empty");
+    }
+
+    #[test]
+    fn continuation_needs_the_end_of_an_entry_without_a_longer_one() {
+        let tree = Tree::new();
+        tree.insert("chat turn1", "a");
+        tree.insert("chat other", "a");
+        // Another tenant's longer entry must not hide the end of a's entry.
+        tree.insert("chat turn1 turn2", "b");
+        let check = |text| tree.prefix_match_tenant_continuation(text, "a");
+        assert_eq!(check("chat turn1 next"), (10, 10));
+        assert_eq!(check("chat turn1"), (10, 0));
+        // Leaves an entry midway, inside a node and at a split.
+        assert_eq!(check("chat turX"), (8, 0));
+        assert_eq!(check("chat new"), (5, 0));
+
+        tree.insert("chat turn1 turn2", "a");
+        assert_eq!(check("chat turn1 next"), (11, 0));
+    }
+
+    #[test]
+    fn eviction_leftovers_neither_create_nor_hide_the_end_of_an_entry() {
+        let tree = Tree::new();
+        tree.insert("shared one", "a");
+        tree.insert("shared two", "a");
+        tree.insert("chat", "b");
+        tree.insert("chat longer one", "b");
+        tree.insert("chat longer two", "b");
+        let check = |text, tenant| tree.prefix_match_tenant_continuation(text, tenant);
+        assert_eq!(check("chat next", "b"), (5, 0));
+        // Leaves "chat" and " longer " for b. No longer entry remains.
+        tree.evict_tenant_by_size(12);
+        assert_eq!(check("chat next", "b"), (5, 4));
+        assert_eq!(check("chat, next", "b"), (4, 4));
+        // Leaves only "shared " for a, which is not an entry.
+        tree.evict_tenant_by_size(7);
+        assert_eq!(check("shared next", "a"), (7, 0));
+
+        // The evicted end of b must not come back when b passes this node
+        // again. The entry of a keeps the node alive.
+        let tree = Tree::new();
+        tree.insert("chat", "b");
+        tree.insert("other", "b");
+        tree.insert("chat", "a");
+        tree.evict_tenant_by_size(4);
+        tree.insert("chat one", "b");
+        tree.insert("chat two", "b");
+        tree.evict_tenant_by_size(4);
+        assert_eq!(
+            tree.prefix_match_tenant_continuation("chat next", "b"),
+            (4, 0)
+        );
     }
 
     #[test]

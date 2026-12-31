@@ -256,20 +256,31 @@ fn epd_requires_encoders_and_tcp_consumer_addresses_in_proxy_mode() {
 
 #[test]
 fn routing_policies_reject_zero_sized_resources() {
-    let cache_aware = |eviction_interval_secs, max_tree_size| PolicyConfig::CacheAware {
-        cache_threshold: 0.0,
-        balance_abs_threshold: 1,
-        balance_rel_threshold: 1.0,
-        eviction_interval_secs,
-        max_tree_size,
-    };
+    let cache_aware =
+        |eviction_interval_secs, max_tree_size, cache_block_size| PolicyConfig::CacheAware {
+            cache_threshold: 0.0,
+            balance_abs_threshold: 1,
+            balance_rel_threshold: 1.0,
+            eviction_interval_secs,
+            max_tree_size,
+            cache_block_size,
+        };
     for (field, invalid, valid) in [
         (
             "eviction_interval_secs",
-            cache_aware(0, 1),
-            cache_aware(1, 1),
+            cache_aware(0, 1, Some(1)),
+            cache_aware(1, 1, Some(1)),
         ),
-        ("max_tree_size", cache_aware(1, 0), cache_aware(1, 1)),
+        (
+            "max_tree_size",
+            cache_aware(1, 0, Some(1)),
+            cache_aware(1, 1, Some(1)),
+        ),
+        (
+            "cache_block_size",
+            cache_aware(1, 1, Some(0)),
+            cache_aware(1, 1, Some(1)),
+        ),
         (
             "virtual_nodes",
             PolicyConfig::ConsistentHash { virtual_nodes: 0 },

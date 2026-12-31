@@ -248,14 +248,15 @@ vllm-router --policy cache_aware \
 | `balance_rel_threshold` | 1.1 | Relative load ratio threshold for load balancing |
 | `eviction_interval_secs` | 30 | Interval for cache eviction |
 | `max_tree_size` | 33,554,432 (`2^25`) | Character budget per worker per model |
+| `cache_block_size` | unset | Tokens per KV block that the workers reuse. Turns on block ranking |
 
 Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyond it between cycles. This character budget is not a memory limit; actual memory usage also includes tree overhead and scales with the number of workers and models.
 
 ### Behavior
 
 1. **Balanced mode** (when load is even):
-   - Find worker with highest prefix match for the request
-   - If match rate > `cache_threshold`: route to that worker (cache hit)
+   - Find the highest prefix match for the request
+   - If its match rate > `cache_threshold`: route to that worker (cache hit). If several workers have the same match, the one with the lowest load gets the request
    - Otherwise: route to worker with lowest load
 
 2. **Imbalanced mode** (when load is skewed):
@@ -263,6 +264,8 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
    - Still updates the tree to maintain cache state
 
 If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
+
+By default, matches are compared by token. [Block ranking](#block-ranking) compares the KV blocks that the workers can reuse.
 
 With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 
@@ -275,6 +278,20 @@ client `Authorization` header is forwarded, or when `--api-key` is configured.
 It does not apply to transparent-proxy or Responses traffic, LoRA, multimodal
 inputs, or prompt modifiers such as `truncate_prompt_tokens`. Affinity is learned
 only after a successful response, including a successful retry.
+
+### Block ranking
+
+By default, a match that is one token longer wins, even if that worker is busier. vLLM reuses only full KV blocks, so such a match often saves no prefill. If you know the block size of the workers, set `--cache-block-size`: 64 by default since vLLM 0.34, 16 before. When the match rate is above `cache_threshold`, the router then chooses in this order:
+
+1. The most matching full blocks
+2. The most tokens of served prompts that this request continues, such as the previous turn of a chat
+3. The lowest load
+
+If no worker matches a full block, workers are still compared by matching tokens.
+
+Chats that start with the same short prompt can then be spread over several workers, and a second turn may miss the cached response of the first. `--session-affinity hard` avoids this if requests carry a session key.
+
+The router does not read the block size from the workers. One value applies to all of them, including prefill and decode workers. A `cache_aware` policy chosen by a worker's `policy` label also uses it if `cache_aware` is the router's own policy. Block ranking needs token IDs. Requests that are matched by text, such as the tool-chat fallback above, are still compared by their text match rate.
 
 ### Best For
 

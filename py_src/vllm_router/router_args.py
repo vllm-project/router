@@ -51,6 +51,7 @@ class RouterArgs:
     balance_rel_threshold: float = 1.5
     eviction_interval_secs: int = 120
     max_tree_size: int = 2**25
+    cache_block_size: Optional[int] = None
     max_payload_size: int = 512 * 1024 * 1024  # 512MB default for large batches
     wasm_middleware: Optional[str] = None
     wasm_middleware_sha256: Optional[str] = None
@@ -492,6 +493,12 @@ class RouterArgs:
             type=int,
             default=RouterArgs.max_tree_size,
             help="Per-worker character budget in each model tree (enforced at cache eviction)",
+        )
+        parser.add_argument(
+            f"--{prefix}cache-block-size",
+            type=int,
+            default=RouterArgs.cache_block_size,
+            help="Tokens per KV block that the vLLM workers reuse. If set, cache-aware routing ranks prefix matches by full blocks instead of tokens",
         )
         parser.add_argument(
             f"--{prefix}max-payload-size",
