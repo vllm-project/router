@@ -9874,7 +9874,7 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         if exact {
             router.program_scheduler =
                 Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
-                    token_count_mode: crate::program_scheduling::TokenCountMode::Exact,
+                    token_count_mode: crate::program_core::TokenCountMode::Exact,
                     exact_text_endpoints: vec!["/v1/chat/completions".into()],
                     ..Default::default()
                 })));

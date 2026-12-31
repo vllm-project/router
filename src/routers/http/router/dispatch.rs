@@ -334,11 +334,7 @@ impl Router {
         );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
-        let encoded = res
-            .headers()
-            .get_all(http::header::CONTENT_ENCODING)
-            .iter()
-            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"));
+        let encoded = header_utils::has_non_identity_content_encoding(res.headers());
         // Preserve an encoded stream verbatim if the worker ignored identity.
         let stages_on = stages_on && !(is_stream && encoded);
         if strip_usage && encoded {
