@@ -408,6 +408,13 @@ impl PdRouterBase {
             // A deferred decode decision is provisional, so its affinity
             // outcome is recorded by the commit, not here.
             if !deferred {
+                if context
+                    .session
+                    .and_then(|s| s.pin(false, decode_policy.name()))
+                    .is_some_and(|pin| pin.is_hard())
+                {
+                    attempt.mark_decode_session_pin();
+                }
                 if let Some(outcome) = selection.decode.affinity_outcome {
                     crate::metrics::RouterMetrics::record_pd_affinity_decision("decode", outcome);
                 }
@@ -5934,6 +5941,7 @@ mod admission_tests {
         context.session = Some(crate::session_affinity::StageSession {
             key,
             pins,
+            parent: None,
             hold: None,
         });
         context
@@ -5990,6 +5998,56 @@ mod admission_tests {
             assert!(
                 scrape.lines().any(|sample| sample == line),
                 "{line}\n{scrape}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_inherits_each_stage_only_when_it_ranks_by_load() {
+        use crate::session_affinity::SessionKeys;
+        let p = pool("p", 2);
+        let d = pool("d", 3);
+        let least = crate::policies::LeastLoadPolicy::new();
+        let rr = RoundRobinPolicy::new();
+        let load: &dyn LoadBalancingPolicy = &least;
+        let round_robin: &dyn LoadBalancingPolicy = &rr;
+        for (pp, dp, expected) in [
+            (load, load, (true, true)),
+            (load, round_robin, (true, false)),
+            (round_robin, load, (false, true)),
+        ] {
+            let pins = stage_pins(true, true);
+            let pick = |keys: &SessionKeys| {
+                let mut ctx = pinned_context(&keys.key, &pins);
+                ctx.session.as_mut().unwrap().parent = keys.parent.as_deref();
+                let pair = select_pair(&Loads::new(), &p, &d, pp, dp, &ctx, true).unwrap();
+                (pair.prefill.worker_index, pair.decode.worker_index)
+            };
+            let parent = SessionKeys {
+                key: "body|parent|".into(),
+                parent: None,
+            };
+            let child = |id: &str| SessionKeys {
+                key: id.into(),
+                parent: Some(parent.key.clone()),
+            };
+            let initial = pick(&parent);
+            let first = pick(&child("body|first|"));
+            assert_eq!((first.0 == initial.0, first.1 == initial.1), expected);
+            // Two pins on the parent's worker now exceed the load guard.
+            let sibling = pick(&child("body|second|"));
+            if expected.0 {
+                assert_ne!(sibling.0, initial.0);
+            }
+            if expected.1 {
+                assert_ne!(sibling.1, initial.1);
+            }
+            assert_eq!(
+                pick(&SessionKeys {
+                    key: "body|first|".into(),
+                    parent: None
+                }),
+                first
             );
         }
     }

@@ -334,7 +334,7 @@ A session is pinned per model. An agent or thread id sent with the session (`X-C
 
 | Request | Placement |
 |---------|-----------|
-| First turn of a session | `--policy` picks the worker, and the pin binds to it |
+| First turn of a session | The pin binds to the worker selected by policy or an eligible [parent hint](#parent-session-hints) |
 | Later turn, `hard` | The pinned worker, whatever its load |
 | Later turn, `soft`, pin below fair share | The pinned worker |
 | Later turn, `soft`, pin at or above fair share | `--policy` places again; the pin moves if that pick leaves the worker |
@@ -344,12 +344,20 @@ A session is pinned per model. An agent or thread id sent with the session (`X-C
 
 A pin expires after `--session-affinity-ttl-secs` without a request (default `7200`). A worker that is removed and registered again is a new worker, so it starts without pins.
 
+### Parent session hints
+
+With `--session-affinity hard --policy least_load`, send a new `X-Session-ID` and the parent's ID in `X-Dynamo-Parent-Session-ID`. For example, after a request with `X-Session-ID: root`, a request with `X-Session-ID: child` and `X-Dynamo-Parent-Session-ID: root` can reuse the parent's worker.
+
+The parent must have a live pin in the same model pool on an eligible worker. At the time of placement that worker may have at most one more active session than the least loaded eligible worker. Each child gets its own idle timeout. Inheriting a pin leaves the parent's expiry unchanged. An existing child pin takes priority.
+
+Only a generic `X-Session-ID` can use this hint. Higher-priority identities, retries and soft pins skip it. Native P/D checks each stage independently, using that stage's policy and pin mode. Program scheduling keeps its own placement.
+
 ### Which policies take the pin
 
 | Policy | With `--session-affinity hard` or `soft` |
 |--------|--------------------------------|
 | `random`, `round_robin`, `power_of_two` | The policy places new sessions |
-| `least_load` | New sessions go to the worker with the fewest live pins |
+| `least_load` | New sessions use the fewest live pins unless a hard pin can inherit a [parent session](#parent-session-hints) |
 | `cache_aware` | Prefix match and load place new sessions. A later turn does not rerank, and its prompt is still recorded on the pinned worker |
 | `kv_aware`, `sticky_least_loaded`, `consistent_hash`, `rendezvous_hash` | The policy keeps its own placement. The router logs a warning and leaves the pin off |
 
@@ -378,7 +386,7 @@ vllm-router --vllm-pd-disaggregation \
 
 - With `--enable-igw`, the same flags cover both routers: `--session-affinity` pins regular models, and P/D models follow the stage rules above.
 - [`--pd-pair`](kv_aware.md) requires `kv_aware` prefill, which does not take the pin. A decode pin moves when the pinned worker is not a peer of the chosen prefill worker.
-- P/D does not retry a failed turn on another worker. The pin stays on a worker that returns errors until that worker is marked unhealthy or leaves. A worker found through `--vllm-discovery-address` is not health-checked by the router, so its pins stay until they expire or it leaves discovery.
+- P/D does not retry a failed turn on another worker. The pin stays on a worker that returns errors until that worker is marked unhealthy or leaves. A worker found through `--vllm-discovery-address` is not health-checked by the router, so its pins stay until they expire or its registration changes. A heartbeat preserves the pin only while the registration is live and its sender, control address and reported parallelism are unchanged.
 - A turn that Program scheduling takes is never pinned.
 - Encoder requests are never pinned.
 - [Prefill bypass](kv_aware.md#prefill-bypass) requires `kv_aware` decode, which keeps its own decode affinity.

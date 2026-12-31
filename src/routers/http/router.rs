@@ -2929,6 +2929,7 @@ impl RouterTrait for Router {
         let keys = self.placement_keys(
             policy.as_ref(),
             pin.is_some(),
+            headers,
             || {
                 resolve_affinity_identity(headers, IdentityFields::from_body(&body))
                     .ok()
@@ -3007,7 +3008,7 @@ impl RouterTrait for Router {
                 workers: &workers,
                 excluded: &[],
                 pin: pin.as_deref(),
-                session: keys.session.as_deref(),
+                session: keys.session.as_ref(),
             },
         };
         let selection = self.place(

@@ -89,6 +89,7 @@ pub struct PinRequest<'a> {
 pub struct StageSession<'a> {
     pub key: &'a str,
     pub pins: &'a StagePins,
+    pub(crate) parent: Option<&'a str>,
     pub(crate) hold: Option<&'a SessionHold>,
 }
 
@@ -235,6 +236,37 @@ pub fn pin_key(source: &str, program_id: &str, model: &str) -> String {
     )
 }
 
+/// A parent lookup is scoped exactly like the child, including its resolved model.
+pub(crate) struct SessionKeys {
+    pub key: String,
+    pub parent: Option<String>,
+}
+
+impl SessionKeys {
+    pub fn new(
+        identity: &crate::request_identity::StableIdentity,
+        model: Option<&str>,
+        headers: Option<&http::HeaderMap>,
+    ) -> Self {
+        let parent = headers
+            .and_then(|h| crate::request_identity::parent_program_id(identity, h))
+            .map(|id| pin_key(identity.source.as_str(), &id, model.unwrap_or("")));
+        Self {
+            key: pin_key_from_identity(identity, model),
+            parent,
+        }
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn single(key: &str) -> Self {
+        Self {
+            key: key.into(),
+            parent: None,
+        }
+    }
+}
+
 /// Pin key for an identity the caller already resolved.
 pub(crate) fn pin_key_from_identity(
     identity: &crate::request_identity::StableIdentity,
@@ -310,6 +342,10 @@ impl SessionAffinity {
         }
     }
 
+    pub(crate) fn is_hard(&self) -> bool {
+        self.mode == Mode::Hard
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.mode != Mode::Off
     }
@@ -371,17 +407,28 @@ impl SessionAffinity {
         first_pick: impl FnOnce(&[String]) -> Option<usize>,
         prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
     ) -> Option<(usize, AffinityOutcome)> {
-        self.select_pin(policy, request, first_pick, prompt)
+        self.select_pin(policy, None, request, first_pick, prompt)
             .map(|(idx, outcome)| (idx, outcome.published()))
     }
 
     pub(crate) fn select_pin<'p>(
         &self,
         policy: &dyn LoadBalancingPolicy,
+        parent: Option<&str>,
         request: PinRequest<'_>,
         first_pick: impl FnOnce(&[String]) -> Option<usize>,
         prompt: impl FnOnce(&Arc<dyn Worker>) -> Option<&'p PreparedCacheSelection>,
     ) -> Option<(usize, RouteResult)> {
+        // A hint never rewrites a retry or a deferred admission. The hard
+        // least_load policy counts one bind, not a returning sticky hit.
+        if request.excluded.is_empty() && request.hold.is_none() && policy.ranks_by_load() {
+            if let Some((key, parent)) = request.key.zip(parent) {
+                if let Some(idx) = self.try_bind_child(key, parent, request.registered) {
+                    request.registered[idx].record_processed_policy_decision(policy.name());
+                    return Some((idx, RouteResult::Bind));
+                }
+            }
+        }
         // P/D candidates report the stage sample. Regular candidates report
         // in-flight load. Fair share reads that same sample, and only in soft
         // mode: hard hits and unkeyed requests do not scan the pool.
@@ -647,6 +694,44 @@ impl SessionAffinity {
         Some((idx, outcome))
     }
 
+    /// Bind only a new child. A live pin or an in-progress first pick always
+    /// wins. Check the load and insert under one lock so siblings cannot all
+    /// inherit from the same stale count. Do not refresh the parent's TTL.
+    fn try_bind_child(
+        &self,
+        key: &str,
+        parent: &str,
+        workers: &[Arc<dyn Worker>],
+    ) -> Option<usize> {
+        if !self.is_hard() {
+            return None;
+        }
+        let mut store = self.store.lock().unwrap();
+        let now = Instant::now();
+        evict_expired(&mut store, self.ttl, now);
+        if store.pins.contains_key(key) || store.binders.contains_key(key) {
+            return None;
+        }
+        let idx = live_pin(&store, parent, workers)?;
+        let count = |worker: &Arc<dyn Worker>| {
+            store
+                .counts
+                .get(&instance(worker.as_ref()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let min = workers
+            .iter()
+            .filter(|w| w.is_healthy() && w.is_available())
+            .map(count)
+            .min()?;
+        if count(&workers[idx]) > min + 1 {
+            return None;
+        }
+        self.store_pin(&mut store, key, &workers[idx], now);
+        Some(idx)
+    }
+
     /// Returns false when `finish_session` already aborted this binder.
     fn insert_pin(
         &self,
@@ -659,6 +744,17 @@ impl SessionAffinity {
         if binder.aborted.load(Ordering::Acquire) {
             return false;
         }
+        self.store_pin(&mut store, key, worker, now);
+        true
+    }
+
+    fn store_pin(
+        &self,
+        store: &mut SessionStore,
+        key: &str,
+        worker: &Arc<dyn Worker>,
+        now: Instant,
+    ) {
         if let Some(previous) = store.pins.get(key).map(|pin| pin.last_access) {
             store
                 .expiry
@@ -682,7 +778,6 @@ impl SessionAffinity {
             .expiry
             .insert((deadline(now, self.ttl), key.to_string()), ());
         store.reindex(key);
-        true
     }
 
     /// A failed first pick must not leave a binder behind: expiry only walks
@@ -887,6 +982,115 @@ mod tests {
             assert!(!keys.is_empty());
             assert!(keys.iter().all(|key| &identity_of(key) == identity));
         }
+    }
+
+    #[test]
+    fn parent_hint_follows_the_resolved_generic_identity_and_model() {
+        use crate::request_identity::{resolve_affinity_identity, IdentityFields};
+        let mut headers = http::HeaderMap::new();
+        let keys = |headers: &http::HeaderMap, model| {
+            let id = resolve_affinity_identity(Some(headers), IdentityFields::default())
+                .unwrap()
+                .unwrap();
+            SessionKeys::new(&id, Some(model), Some(headers))
+        };
+        let parent = "x-dynamo-parent-session-id";
+        headers.insert("x-session-id", "root|a".parse().unwrap());
+        let root = keys(&headers, "m|1");
+        headers.insert(parent, "root|a".parse().unwrap());
+        assert!(keys(&headers, "m|1").parent.is_none());
+        headers.insert("x-session-id", "child".parse().unwrap());
+        assert_eq!(keys(&headers, "m|1").parent.as_ref(), Some(&root.key));
+        assert_ne!(keys(&headers, "m|2").parent.as_ref(), Some(&root.key));
+        headers.insert("session-id", "child".parse().unwrap());
+        assert!(keys(&headers, "m|1").parent.is_none());
+        headers.remove("session-id");
+        headers.insert(parent, "x".repeat(256).parse().unwrap());
+        assert!(keys(&headers, "m|1").parent.is_none());
+    }
+
+    #[test]
+    fn parent_hint_is_a_bind_not_a_sticky_hit_and_never_redirects_a_retry() {
+        let workers = pool(&["http://a", "http://b"]);
+        let policy = crate::policies::LeastLoadPolicy::new();
+        for pin in [SessionAffinity::hard(60), SessionAffinity::soft(60)] {
+            pin.route(Some("root"), &workers, &[], true, |_| Some(0))
+                .unwrap();
+            let pick = |id, excluded: &[String]| {
+                pin.select_pin(
+                    &policy,
+                    Some("root"),
+                    pin_request(id, &workers, excluded),
+                    |_| unreachable!(),
+                    |_| None,
+                )
+                .unwrap()
+            };
+            let (idx, result) = pick("first", &[]);
+            assert_eq!(idx, usize::from(!pin.is_hard()));
+            assert_eq!(result, RouteResult::Bind);
+            assert_eq!(pick("first", &[]), (idx, RouteResult::StickyHit));
+            assert_eq!(pin.finish_session("first"), 1);
+            assert_eq!(pick("retry", &["http://a".into()]).0, 1);
+        }
+    }
+
+    #[test]
+    fn concurrent_children_only_take_one_spare_parent_slot() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://a", "http://b"]);
+        affinity
+            .route(Some("root"), &workers, &[], true, |_| Some(0))
+            .unwrap();
+        let start = std::sync::Barrier::new(2);
+        let bind = |key| {
+            start.wait();
+            affinity.try_bind_child(key, "root", &workers)
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| bind("first"));
+            let second = bind("second");
+            assert_ne!(first.join().unwrap(), second);
+        });
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 2);
+    }
+
+    #[test]
+    fn parent_hint_is_bounded_and_does_not_extend_the_parent_pin() {
+        let affinity = SessionAffinity::hard(7200);
+        let workers = pool(&["http://a", "http://b"]);
+        affinity
+            .route(Some("root"), &workers, &[], true, |_| Some(0))
+            .unwrap();
+        let bound = affinity.store.lock().unwrap().pins["root"].last_access;
+        let child = |id: &str| affinity.try_bind_child(id, "root", &workers);
+        let soft = SessionAffinity::soft(7200);
+        soft.route(Some("root"), &workers, &[], true, |_| Some(0))
+            .unwrap();
+        assert_eq!(soft.try_bind_child("first", "root", &workers), None);
+        assert_eq!(child("first"), Some(0));
+        assert_eq!(child("sibling"), None);
+        assert_eq!(affinity.active_sessions(workers[0].as_ref()), 2);
+        assert_eq!(
+            affinity.store.lock().unwrap().pins["root"].last_access,
+            bound
+        );
+        affinity
+            .route(Some("other"), &workers, &[], true, |_| Some(1))
+            .unwrap();
+        assert_eq!(child("other"), None);
+        workers[0].set_healthy(false);
+        assert_eq!(child("new"), None);
+        workers[0].set_healthy(true);
+        assert_eq!(affinity.finish_session("root"), 1);
+        assert_eq!(child("late"), None);
+        assert_eq!(
+            affinity.route(Some("first"), &workers, &[], true, |_| panic!(
+                "child lost its pin"
+            )),
+            Some((0, AffinityOutcome::StickyHit))
+        );
+        assert_index_matches(&affinity);
     }
 
     #[test]

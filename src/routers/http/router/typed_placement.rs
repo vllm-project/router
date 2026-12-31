@@ -249,6 +249,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         let keys = self.router.placement_keys(
             policy,
             pin.is_some(),
+            self.headers,
             || {
                 self.identity
                     .get_or_init(|| {
@@ -304,7 +305,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 workers: &workers,
                 excluded,
                 pin,
-                session: keys.session.as_deref(),
+                session: keys.session.as_ref(),
             },
         };
         let mut tool_chat = None;

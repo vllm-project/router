@@ -1285,6 +1285,36 @@ impl PdRuntime {
         request
     }
 
+    // Sequential dispatch can outlive a registration. Check the allocation
+    // without a second lookup of the session, which may already have ended.
+    fn check_pinned_decode(
+        &self,
+        attempt: &PdAttempt,
+        worker: &Arc<dyn Worker>,
+    ) -> Option<Response> {
+        if !attempt.has_decode_session_pin() {
+            return None;
+        }
+        let registered = if self.use_discovery {
+            self.live_decode_candidates(DecodePoolSource::Discovery)
+                .iter()
+                .any(|current| Arc::ptr_eq(current, worker))
+        } else {
+            self.pd_router.worker_registry.is_current(worker)
+        };
+        if registered && worker.is_available() {
+            return None;
+        }
+        RouterMetrics::record_pd_error("server_selection");
+        Some(
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Pinned Decode worker is no longer available",
+            )
+                .into_response(),
+        )
+    }
+
     /// Decode candidates as they stand now, from the same source admission used.
     fn live_decode_candidates(&self, source: DecodePoolSource) -> Vec<Arc<dyn Worker>> {
         match source {
@@ -1395,6 +1425,8 @@ impl PdRuntime {
 
     /// The stage pins with this request's key. A request without a key is
     /// placed by policy.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn stage_session<'a>(
         &'a self,
         key: Option<&'a str>,
@@ -1408,7 +1440,12 @@ impl PdRuntime {
         hold: Option<&'a crate::session_affinity::SessionHold>,
     ) -> Option<crate::session_affinity::StageSession<'a>> {
         let pins = self.policy_registry.stage_pins();
-        key.map(|key| crate::session_affinity::StageSession { key, pins, hold })
+        key.map(|key| crate::session_affinity::StageSession {
+            key,
+            pins,
+            parent: None,
+            hold,
+        })
     }
 
     /// Pin key for the stage pins. Resolved only while a pin sits in front of
@@ -5992,6 +6029,192 @@ mod tests {
             assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn finish_session_during_prefill_does_not_recreate_the_decode_pin() {
+        check_session_during_prefill(false).await;
+    }
+
+    #[tokio::test]
+    async fn hard_pin_does_not_dispatch_to_a_removed_decode() {
+        check_session_during_prefill(true).await;
+    }
+
+    async fn check_session_during_prefill(remove: bool) {
+        use crate::config::{RouterConfig, SessionAffinityMode};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route("/health", get(|| async { "ok" }));
+        let p = spawn_test_server(app.clone().route(
+            "/v1/completions",
+            post({
+                let entered = entered.clone();
+                let release = release.clone();
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Json(json!({"kv_transfer_params": {"do_remote_prefill": true}}))
+                }
+            }),
+        ))
+        .await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let d = spawn_test_server(app.route(
+            "/v1/completions",
+            post({
+                let calls = calls.clone();
+                move || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Json(json!({"choices": [{"text": "ok"}]}))
+                }
+            }),
+        ))
+        .await;
+        let config = RouterConfig {
+            mode: pd_mode(),
+            kv_connector: KvConnector::Nixl,
+            decode_session_affinity: Some(SessionAffinityMode::Hard),
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        ctx.policy_registry
+            .set_prefill_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
+        ctx.policy_registry
+            .set_decode_policy(Arc::new(crate::policies::LeastLoadPolicy::new()));
+        let router = VllmPDRouter::new(vec![(p, None)], vec![d.clone()], None, &ctx)
+            .await
+            .unwrap();
+        let worker = router.worker_registry().get_by_url(&d).unwrap();
+        let affinity = &ctx.policy_registry.stage_pins().decode;
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "child".parse().unwrap());
+        let request = router.route_transparent(
+            Some(&headers),
+            "/v1/completions",
+            &Method::POST,
+            json!({"model":"m","prompt":[1,2,3]}),
+        );
+        let finish = async {
+            entered.notified().await;
+            assert_eq!(affinity.active_sessions(worker.as_ref()), 1);
+            if remove {
+                router.remove_decode_server(&d).await.unwrap();
+                assert!(router.worker_registry().get_by_url(&d).is_none());
+            }
+            ctx.policy_registry.finish_session("child");
+            assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
+            release.notify_one();
+        };
+        let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(request, finish)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::Relaxed),
+            usize::from(!remove)
+        );
+        assert_eq!(
+            response.status(),
+            if remove {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            }
+        );
+        assert_eq!(affinity.active_sessions(worker.as_ref()), 0);
+    }
+
+    #[tokio::test]
+    async fn discovery_child_uses_a_live_parent_but_not_a_replacement_registration() {
+        use crate::config::{PolicyConfig, RouterConfig, SessionAffinityMode};
+        let config = RouterConfig {
+            mode: pd_mode(),
+            policy: PolicyConfig::LeastLoad,
+            session_affinity: SessionAffinityMode::Hard,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let mut router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        router.runtime.use_discovery = true;
+        let router = &router.runtime;
+        for (address, role) in [
+            ("p:8001", ServiceType::Prefill),
+            ("other-p:8001", ServiceType::Prefill),
+            ("d:8001", ServiceType::Decode),
+            ("other-d:8001", ServiceType::Decode),
+        ] {
+            router
+                .service_registry
+                .register_service(address.into(), String::new(), role);
+        }
+        let pool = |role: ServiceType| router.native_discovery_candidates(role).unwrap();
+        let admit = async |id: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", id.parse().unwrap());
+            if id != "root" {
+                headers.insert("x-dynamo-parent-session-id", "root".parse().unwrap());
+            }
+            let p = pool(ServiceType::Prefill);
+            let d = pool(ServiceType::Decode);
+            let Admission {
+                selection, attempt, ..
+            } = router
+                .admit_pair(
+                    &p,
+                    &d,
+                    &json!({"model":"m","prompt":"hello"}),
+                    "/v1/completions",
+                    Some(&headers),
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            (
+                p[selection.prefill.worker_index].clone(),
+                d[selection.decode.worker_index].clone(),
+                attempt,
+            )
+        };
+        let (p, d, pending) = admit("root").await;
+        let (cp, cd, _) = admit("child").await;
+        assert!(Arc::ptr_eq(&p, &cp) && Arc::ptr_eq(&d, &cd));
+        let (sp, sd, _) = admit("sibling").await;
+        assert!(!Arc::ptr_eq(&p, &sp) && !Arc::ptr_eq(&d, &sd));
+        // Churn on another registration must not change a live pin.
+        router.service_registry.register_service(
+            sd.url().trim_start_matches("http://").into(),
+            "sibling-control-endpoint".into(),
+            ServiceType::Decode,
+        );
+        assert!(router.check_pinned_decode(&pending, &d).is_none());
+        let address = d.url().trim_start_matches("http://");
+        router.service_registry.register_service(
+            address.into(),
+            "new-control-endpoint".into(),
+            ServiceType::Decode,
+        );
+        let program = router.pd_router.pd_load.admit_bound(p.clone(), d.clone());
+        assert!(router.check_pinned_decode(&program, &d).is_none());
+        assert_eq!(
+            router.check_pinned_decode(&pending, &d).unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (_, latest, _) = admit("late").await;
+        assert!(!Arc::ptr_eq(&d, &latest));
     }
 
     #[tokio::test]

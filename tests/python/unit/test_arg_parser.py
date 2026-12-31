@@ -321,6 +321,28 @@ class TestSessionAffinityArgs:
         field = f"{stage}_session_affinity_ttl_secs"
         with pytest.raises(ValueError, match=field):
             RouterArgs(**{field: ttl})._validate_router_args()
+        with pytest.raises(ValueError, match=field):
+            RouterArgs(enable_igw=True, **{field: ttl})._validate_router_args()
+
+    @pytest.mark.parametrize("stage", ["prefill", "decode"])
+    @pytest.mark.parametrize("ttl", [0, 31_536_001])
+    @pytest.mark.parametrize("igw", [True, False])
+    @pytest.mark.parametrize("mode", ["hard", "soft"])
+    def test_stage_ttl_inherited_from_disabled_global_pin(self, stage, ttl, igw, mode):
+        field = f"{stage}_session_affinity_ttl_secs"
+        args = RouterArgs(
+            vllm_pd_disaggregation=not igw,
+            enable_igw=igw,
+            prefill_urls=[("http://p:8000", None)],
+            decode_urls=["http://d:8000"],
+            session_affinity_ttl_secs=ttl,
+        )
+        args._validate_router_args()
+        setattr(args, f"{stage}_session_affinity", mode)
+        with pytest.raises(ValueError, match=field):
+            args._validate_router_args()
+        setattr(args, field, 30)
+        args._validate_router_args()
 
     def test_stage_mode_reaches_native_config(self):
         # A subprocess times out if losing the option lets the server start.

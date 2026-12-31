@@ -391,6 +391,9 @@ impl PdRuntime {
                     return Ok((status, message).into_response());
                 }
             }
+        } else if let Some(error) = self.check_pinned_decode(&attempt, &decode_worker) {
+            request_metrics.record();
+            return Ok(error);
         }
 
         // Prefill succeeded and consumed the embeddings; the pending EC

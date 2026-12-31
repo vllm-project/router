@@ -271,6 +271,7 @@ pub(super) fn select_stage(
         let retry: &[String] = &[];
         let (picked, outcome) = pin.select_pin(
             policy,
+            context.session.and_then(|s| s.parent),
             PinRequest {
                 key: Some(key),
                 registered: &registered,

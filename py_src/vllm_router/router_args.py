@@ -858,11 +858,16 @@ class RouterArgs:
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")
-        for field in (
-            "prefill_session_affinity_ttl_secs",
-            "decode_session_affinity_ttl_secs",
-        ):
+        for stage in ("prefill", "decode"):
+            field = f"{stage}_session_affinity_ttl_secs"
             ttl = getattr(self, field)
+            if (
+                ttl is None
+                and (self.vllm_pd_disaggregation or self.enable_igw)
+                and getattr(self, f"{stage}_session_affinity") in ("hard", "soft")
+            ):
+                # A stage can inherit an otherwise unused global TTL.
+                ttl = self.session_affinity_ttl_secs
             if ttl is not None and not 1 <= ttl <= 31_536_000:
                 raise ValueError(f"{field} must be between 1 and 31536000")
 

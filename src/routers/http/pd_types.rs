@@ -329,6 +329,7 @@ impl PdLoadManager {
                 draining_decode: false,
                 prefill_worker: None,
                 decode_worker: None,
+                decode_session_pin: false,
                 prefill: true,
                 prefill_tokens,
                 decode: decode_state,
@@ -499,6 +500,7 @@ impl PdLoadManager {
                 draining_decode: false,
                 prefill_worker: local_append.then(|| prefill_worker.clone()),
                 decode_worker: None,
+                decode_session_pin: false,
                 prefill: !local_append,
                 prefill_tokens,
                 decode: DecodeState::Pending,
@@ -532,6 +534,7 @@ struct AttemptState {
     // cannot leave a charge that the attempt has already finished releasing.
     prefill_worker: Option<Arc<dyn Worker>>,
     decode_worker: Option<Arc<dyn Worker>>,
+    decode_session_pin: bool,
     prefill: bool,
     /// Current charge, initially the admission estimate and then the latest report.
     prefill_tokens: Option<u64>,
@@ -839,6 +842,14 @@ impl PdAttempt {
             decode_worker.increment_processed();
             state.decode_worker = Some(decode_worker);
         }
+    }
+
+    pub(super) fn mark_decode_session_pin(&self) {
+        self.0.state.lock().decode_session_pin = true;
+    }
+
+    pub(super) fn has_decode_session_pin(&self) -> bool {
+        self.0.state.lock().decode_session_pin
     }
 
     /// True until the decode stage is charged, i.e. for a deferred commitment.

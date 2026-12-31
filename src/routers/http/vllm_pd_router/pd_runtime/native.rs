@@ -157,9 +157,9 @@ impl PdRuntime {
         let affinity_key = identity.clone().and_then(|identity| {
             PdRuntime::affinity_key_from_identity(decode_policy.as_ref(), identity, request)
         });
-        let session_key = identity
-            .filter(|_| stage_pin)
-            .map(|identity| crate::session_affinity::pin_key_from_identity(&identity, model_id));
+        let keys = identity.filter(|_| stage_pin).map(|identity| {
+            crate::session_affinity::SessionKeys::new(&identity, model_id, headers)
+        });
         // The prepared selection gates deferral; token inputs are retained so
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
@@ -172,7 +172,14 @@ impl PdRuntime {
             decode_cache: decode_cache.as_deref(),
             headers: policy_headers.as_ref(),
             affinity_key: affinity_key.clone(),
-            session: self.stage_session(session_key.as_deref()),
+            session: keys
+                .as_ref()
+                .map(|keys| crate::session_affinity::StageSession {
+                    key: &keys.key,
+                    parent: keys.parent.as_deref(),
+                    pins,
+                    hold: None,
+                }),
             lora_name: request.get(NAMED_LORA_FIELD).and_then(Value::as_str),
             cache_salt,
             prefill_pricing: prefill_prices.as_ref().map(StagePricing::Prepared),
@@ -189,6 +196,9 @@ impl PdRuntime {
             &context,
             defer_decode,
         )?;
+        // Only cache-aware or KV-aware Decode can defer. Neither inherits a
+        // parent by load, so the admission binder needs only the child's key.
+        let session_key = keys.map(|keys| keys.key);
         let session_hold = attempt
             .decode_pending_commit()
             .then(|| {

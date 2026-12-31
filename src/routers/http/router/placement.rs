@@ -10,7 +10,7 @@ use crate::policies::{
 };
 use crate::program_core::binding::ProgramTargetEligibility;
 use crate::request_identity::StableIdentity;
-use crate::session_affinity::{pin_key_from_identity, SessionAffinity};
+use crate::session_affinity::{SessionAffinity, SessionKeys};
 use axum::http::HeaderMap;
 use std::{borrow::Cow, sync::Arc};
 
@@ -30,7 +30,7 @@ impl ProgramTargetEligibility for RegularEligibility {
 
 pub(super) struct PlacementKeys {
     pub kv: Option<AffinityKey>,
-    pub session: Option<String>,
+    pub session: Option<SessionKeys>,
 }
 
 pub(super) enum Destination<'a> {
@@ -42,7 +42,7 @@ pub(super) enum Destination<'a> {
         workers: &'a [Arc<dyn Worker>],
         excluded: &'a [String],
         pin: Option<&'a SessionAffinity>,
-        session: Option<&'a str>,
+        session: Option<&'a SessionKeys>,
     },
 }
 
@@ -164,6 +164,7 @@ impl Router {
         &self,
         policy: &dyn LoadBalancingPolicy,
         use_pin: bool,
+        headers: Option<&HeaderMap>,
         identity: impl FnOnce() -> Option<StableIdentity>,
         routing_model: Option<&str>,
         affinity_model: Option<&str>,
@@ -174,7 +175,7 @@ impl Router {
         let session = identity
             .as_ref()
             .filter(|_| use_pin)
-            .map(|id| pin_key_from_identity(id, routing_model));
+            .map(|id| SessionKeys::new(id, routing_model, headers));
         let kv = identity
             .filter(|_| use_kv)
             .map(|id| AffinityKey::from_identity(id, affinity_model.unwrap_or("default")));

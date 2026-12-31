@@ -648,7 +648,15 @@ impl PdRuntime {
                     }
                 }
             }
-            None => decode_worker,
+            None => {
+                if let Some(error) = self.check_pinned_decode(attempt, &decode_worker) {
+                    attempt.release();
+                    RouterMetrics::record_pd_request(path);
+                    RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+                    return error;
+                }
+                decode_worker
+            }
         };
         let decode_base_url = decode_worker.base_url().to_string();
 

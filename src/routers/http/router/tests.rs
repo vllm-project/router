@@ -7623,6 +7623,53 @@ fn hard_affinity_follows_policy_and_mode() {
 }
 
 #[tokio::test]
+async fn least_load_inherits_a_parent_pin_on_both_http_paths() {
+    let (a, _, server_a) = spawn_chat_worker(StatusCode::OK).await;
+    let (b, _, server_b) = spawn_chat_worker(StatusCode::OK).await;
+    let (router, ctx) = start_router(
+        crate::config::RouterConfig {
+            policy: crate::config::PolicyConfig::LeastLoad,
+            ..hard_round_robin_config()
+        },
+        vec![a.clone(), b.clone()],
+    )
+    .await;
+    let request = chat_request();
+    let path = "/v1/chat/completions";
+    for typed in [true, false] {
+        for (session, expected) in [("parent", [0, 1]), ("child", [0, 2]), ("sibling", [1, 2])] {
+            let mut headers = session_header(session);
+            if session != "parent" {
+                headers.insert("x-dynamo-parent-session-id", "parent".parse().unwrap());
+            }
+            let response = if typed {
+                router
+                    .route_typed_request(Some(&headers), &request, path, None)
+                    .await
+            } else {
+                router
+                    .route_transparent(
+                        Some(&headers),
+                        path,
+                        &Method::POST,
+                        serde_json::to_value(&request).unwrap(),
+                    )
+                    .await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut counts = [pins_on(&router, &ctx, &a), pins_on(&router, &ctx, &b)];
+            counts.sort();
+            assert_eq!(counts, expected);
+        }
+        for session in ["parent", "child", "sibling"] {
+            ctx.policy_registry.finish_session(session);
+        }
+    }
+    server_a.abort();
+    server_b.abort();
+}
+
+#[tokio::test]
 async fn typed_path_keeps_one_session_on_one_worker() {
     let (first_url, first_hits, first_server) = spawn_chat_worker(StatusCode::OK).await;
     let (second_url, second_hits, second_server) = spawn_chat_worker(StatusCode::OK).await;
@@ -7878,9 +7925,14 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
             affinity_key: None,
             cache_read_fallback: None,
         }
-        .select(&workers, None, &[], Some(&affinity), Some(key), |_| {
-            panic!("cache-aware does not use legacy inputs")
-        })
+        .select(
+            &workers,
+            None,
+            &[],
+            Some(&affinity),
+            Some(&crate::session_affinity::SessionKeys::single(key)),
+            |_| panic!("cache-aware does not use legacy inputs"),
+        )
         .unwrap()
         .worker
         .url()

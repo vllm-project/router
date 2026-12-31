@@ -7,7 +7,7 @@ use super::{
     QualifiedKvInput, RequestHeaders, SelectionIdentity,
 };
 use crate::core::Worker;
-use crate::session_affinity::{PinRequest, SessionAffinity, SessionCounts};
+use crate::session_affinity::{PinRequest, SessionAffinity, SessionCounts, SessionKeys};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -72,7 +72,7 @@ impl RegularRequest<'_> {
         eligibility: Option<&[bool]>,
         excluded: &[String],
         pin: Option<&SessionAffinity>,
-        session_key: Option<&str>,
+        session: Option<&SessionKeys>,
         legacy_input: impl FnOnce(LegacyText) -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
@@ -91,10 +91,11 @@ impl RegularRequest<'_> {
                     self.cache_salt,
                 )
             });
-            let (index, _) = affinity.select(
+            let (index, _) = affinity.select_pin(
                 self.policy,
+                session.and_then(|keys| keys.parent.as_deref()),
                 PinRequest {
-                    key: session_key,
+                    key: session.map(|keys| keys.key.as_str()),
                     registered: available,
                     candidates: available,
                     excluded,
@@ -312,11 +313,19 @@ mod tests {
         };
         assert_eq!(pick(None, None).url(), workers[0].url());
         assert_eq!(pick(Some(&pin), None).url(), workers[1].url());
-        assert_eq!(pick(Some(&pin), Some("turn")).url(), workers[1].url());
+        assert_eq!(
+            pick(Some(&pin), Some(&SessionKeys::single("turn"))).url(),
+            workers[1].url()
+        );
         let hit = request
-            .select(&workers, None, &[], Some(&pin), Some("turn"), |_| {
-                panic!("a sticky hit must not materialize either text")
-            })
+            .select(
+                &workers,
+                None,
+                &[],
+                Some(&pin),
+                Some(&SessionKeys::single("turn")),
+                |_| panic!("a sticky hit must not materialize either text"),
+            )
             .unwrap();
         assert_eq!(hit.worker.url(), workers[1].url());
     }
@@ -350,7 +359,7 @@ mod tests {
                     None,
                     excluded,
                     Some(&affinity),
-                    Some("turn"),
+                    Some(&SessionKeys::single("turn")),
                     |_| (None, None),
                 )
                 .unwrap()
@@ -415,9 +424,14 @@ mod tests {
         };
         metrics::with_local_recorder(&recorder, || {
             let pinned = request
-                .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
-                    (None, None)
-                })
+                .select(
+                    &workers,
+                    None,
+                    &[],
+                    Some(&affinity),
+                    Some(&SessionKeys::single("s")),
+                    |_| (None, None),
+                )
                 .unwrap()
                 .worker;
             for _ in 0..5 {
@@ -439,7 +453,7 @@ mod tests {
                     None,
                     &[failed.url().to_string()],
                     Some(&affinity),
-                    Some("s"),
+                    Some(&SessionKeys::single("s")),
                     |_| (None, None),
                 )
                 .unwrap()
@@ -456,9 +470,14 @@ mod tests {
         let affinity = SessionAffinity::soft(7200);
         let request = regular_request(&policy);
         let pinned = request
-            .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
-                (None, None)
-            })
+            .select(
+                &workers,
+                None,
+                &[],
+                Some(&affinity),
+                Some(&SessionKeys::single("s")),
+                |_| (None, None),
+            )
             .unwrap()
             .worker;
         for _ in 0..5 {
@@ -479,7 +498,7 @@ mod tests {
                 None,
                 &[failed.url().to_string()],
                 Some(&affinity),
-                Some("s"),
+                Some(&SessionKeys::single("s")),
                 |_| (None, None),
             )
             .unwrap()
