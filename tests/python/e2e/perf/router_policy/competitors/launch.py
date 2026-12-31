@@ -18,18 +18,24 @@ if TYPE_CHECKING:
 
 def smg_worker_command(run: RouterPolicyStack, i: int, engine: dict) -> list[str]:
     """Use SMG's vLLM gRPC servicer with the shared engine options."""
-    return vllm_serve_cmd(
+    cmd = vllm_serve_cmd(
         "vllm",
         run.case.model,
         host="127.0.0.1",
         port=run.ports["grpc"][i],
         grpc=True,
-        servicer_impl="rust",
-        metrics_host="127.0.0.1",
-        metrics_port=run.ports["http"][i],
+        # SMG 0.19 Rust cannot decode vLLM 0.36 EngineCoreOutputs.
+        servicer_impl="python",
         served_model_name=run.case.served_model_name,
         **engine,
     )
+    return [
+        run.case.python,
+        "-m",
+        "tests.python.e2e.perf.router_policy.competitors.smg_worker",
+        str(run.ports["http"][i]),
+        *cmd[1:],
+    ]
 
 
 def smg_router_command(run: RouterPolicyStack) -> list[str]:
@@ -63,6 +69,9 @@ def smg_router_command(run: RouterPolicyStack) -> list[str]:
         "--max-idle-secs",
         "1800",
         "--priority-scheduler-enabled",
+        # Long AgentX prefills and cold NIXL handoffs can exceed SMG's 3s default.
+        "--worker-wedge-secs",
+        "120",
         "--worker-startup-timeout-secs",
         "180",
     ]
@@ -207,12 +216,11 @@ def verify_workers(run: RouterPolicyStack, *, deadline: float) -> None:
         from smg_grpc_proto.generated import vllm_engine_pb2, vllm_engine_pb2_grpc
 
         for i, port in enumerate(run.ports["grpc"]):
-            with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
-                # SMG exposes /metrics before vLLM finishes compiling kernels.
-                # Use the remaining group startup budget for all engines.
-                grpc.channel_ready_future(channel).result(
-                    timeout=min(60, max(0, deadline - time.monotonic()))
-                )
+            with grpc.insecure_channel(
+                f"127.0.0.1:{port}", options=[("grpc.max_reconnect_backoff_ms", 2000)]
+            ) as channel:
+                # Metrics start before vLLM finishes initializing the engine.
+                ready = grpc.channel_ready_future(channel)
                 health = health_pb2_grpc.HealthStub(channel)
                 while time.monotonic() < deadline:
                     for worker in run.stack:
@@ -220,6 +228,10 @@ def verify_workers(run: RouterPolicyStack, *, deadline: float) -> None:
                             raise RuntimeError(
                                 f"{worker.label} exited during SMG startup"
                             )
+                    try:
+                        ready.result(timeout=1)
+                    except grpc.FutureTimeoutError:
+                        continue
                     status = health.Check(health_pb2.HealthCheckRequest(), timeout=5)
                     if status.status == health_pb2.HealthCheckResponse.SERVING:
                         break

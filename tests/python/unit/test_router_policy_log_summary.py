@@ -1377,18 +1377,19 @@ def test_agentx_publishes_its_own_valid_cell(
     after = run.out / "after/engine0.prom"
     if competitor == "smg":
         before.write_text(
-            'smg_servicer_requests_total{finish_reason="stop"} 2\n'
-            "smg_servicer_prompt_tokens_cached_total 10\n"
-            "smg_servicer_prompt_tokens_total 20\n"
+            'vllm:request_success_total{finished_reason="stop"} 2\n'
+            "vllm:prefix_cache_hits_total 10\n"
+            "vllm:prefix_cache_queries_total 20\n"
+            'vllm:prompt_tokens_by_source_total{source="local_compute"} 10\n'
         )
         after.write_text(
-            'smg_servicer_requests_total{rank="0",finish_reason="stop"} 2\n'
-            'smg_servicer_requests_total{finish_reason="length",rank="0"} 1\n'
-            'smg_servicer_requests_total{finish_reason="abort"} 3\n'
-            'smg_servicer_requests_total{finish_reason="error"} 4\n'
-            'smg_servicer_requests_total{finish_reason="cut"} 5\n'
-            "smg_servicer_prompt_tokens_cached_total 35\n"
-            "smg_servicer_prompt_tokens_total 120\n"
+            'vllm:request_success_total{rank="0",finished_reason="stop"} 2\n'
+            'vllm:request_success_total{finished_reason="length",rank="0"} 1\n'
+            'vllm:request_success_total{finished_reason="abort"} 3\n'
+            'vllm:request_success_total{finished_reason="error"} 4\n'
+            "vllm:prefix_cache_hits_total 35\n"
+            "vllm:prefix_cache_queries_total 120\n"
+            'vllm:prompt_tokens_by_source_total{source="local_compute"} 85\n'
         )
     else:
         before.write_text("# TYPE vllm:request_success counter\n")
@@ -1447,7 +1448,7 @@ def test_agentx_publishes_its_own_valid_cell(
         assert (
             stats["cache_hit_rate"] == stats["prefill"]["prefix_cache_hit_rate"] == 0.25
         )
-        assert stats["prefill"]["new_prompt_tokens"] is None
+        assert stats["prefill"]["new_prompt_tokens"] == 75
     assert stats["throughput_tok_s"] == 3
     assert stats["control_requests"] == (1 if competitor == "dynamo" else 0)
     assert stats["replay_seconds"] == (2 if competitor == "dynamo" else 1)
@@ -1472,8 +1473,8 @@ def test_smg_cache_rate_weights_prefill_tokens_and_excludes_decode(prefill_run):
     for i, (hits, tokens) in enumerate([(10, 100), (90, 300), (500, 500), (500, 500)]):
         for phase, factor in [("before", 0), ("after", 1)]:
             (run.out / phase / f"engine{i}.prom").write_text(
-                f'smg_servicer_prompt_tokens_cached_total{{rank="0"}} {hits * factor}\n'
-                f'smg_servicer_prompt_tokens_total{{rank="0"}} {tokens * factor}\n'
+                f'vllm:prefix_cache_hits_total{{rank="0"}} {hits * factor}\n'
+                f'vllm:prefix_cache_queries_total{{rank="0"}} {tokens * factor}\n'
             )
     assert log_summary._prefill_metrics(run)["prefix_cache_hit_rate"] == 0.25
 

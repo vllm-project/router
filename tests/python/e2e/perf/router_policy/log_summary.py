@@ -38,10 +38,6 @@ PREFILL_COUNTERS = {
     "vllm:prefix_cache_queries_total": "prefix_cache_queries",
     "vllm:prompt_tokens_by_source_total": "new_prompt_tokens",
 }
-SMG_PREFILL_COUNTERS = {
-    "smg_servicer_prompt_tokens_cached_total": "prefix_cache_hits",
-    "smg_servicer_prompt_tokens_total": "prefix_cache_queries",
-}
 
 
 def print_artifacts(
@@ -175,11 +171,7 @@ def sum_metric(path, name, *, before_replay=False, exclude_failed=False):
         match = PROM_SAMPLE.fullmatch(line.strip())
         if not match or match[1] != name:
             continue
-        if name == "smg_servicer_requests_total":
-            labels = dict(PROM_LABEL.findall(match[2] or ""))
-            if labels.get("finish_reason") not in {"stop", "length"}:
-                continue
-        elif exclude_failed and name == "vllm:request_success_total":
+        if exclude_failed and name == "vllm:request_success_total":
             # vLLM Rust counts failed attempts under the success counter too.
             labels = dict(PROM_LABEL.findall(match[2] or ""))
             if labels.get("finished_reason") in {"abort", "error"}:
@@ -196,7 +188,7 @@ def sum_metric(path, name, *, before_replay=False, exclude_failed=False):
     return total
 
 
-def _prefill_counters(path: Path, names: dict[str, str]) -> dict[str, float | None]:
+def _prefill_counters(path: Path) -> dict[str, float | None]:
     """Read token counters, preserving missing or invalid samples as unknown."""
 
     counters: dict[str, float | None] = dict.fromkeys(PREFILL_COUNTERS.values())
@@ -207,9 +199,9 @@ def _prefill_counters(path: Path, names: dict[str, str]) -> dict[str, float | No
     invalid: set[str] = set()
     for line in lines:
         match = PROM_SAMPLE.fullmatch(line.strip())
-        if not match or match[1] not in names:
+        if not match or match[1] not in PREFILL_COUNTERS:
             continue
-        field = names[match[1]]
+        field = PREFILL_COUNTERS[match[1]]
         if field == "new_prompt_tokens":
             labels = dict(PROM_LABEL.findall(match[2] or ""))
             if labels.get("source") != "local_compute":
@@ -233,13 +225,11 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
     """Summarize interval counters for Prefill workers (all workers when merged)."""
 
     worker_count = run.case.prefill_count or run.case.worker_count
-    smg = getattr(run.case, "router", {}).get("competitor") == "smg"
-    names = SMG_PREFILL_COUNTERS if smg else PREFILL_COUNTERS
     workers: list[dict[str, Any]] = []
     unavailable: list[str] = []
     for i in range(worker_count):
-        before = _prefill_counters(run.out / "before" / f"engine{i}.prom", names)
-        after = _prefill_counters(run.out / "after" / f"engine{i}.prom", names)
+        before = _prefill_counters(run.out / "before" / f"engine{i}.prom")
+        after = _prefill_counters(run.out / "after" / f"engine{i}.prom")
         worker: dict[str, Any] = {"worker_index": i}
         for field in PREFILL_COUNTERS.values():
             start, end = before[field], after[field]
@@ -656,12 +646,8 @@ def write_calibration(
     makespan = _makespan_seconds(ok)
     competitor = getattr(case, "router", {}).get("competitor")
     program = getattr(case, "router", {}).get("program_scheduling")
-    exclude_failed = competitor == "dynamo" or bool(program)
-    request_counter = (
-        "smg_servicer_requests_total"
-        if competitor == "smg"
-        else "vllm:request_success_total"
-    )
+    exclude_failed = bool(competitor or program)
+    request_counter = "vllm:request_success_total"
     worker_requests = []
     cache_hits, cache_queries = [], []
     for i in range(case.worker_count):

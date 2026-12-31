@@ -412,7 +412,7 @@ def _start_workers_once(run: RouterPolicyStack, *, deadline: float) -> None:
             )
         if competitor == "smg":
             worker_env.update(
-                SMG_VLLM_SERVICER_IMPL="rust",
+                SMG_VLLM_SERVICER_IMPL="python",
                 SMG_VLLM_SERVICER_WARMUP="off",
             )
         elif competitor == "dynamo":
@@ -933,11 +933,7 @@ raise SystemExit(main(["vllm", *sys.argv[1:]]))
 
         def engines_busy():
             total = 0
-            metric_name = (
-                "smg_servicer_requests_active"
-                if case.router.get("competitor") == "smg"
-                else "vllm:num_requests_running"
-            )
+            metric_name = "vllm:num_requests_running"
             for i in range(case.worker_count):
                 try:
                     txt = httpx.get(

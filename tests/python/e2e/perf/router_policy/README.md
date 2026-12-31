@@ -360,8 +360,11 @@ the dashboard policy label for the selected competitor.
   All three implementations use eager execution and 16-token blocks in both
   layouts. The original Router cases keep their own worker settings.
 
-Both run two waves of eight sessions. SMG uses its vLLM gRPC servicer and
-native generation API. Dynamo attaches sidecars to the usual vLLM Rust workers.
+Both run two waves of eight sessions. SMG uses its Python vLLM gRPC servicer
+and native generation API. The worker exposes vLLM's Prometheus registry
+on loopback. SMG's worker silence threshold is 120 seconds to accommodate
+long prefills and cold NIXL transfers without an extra warmup. Dynamo attaches
+sidecars to the usual vLLM Rust workers.
 The result reports two rates with the same numerator, generated trace tokens.
 `throughput_tok_s` uses the window from the first generation start to the
 last generation response. This includes time spent waiting between waves.
@@ -373,17 +376,14 @@ or unexpected controls leave the control count and full replay rate null.
 Incomplete timing also leaves the full rate null. The generation rate remains
 independent of the control log.
 
-For SMG, `cache_hit_rate` and `prefill.prefix_cache_hit_rate` report the
-fraction of prompt tokens served from the prefix cache. Divide the summed
-`smg_servicer_prompt_tokens_cached_total` deltas by the summed
-`smg_servicer_prompt_tokens_total` deltas across Prefill workers (all workers
-when merged). This differs from vLLM's cache-query counters. SMG does not
-report local compute tokens, so its `new_prompt_tokens` and skew stay null.
+For SMG, `cache_hit_rate` and `prefill.prefix_cache_hit_rate` divide summed
+`vllm:prefix_cache_hits_total` deltas by summed `vllm:prefix_cache_queries_total`
+deltas across prefill workers (all workers when merged).
 
 `worker_requests` measures successful completions at each worker, including
-control traffic and retries that reached the engine. SMG counts only `stop`
-and `length` finishes. Router Program and Dynamo exclude vLLM attempts with `finished_reason`
-set to `abort` or `error`. A missing counter yields null for that worker.
+control traffic and retries that reached the engine. All three AgentX jobs
+exclude attempts with `finished_reason` set to `abort` or `error`. A missing
+counter yields null for that worker.
 
 Each successful cell publishes its own JSON to
 `tests/python/e2e/results/perf/router_policy/`. Compare the series on the

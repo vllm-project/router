@@ -144,7 +144,11 @@ def test_competitors_use_shared_deployment(tmp_path, monkeypatch, layout, prefil
                 }
                 assert ("pd" in config) == bool(prefill)
             elif competitor == "smg":
+                assert cmd[cmd.index("--servicer-impl") + 1] == "python"
+                assert "--metrics-port" not in cmd and "--metrics-host" not in cmd
+                assert cmd[cmd.index("-m") + 2] == str(ports["http"][0])
                 argv = smg_router_command(run)
+                assert argv[argv.index("--worker-wedge-secs") + 1] == "120"
                 assert "--priority-scheduler-enabled" in argv
                 assert "--routing-key-override" in argv
                 assert argv[argv.index("--policy") + 1] == "cache_aware"
