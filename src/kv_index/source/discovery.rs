@@ -19,6 +19,7 @@ use crate::kv_index::EventSubscriberHandle;
 use crate::kv_index::{CacheCapabilities, GroupCapability, RankCapability};
 use crate::kv_index::{IngestionSignal, SourceId};
 
+mod coverage;
 mod lifecycle;
 mod mooncake;
 pub(super) use mooncake::StoreIndexPin;
@@ -212,6 +213,7 @@ pub(crate) struct SourcesUnavailable {
 
 /// Per-worker subscriber state retained for removal-time cleanup.
 struct WorkerSubs {
+    coverage: coverage::IndexCoverage,
     active: Arc<AtomicBool>,
     key: CacheKey,
     source_id: SourceId,
@@ -358,12 +360,6 @@ impl KvIndexSupervisor {
         (supervisor, signals)
     }
 
-    pub(crate) fn has_static_pd_source(&self, worker_url: &str) -> bool {
-        self.static_pd_sources
-            .get(worker_url)
-            .is_some_and(crate::config::PdKvEventSources::is_named_single_rank)
-    }
-
     /// Resolve source-owned feedback to registered URLs, never remote metadata addresses.
     pub fn worker_urls_for_source(&self, source: &SourceId) -> Vec<String> {
         if let Some(observers) = &self.observers {
@@ -404,6 +400,16 @@ impl KvIndexSupervisor {
         }
         self.static_sources = static_sources;
         self
+    }
+
+    pub(crate) fn has_static_pd_source(&self, base: &str) -> bool {
+        self.static_pd_sources.contains_key(base)
+    }
+
+    pub(crate) fn has_named_single_rank_pd_source(&self, base: &str) -> bool {
+        self.static_pd_sources
+            .get(base)
+            .is_some_and(crate::config::PdKvEventSources::is_named_single_rank)
     }
 
     pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {

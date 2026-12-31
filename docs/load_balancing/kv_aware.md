@@ -122,6 +122,10 @@ For gRPC text and chat, Router loads the tokenizer from the model path in the re
 
 These examples use GPU workers with `NixlConnector`. Use the same checkpoint and engine version on both stages. For separate hosts, set `VLLM_NIXL_SIDE_CHANNEL_HOST` to a reachable address on each worker. For NIXL Mamba transfers, set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on both workers. For other connectors, see [Router options](#routing-and-layout).
 
+For native P/D, set `--prefill-policy kv_aware`. With two or more compatible Prefill ranks, Router can automatically choose a less busy rank even when another rank holds the prefix.
+
+For HTTP hotspot avoidance, give Router access to each Prefill worker's `/metrics`. HTTP workers with [static KV events](#static-kv-events) and workers added through `--vllm-discovery-address` or the IGW management API keep normal KV-aware routing.
+
 #### Set worker ports and transfer parameters
 
 Set each stage's ports, then run the [KV event setup](#set-the-event-ports) on Prefill. For HTTP hybrid attention, keep Program scheduling disabled and apply the [plugin setup](#automatic-layout-discovery-for-hybrid-attention) on HTTP Prefill. For [static gRPC Program routing](../program_scheduling/pd-program-scheduling.md#static-grpc-pd), hybrid attention requires NIXL, an explicit `--pd-pair` allowlist and a KV-aware Prefill policy.
@@ -341,13 +345,34 @@ The Router serves Prometheus metrics on a dedicated listener at `http://127.0.0.
 | Metric | What it tells you |
 | --- | --- |
 | `vllm_router_kv_source_last_event_age_seconds{source}` | Time since Router last read a matching live frame from the socket, or since the subscriber started. A rejected live frame still refreshes it. |
+| `vllm_router_kv_index_sources{state}` | Installed worker/rank subscriptions by local index visibility. A `visible` rank has current worker trust, an active binding and a published local generation. All others are `unavailable`. Sampled at installation and before each layout probe. Visibility does not guarantee a hit or include remote pool matches. |
+| `vllm_router_kv_index_ranks{role}` | Installed ranks, including unavailable ones, by `regular`, `prefill` or `decode` role. P/D ranks are `unassigned` until pool reconciliation. Removing a worker drops its contribution to both gauges. |
 | `vllm_router_kv_source_state{source,state}` | Sampled every second for indexed subscriptions. The current state is 1 and the other three are 0. |
 | `vllm_router_kv_batch_rejections_total{reason}` | `invalid_envelope` counts matching live messages with the wrong frame count or an invalid sequence once per receipt. `decode_failed` and `rank_mismatch` track payload decoding errors and wrong ranks. |
 | `vllm_router_kv_events_total{event_type,status}` | Admitted store, remove, and clear events, including replay. An event that rejects a batch is counted once per attempt. For a rejected store, `root_hash_mismatch` means the first block failed the inferred root check. Check the publisher and Router hash settings. Malformed blocks still report `invalid_block`. |
 | `vllm_router_kv_event_warnings_total{kind}` | Alert on duplicate non-device stores, unknown removals, capacity rejections, or stale sequences. A capacity rejection also appears in `kv_events_total` by event type. Do not add the two counts. |
+| `vllm_router_mooncake_last_batch_timestamp_seconds` | Publisher time of the last accepted Mooncake Store batch, converted from Unix milliseconds to seconds. |
+| `vllm_router_mooncake_last_batch_sequence` | Wire sequence number of that batch. Compare it with the publisher's sequence to spot a stalled subscription. |
 | `vllm_router_kv_placement_lookups_total{result}` | Inspect routing outcomes for candidate bindings, including skipped lookups. A shared miss can affect several candidates. |
 | `vllm_router_kv_index_requests_total{result}` | Measure index work. A shared lookup that rules out all candidates counts as one miss. Reusing a memoized result adds no lookup. |
+| `vllm_router_kv_index_errors_total{kind}` | `hash_contract` counts each batch rejected for integer hashes or an inferred root mismatch, including replay attempts. These rejections also appear in `kv_events_total`. |
+| `vllm_router_kv_index_miss_reason_total{reason}` | `hash_mismatch` means the queried rank has an unresolved hash rejection. Other misses report `no_match`. A shared miss counts once per eligible rank here. Memo reuse adds nothing. |
 | `vllm_router_kv_index_request_duration_seconds{op}` | Duration of index lookups and shared prefix probes that fall back to per-rank lookups. |
+
+Use `hash_mismatch` to check the publisher's hash settings. The counter cannot
+tell whether the worker cached a particular prompt. It reports observed event
+rejections only. A new lease, empty replay or store with no hashes leaves
+the diagnostic in place. A successful batch containing a store with hashes
+clears it once any required root check has passed. A replacement binding
+starts without prior evidence. The reason is sampled after lookup and may
+reflect a concurrent recovery.
+
+The Mooncake gauges are process-wide. After accepting a batch with a valid
+timestamp, a subscriber writes both values before another subscriber can
+update either gauge. A scrape that spans an update can still read values
+from two batches. Activity on one subscriber can mask a stall on another.
+Rejected frames and disconnects leave the previous values in place. An idle
+publisher can also leave both values unchanged.
 
 The recovery gauge uses the same numeric source slot as the age gauge.
 A quiet source can remain `exact`. A fresh frame can arrive during repair.

@@ -201,6 +201,27 @@ mod tests {
     }
 
     #[test]
+    fn discovered_prefill_has_no_registry_pressure_hint() {
+        use crate::core::worker::PrefillActivity;
+        let cache = DiscoveredWorkerCache::default();
+        for dp in [1, 2] {
+            let workers = cache
+                .workers(|| vec![registration("p:1", 1)], ServiceType::Prefill, dp)
+                .unwrap();
+            assert_eq!(workers.len(), dp);
+            for p in workers {
+                let load = p.load_state().unwrap();
+                for requests in [0, 8] {
+                    assert_eq!(
+                        load.prefill_activity(requests, std::time::Instant::now()),
+                        PrefillActivity::Other
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn cached_and_fresh_workers_carry_the_same_labels() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
