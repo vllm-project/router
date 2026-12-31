@@ -94,7 +94,10 @@ fn config(port: u16) -> ServiceDiscoveryConfig {
 
 // Discovery uses one configured port for every Pod, so different worker
 // identities must use different IPs, not different ports on the same IP.
-async fn bind_worker_listeners(test: &str, extra_ips: &[&str]) -> Option<(u16, Vec<TcpListener>)> {
+pub(super) async fn bind_worker_listeners(
+    test: &str,
+    extra_ips: &[&str],
+) -> Option<(u16, Vec<TcpListener>)> {
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = first.local_addr().unwrap().port();
     let mut listeners = vec![first];

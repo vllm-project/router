@@ -1,6 +1,57 @@
 use super::*;
 use crate::backend::WorkerPoolKind;
 use crate::program_core::ProgramBindingStrategy;
+use std::collections::HashMap;
+
+pub(crate) const MIXED_PD_DISCOVERY_ERROR: &str = "P/D worker discovery requires a single source. Choose either --service-discovery (Kubernetes) or --vllm-discovery-address (ZMQ).";
+
+pub(crate) fn kubernetes_discovery_pd_mode(config: &RouterConfig) -> ConfigResult<bool> {
+    // IGW attaches the watcher to RouterManager. Its P/D router is internal
+    // and the placeholder mode does not start a discovery source.
+    if config.enable_igw {
+        return Ok(false);
+    }
+
+    let mode = &config.mode;
+    // ZMQ selects from a separate registry, so removing a Pod cannot drain it there.
+    if let RoutingMode::VllmPrefillDecode {
+        discovery_address: Some(_),
+        ..
+    } = mode
+    {
+        return Err(ConfigError::IncompatibleConfig {
+            reason: MIXED_PD_DISCOVERY_ERROR.into(),
+        });
+    }
+    if matches!(mode, RoutingMode::OpenAI { .. }) {
+        return Err(ConfigError::ValidationFailed {
+            reason: "OpenAI mode does not support service discovery".into(),
+        });
+    }
+    Ok(mode.is_pd_mode())
+}
+
+pub(crate) fn validate_discovery_selectors(
+    pd_mode: bool,
+    selector: &HashMap<String, String>,
+    prefill: &HashMap<String, String>,
+    decode: &HashMap<String, String>,
+) -> Result<(), &'static str> {
+    if !pd_mode {
+        return if selector.is_empty() {
+            Err("Regular mode with service discovery requires a non-empty selector")
+        } else {
+            Ok(())
+        };
+    }
+    if prefill.is_empty() && decode.is_empty() {
+        return Err("vLLM PD mode with service discovery requires at least one non-empty selector (prefill or decode)");
+    }
+    if prefill == decode {
+        return Err("--prefill-selector and --decode-selector must differ: identical selectors would exclude every matching Pod from both pools");
+    }
+    Ok(())
+}
 
 impl EpdConfig {
     /// The transport the encoders, and so the whole EPD pool, speak. `None`
@@ -200,7 +251,7 @@ impl ConfigValidator {
         Self::validate_epd(config)?;
 
         if let Some(discovery) = &config.discovery {
-            Self::validate_discovery(discovery, &config.mode)?;
+            Self::validate_discovery(discovery, config)?;
         }
 
         if let Some(metrics) = &config.metrics {
@@ -784,10 +835,12 @@ impl ConfigValidator {
     }
 
     /// Validate service discovery configuration
-    fn validate_discovery(discovery: &DiscoveryConfig, mode: &RoutingMode) -> ConfigResult<()> {
+    fn validate_discovery(discovery: &DiscoveryConfig, config: &RouterConfig) -> ConfigResult<()> {
         if !discovery.enabled {
             return Ok(()); // No validation needed if disabled
         }
+
+        let pd_mode = kubernetes_discovery_pd_mode(config)?;
 
         if discovery.port == 0 {
             return Err(ConfigError::InvalidValue {
@@ -805,32 +858,15 @@ impl ConfigValidator {
             });
         }
 
-        // Validate selectors based on mode
-        match mode {
-            RoutingMode::Regular { .. } => {
-                if discovery.selector.is_empty() {
-                    return Err(ConfigError::ValidationFailed {
-                        reason: "Regular mode with service discovery requires a non-empty selector"
-                            .to_string(),
-                    });
-                }
-            }
-            RoutingMode::VllmPrefillDecode { .. } => {
-                if discovery.prefill_selector.is_empty() && discovery.decode_selector.is_empty() {
-                    return Err(ConfigError::ValidationFailed {
-                        reason: "vLLM PD mode with service discovery requires at least one non-empty selector (prefill or decode)".to_string(),
-                    });
-                }
-            }
-            RoutingMode::OpenAI { .. } => {
-                // OpenAI mode doesn't use service discovery
-                return Err(ConfigError::ValidationFailed {
-                    reason: "OpenAI mode does not support service discovery".to_string(),
-                });
-            }
-        }
-
-        Ok(())
+        validate_discovery_selectors(
+            pd_mode,
+            &discovery.selector,
+            &discovery.prefill_selector,
+            &discovery.decode_selector,
+        )
+        .map_err(|reason| ConfigError::ValidationFailed {
+            reason: reason.into(),
+        })
     }
 
     /// Validate metrics configuration
@@ -2200,6 +2236,116 @@ mod tests {
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn igw_discovery_uses_the_regular_selector_even_with_a_zmq_placeholder() {
+        let mut config = RouterConfig {
+            enable_igw: true,
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:30001".into()),
+            },
+            discovery: Some(DiscoveryConfig {
+                enabled: true,
+                selector: [("app".into(), "vllm".into())].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+
+        let discovery = config.discovery.as_mut().unwrap();
+        discovery.selector.clear();
+        discovery.prefill_selector = [("role".into(), "prefill".into())].into();
+        let err = config.validate().unwrap_err();
+        assert!(err.to_string().contains("non-empty selector"), "{err}");
+    }
+
+    #[test]
+    fn pd_discovery_rejects_concurrent_kubernetes_and_zmq() {
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:30001".into()),
+            },
+            PolicyConfig::Random,
+        );
+        config.discovery = Some(DiscoveryConfig {
+            enabled: true,
+            prefill_selector: [("role".into(), "prefill".into())].into(),
+            decode_selector: [("role".into(), "decode".into())].into(),
+            ..Default::default()
+        });
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("--service-discovery") && err.contains("--vllm-discovery-address"),
+            "{err}"
+        );
+
+        config.discovery.as_mut().unwrap().enabled = false;
+        config.validate().unwrap();
+        config.discovery.as_mut().unwrap().enabled = true;
+        if let RoutingMode::VllmPrefillDecode {
+            discovery_address, ..
+        } = &mut config.mode
+        {
+            *discovery_address = None;
+        }
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn pd_discovery_rejects_identical_selectors_only_when_enabled() {
+        let mut discovery = DiscoveryConfig {
+            enabled: true,
+            prefill_selector: [
+                ("app".into(), "vllm".into()),
+                ("pool".into(), "chat".into()),
+            ]
+            .into(),
+            decode_selector: [
+                ("pool".into(), "chat".into()),
+                ("app".into(), "vllm".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mode = RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        };
+        let pd = RouterConfig::new(mode, PolicyConfig::Random);
+        let validate = |d: &DiscoveryConfig| ConfigValidator::validate_discovery(d, &pd);
+        let err = validate(&discovery).unwrap_err().to_string();
+        assert!(
+            err.contains("--prefill-selector") && err.contains("--decode-selector"),
+            "{err}"
+        );
+        discovery.enabled = false;
+        validate(&discovery).unwrap();
+        discovery.enabled = true;
+        discovery.selector = discovery.prefill_selector.clone();
+        ConfigValidator::validate_discovery(&discovery, &RouterConfig::default()).unwrap();
+
+        discovery.decode_selector.remove("pool");
+        validate(&discovery).unwrap();
+        discovery.decode_selector.clear();
+        validate(&discovery).unwrap();
+        discovery.prefill_selector.clear();
+        assert!(validate(&discovery)
+            .unwrap_err()
+            .to_string()
+            .contains("at least one"));
     }
 
     #[test]
