@@ -101,6 +101,17 @@ pub(super) fn prepare_error_status(error: &PrepareError) -> StatusCode {
     }
 }
 
+/// A client error, so it never counts against a healthy worker.
+fn unsupported_grpc_route(route: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        format!(
+            "gRPC backend currently supports /v1/chat/completions and /v1/completions, not {route}"
+        ),
+    )
+        .into_response()
+}
+
 fn insert_router_stages(headers: &mut HeaderMap, stages: &serde_json::Value) {
     if let Ok(value) = HeaderValue::from_str(&stages.to_string()) {
         headers.insert("x-router-stages", value);
@@ -1613,11 +1624,7 @@ impl Router {
         if matches!(pool, Some(crate::backend::WorkerPoolKind::Grpc))
             && !matches!(route, "/v1/chat/completions" | "/v1/completions")
         {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("gRPC backend currently supports /v1/chat/completions and /v1/completions, not {route}"),
-            )
-                .into_response();
+            return unsupported_grpc_route(route);
         }
 
         let history = self.completion_history.and_then(|plugin| {
@@ -2882,6 +2889,14 @@ impl RouterTrait for Router {
             reject_full_report(self.kv_index_supervisor.is_some(), body.get("vllm_xargs"))
         {
             return response;
+        }
+        // The proxy only speaks HTTP. Sending it to a gRPC worker would fail
+        // and count against a healthy worker.
+        if matches!(
+            crate::backend::classify_worker_urls(&self.get_worker_urls()),
+            Ok(Some(crate::backend::WorkerPoolKind::Grpc))
+        ) {
+            return unsupported_grpc_route(path);
         }
         debug!("Transparent proxy: routing {} {} to backend", method, path);
         let start = Instant::now();

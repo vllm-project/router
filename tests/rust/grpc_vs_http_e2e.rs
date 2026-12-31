@@ -678,6 +678,45 @@ async fn grpc_completions_reply_carries_token_ids_when_requested() {
     assert_eq!(json["choices"][0]["text"], "hello from worker");
 }
 
+/// `/v1/responses` and unmatched paths use the transparent proxy, which only
+/// speaks HTTP. They must not cost a healthy gRPC worker its availability.
+#[tokio::test]
+async fn grpc_pool_rejects_proxied_routes_without_blaming_the_worker() {
+    let grpc = MockVllmRsServer::spawn().await;
+    let mut config = test_config(vec![grpc.grpc_url.clone()]);
+    config.disable_circuit_breaker = false;
+    config.circuit_breaker.failure_threshold = 1;
+    let ctx = create_test_context(config.clone());
+    let router = Router::new(vec![grpc.grpc_url.clone()], &ctx)
+        .await
+        .unwrap();
+    router.pin_test_token_ids(vec![1, 2, 3]);
+    let worker = ctx.worker_registry.get_by_url(&grpc.grpc_url).unwrap();
+    let app = create_test_app(Arc::new(router), reqwest::Client::new(), &config);
+
+    for (method, path, body) in [
+        ("POST", "/v1/responses", r#"{"model":"m","input":"hi"}"#),
+        ("POST", "/v1/no-such-route", "{}"),
+        ("GET", "/favicon.ico", ""),
+    ] {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 400, "{method} {path}");
+        let message = body_text(response).await;
+        assert!(message.contains(path), "{message}");
+        assert!(worker.is_available(), "{method} {path} opened the circuit");
+    }
+    assert!(grpc.captured().is_empty());
+
+    let response = post_completion(app, json!({"model": "m", "prompt": [1, 2, 3]})).await;
+    assert_eq!(response.status(), 200);
+}
+
 #[tokio::test]
 async fn grpc_completions_rejects_unsupported_requests() {
     let (grpc, app) = completion_app(MockVllmRs::default()).await;
