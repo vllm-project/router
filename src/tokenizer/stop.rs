@@ -533,18 +533,35 @@ mod tests {
 
     #[test]
     fn test_flush_after_partial() {
-        let tokenizer = Arc::new(MockTokenizer::new());
-        let config = StopSequenceConfig::default().with_stop_sequence("NEVER_MATCH");
-        let mut decoder = StopSequenceDecoder::new(tokenizer, config, false);
+        let mut decoder = StopSequenceDecoderBuilder::new(piece_tokenizer(&["before 结"]))
+            .visible_stop_sequence("结束")
+            .build();
+        assert_eq!(
+            decoder.process_token(0).unwrap(),
+            SequenceDecoderOutput::Text("before ".into())
+        );
+        assert_eq!(decoder.flush(), SequenceDecoderOutput::Text("结".into()));
+        assert_eq!(decoder.flush(), SequenceDecoderOutput::Text(String::new()));
+    }
 
-        // Process a token
-        decoder.process_token(1).unwrap(); // "Hello"
-
-        // Flush should return any remaining text in jail
-        let result = decoder.flush();
-
-        // After processing, flush should work
-        assert!(matches!(result, SequenceDecoderOutput::Text(_)));
+    #[test]
+    fn stop_tokens_release_a_held_prefix_exactly_once() {
+        for (id, expected) in [(1, "ST"), (2, "ST!")] {
+            let mut decoder = StopSequenceDecoderBuilder::new(piece_tokenizer(&["ST", ".", "!"]))
+                .stop_sequence("STOP")
+                .stop_token(1)
+                .visible_stop_token(2)
+                .build();
+            assert_eq!(
+                decoder.process_tokens(&[0, id, 0]).unwrap(),
+                [
+                    SequenceDecoderOutput::Held,
+                    SequenceDecoderOutput::StoppedWithText(expected.into()),
+                    SequenceDecoderOutput::Stopped,
+                ]
+            );
+            assert_eq!(decoder.flush(), SequenceDecoderOutput::Text(String::new()));
+        }
     }
 
     #[test]

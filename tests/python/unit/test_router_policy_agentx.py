@@ -52,6 +52,7 @@ def replay_dependencies(tmp_path, monkeypatch):
         "pd_merge_kv_aware_affinity",
         "pd_disagg_cache_aware",
         "pd_disagg_kv_aware",
+        "pd_disagg_kv_aware_bypass_baseline",
         "pd_disagg_kv_aware_bypass",
     )
 )
@@ -115,7 +116,7 @@ def test_pd_bypass_matches_kv_replay_except_for_bypass_flags(replay_dependencies
             SimpleNamespace(case=case, ports=ports)
         )
 
-    off, off_cmd = load("pd_disagg_kv_aware")
+    off, off_cmd = load("pd_disagg_kv_aware_bypass_baseline")
     on, on_cmd = load("pd_disagg_kv_aware_bypass")
     for field in ("runtime", "workers", "benchmark_params"):
         assert on[field] == off[field]
@@ -443,6 +444,7 @@ def worker_startup(worker_case, tmp_path, monkeypatch):
 
 def test_worker_startup_launches_all_gpus_before_waiting(worker_startup, monkeypatch):
     run, processes, health_checks = worker_startup
+    monkeypatch.delenv("MIMALLOC_ALLOW_THP", raising=False)
     monkeypatch.setenv("UCX_TLS", "tcp,self")
     handshake_ports = run.ports["handshake"]
     assert len(set(handshake_ports)) == run.case.worker_count
@@ -456,6 +458,7 @@ def test_worker_startup_launches_all_gpus_before_waiting(worker_startup, monkeyp
     ]
     assert [proc.env["CUDA_VISIBLE_DEVICES"] for proc in processes] == run.gpus
     assert all(proc.env["UCX_TLS"] == "tcp,self" for proc in processes)
+    assert all(proc.env["MIMALLOC_ALLOW_THP"] == "0" for proc in processes)
     assert all(proc.poll() is None for proc in processes)
 
 

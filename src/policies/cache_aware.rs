@@ -100,6 +100,18 @@ pub struct PreparedCacheSelection {
     pub(crate) prompt_tokens: Option<usize>,
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
+    text_fallback: bool,
+}
+
+pub(crate) struct ToolChatPrefix {
+    tree: Arc<Tree>,
+    key: Arc<str>,
+}
+
+impl ToolChatPrefix {
+    pub(crate) fn record(self, worker_url: &str) {
+        self.tree.insert(&self.key, worker_url);
+    }
 }
 
 impl PreparedCacheSelection {
@@ -356,6 +368,54 @@ impl CacheAwarePolicy {
         self.select_prepared(workers, prepared.as_ref(), stage, false)
     }
 
+    pub(crate) fn select_worker_with_tool_chat_prefix(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        key: &str,
+        model_id: Option<&str>,
+    ) -> Option<usize> {
+        let healthy = get_healthy_worker_indices(workers);
+        let first = workers.get(*healthy.first()?)?;
+        let tree = self.tree_for_model(model_id.unwrap_or_else(|| first.model_id()));
+        let input = key.chars().count();
+        let candidates = healthy
+            .into_iter()
+            .map(|index| {
+                let url = workers[index].url();
+                let hit = tree.prefix_match_tenant_char_count(key, url);
+                let rate = cache_routing::match_rate(key, hit, input);
+                // The HTTP outcome records the prefix after a successful response.
+                (url.to_owned(), (Vec::new(), f64::from(rate)))
+            })
+            .collect();
+        let prepared = PreparedCacheSelection {
+            prompt_tokens: None,
+            tree,
+            candidates,
+            text_fallback: true,
+        };
+        self.select_prepared(workers, Some(&prepared), "regular", false)
+    }
+
+    pub(crate) fn tool_chat_prefix(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        key: Arc<str>,
+        model_id: Option<&str>,
+    ) -> Option<ToolChatPrefix> {
+        let model = match model_id {
+            Some(model) => model,
+            None => workers
+                .iter()
+                .find(|worker| worker.is_available())?
+                .model_id(),
+        };
+        Some(ToolChatPrefix {
+            tree: self.tree_for_model(model),
+            key,
+        })
+    }
+
     /// Record a prompt on a worker that was chosen without a cache decision,
     /// such as a session pin. Inserts the keys `select_prepared` would insert.
     pub fn record_prompt(
@@ -391,7 +451,7 @@ impl CacheAwarePolicy {
         let first = workers.get(*healthy.first()?)?;
         // PD workers may have no model label. Request model/adapter names must
         // still isolate their cache history even when every label is unknown.
-        let model = normalize_model_key(model_id.unwrap_or_else(|| first.model_id())).to_owned();
+        let tree = self.tree_for_model(model_id.unwrap_or_else(|| first.model_id()));
         // Keep cache identities in the keys so all scopes share the model's
         // per-worker eviction budget instead of allocating a tree per salt.
         let scope_prefix = if lora_name.is_some() || cache_salt.is_some() {
@@ -401,11 +461,6 @@ impl CacheAwarePolicy {
         } else {
             String::new()
         };
-        let tree = self
-            .trees
-            .entry(model)
-            .or_insert_with(|| Arc::new(Tree::new()))
-            .clone();
         // Token arrays and DP ranks commonly share prompts. Encode each
         // distinct prompt once rather than allocating eight bytes per token
         // for every candidate.
@@ -456,7 +511,15 @@ impl CacheAwarePolicy {
             tree,
             candidates,
             prompt_tokens: prompt_tokens.filter(|_| homogeneous),
+            text_fallback: false,
         })
+    }
+
+    fn tree_for_model(&self, model_id: &str) -> Arc<Tree> {
+        self.trees
+            .entry(normalize_model_key(model_id).to_owned())
+            .or_insert_with(|| Arc::new(Tree::new()))
+            .clone()
     }
 
     pub(crate) fn select_prepared(
@@ -598,12 +661,12 @@ impl CacheAwarePolicy {
             index: candidates[position],
             worker: workers[candidates[position]].as_ref(),
         });
-        decision.outcome = Some(if imbalanced {
-            "load_imbalance"
-        } else if use_prefix {
-            "prefix_hit"
-        } else {
-            "prefix_miss"
+        decision.outcome = Some(match (imbalanced, use_prefix, prepared.text_fallback) {
+            (true, _, _) => "load_imbalance",
+            (false, true, true) => "text_prefix_hit",
+            (false, false, true) => "text_prefix_miss",
+            (false, true, false) => "prefix_hit",
+            (false, false, false) => "prefix_miss",
         });
         decision.cache_update = Some(PreparedCacheUpdate {
             tree: prepared.tree.as_ref(),

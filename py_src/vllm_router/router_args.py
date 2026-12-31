@@ -138,6 +138,8 @@ class RouterArgs:
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
     pd_pressure_config: Optional[str] = None
+    # JSON encoder orchestration. Appended so existing positional slots stay put.
+    epd_config: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -199,6 +201,15 @@ class RouterArgs:
             help=(
                 "JSON object overriding Program-level scheduling defaults (requires the enable flag). "
                 'For compatible byte-estimated counts, use {"token_count_mode":"estimated"}; HTTP text tokenization is opt-in'
+            ),
+        )
+        parser.add_argument(
+            f"--{prefix}epd-config",
+            type=str,
+            default=None,
+            help=(
+                "JSON encoder orchestration for E+PD or E/P/D routing. "
+                "Rust gRPC EPD with Prompt.Media needs vLLM 0.36.0 or later."
             ),
         )
 
@@ -317,10 +328,12 @@ class RouterArgs:
             f"--{prefix}session-affinity",
             type=str,
             default=RouterArgs.session_affinity,
-            choices=["off", "hard"],
+            choices=["off", "hard", "soft"],
             help="Pin a session to the worker that served it. 'off' leaves "
             "current launch lines unchanged. 'hard' never moves a pin because "
-            "of load. kv_aware, sticky_least_loaded, consistent_hash, and "
+            "of load. 'soft' keeps the pin while its load is below "
+            "ceil((sum(load)+1)/n) and otherwise places again with --policy. "
+            "kv_aware, sticky_least_loaded, consistent_hash, and "
             "rendezvous_hash keep their own placement. In P/D it sets both the "
             "prefill and the decode pin; a stage flag overrides one stage.",
         )
@@ -328,14 +341,14 @@ class RouterArgs:
             f"--{prefix}session-affinity-ttl-secs",
             type=int,
             default=RouterArgs.session_affinity_ttl_secs,
-            help="Idle seconds before a hard session pin is forgotten (1-31536000).",
+            help="Idle seconds before a hard or soft session pin is forgotten (1-31536000).",
         )
         for stage in ("prefill", "decode"):
             parser.add_argument(
                 f"--{prefix}{stage}-session-affinity",
                 type=str,
                 default=None,
-                choices=["off", "hard"],
+                choices=["off", "hard", "soft"],
                 help=f"P/D {stage} session pin. Unset inherits --session-affinity. "
                 "Ignored with a warning without --vllm-pd-disaggregation or --enable-igw.",
             )
@@ -849,7 +862,7 @@ class RouterArgs:
             raise ValueError(
                 "kv_aware_session_affinity_ttl_secs must be between 1 and 31536000"
             )
-        if self.session_affinity == "hard" and not (
+        if self.session_affinity in ("hard", "soft") and not (
             1 <= self.session_affinity_ttl_secs <= 31_536_000
         ):
             raise ValueError("session_affinity_ttl_secs must be between 1 and 31536000")

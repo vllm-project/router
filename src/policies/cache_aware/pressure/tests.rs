@@ -1,3 +1,5 @@
+#![cfg(all(feature = "cpu", feature = "ready"))]
+
 use super::{pressure_candidates, DecodeFitRequest};
 use crate::config::StagePressureConfig;
 use crate::engine_pressure::{
