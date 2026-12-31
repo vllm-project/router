@@ -26,6 +26,7 @@ def cluster(monkeypatch, tmp_path):
         bad=None,
         allocation_gpus=8,
         listener_owned=True,
+        vllm_version="0.36.0",
     )
     monkeypatch.setenv("SLURM_JOB_NODELIST", "node-[a,b]")
     monkeypatch.setenv("KV_AWARE_SLURM_IMAGE", "/shared/ci.sqsh")
@@ -51,7 +52,7 @@ def cluster(monkeypatch, tmp_path):
                     "protocol": "http",
                     "gpu_count": state.allocation_gpus,
                     "listener_owned": state.listener_owned,
-                    "vllm_version": "0.30.0",
+                    "vllm_version": state.vllm_version,
                 }
                 (tmp_path / f"{self.role}-ready.json").write_text(json.dumps(ready))
 
@@ -114,11 +115,13 @@ def test_wrong_node_allocation_fails_before_launch(cluster, nodes):
     assert not state.steps
 
 
-@pytest.mark.parametrize("bad_readiness", ["gpu_count", "listener"])
+@pytest.mark.parametrize("bad_readiness", ["gpu_count", "listener", "version"])
 def test_invalid_worker_readiness_fails_and_cleans_up(cluster, bad_readiness):
     state, case, directory = cluster
     if bad_readiness == "gpu_count":
         state.allocation_gpus = 4
+    elif bad_readiness == "version":
+        state.vllm_version = "0.30.0"
     else:
         state.listener_owned = False
     with pytest.raises(RuntimeError, match="allocation|readiness"):
