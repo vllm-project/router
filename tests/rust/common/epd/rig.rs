@@ -196,7 +196,8 @@ pub struct Options {
 /// creates the cleanup guard), two encoders, the consumer and Decode.
 pub struct Rig {
     pub router: Arc<dyn RouterTrait>,
-    _context: Arc<AppContext>,
+    context: Arc<AppContext>,
+    path: Path,
     pub e0: Mock,
     pub e1: Mock,
     /// The EC consumer: PD on `CombinedPd`, else P.
@@ -292,7 +293,8 @@ impl Rig {
             Arc::from(RouterFactory::create_router(&context).await.unwrap());
         let rig = Self {
             router,
-            _context: context,
+            context,
+            path,
             e0,
             e1,
             consumer,
@@ -362,6 +364,57 @@ impl Rig {
                 .route_transparent(None, CHAT_ROUTE, &Method::POST, body)
                 .await
         })
+    }
+
+    /// The router's count of the requests in flight on `mock`'s worker
+    /// (`Worker::load`). Split paths only: with the rig's policy, the regular
+    /// router keeps no such count, so on `CombinedPd` it is always 0.
+    fn load(&self, mock: &Mock) -> usize {
+        assert_ne!(
+            self.path,
+            Path::CombinedPd,
+            "[rig assumption] the regular router keeps no count of the requests on a worker"
+        );
+        let worker = self.context.worker_registry.get_by_url(mock.url());
+        worker
+            .unwrap_or_else(|| {
+                panic!(
+                    "[rig assumption] the router has no worker for {}",
+                    mock.name()
+                )
+            })
+            .load()
+    }
+
+    /// `[load]`: the router counts `count` requests in flight on `mock`'s
+    /// worker. A request is in P's count from admission until the router has
+    /// P's whole reply (or P's call fails), and in D's count until D's reply
+    /// ends. So a 0 says something only after the mock got the request.
+    pub async fn wait_load(&self, mock: &Mock, count: usize) {
+        let reached = tokio::time::timeout(WAIT_DURATION, async {
+            while self.load(mock) != count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            reached,
+            "[load] the router counts {} requests in flight on {}, expected {count}",
+            self.load(mock),
+            mock.name()
+        );
+    }
+
+    /// `[load]`: the router counts exactly `count` requests in flight on
+    /// `mock`'s worker. A check of the state now, with no wait.
+    pub fn expect_load(&self, mock: &Mock, count: usize) {
+        assert_eq!(
+            self.load(mock),
+            count,
+            "[load] the number of requests that the router counts in flight on {}",
+            mock.name()
+        );
     }
 
     /// The transfer IDs that the router gave the media items, as the encoder
