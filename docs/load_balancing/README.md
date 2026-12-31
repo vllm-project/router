@@ -289,6 +289,8 @@ By default, a match that is one token longer wins, even if that worker is busier
 
 If no worker matches a full block, workers are still compared by matching tokens.
 
+Chats that start with the same short prompt can then be spread over several workers, and a second turn may miss the cached response of the first. `--session-affinity hard` avoids this if requests carry a session key.
+
 The router does not read the block size from the workers. One value applies to all of them, including prefill and decode workers. A `cache_aware` policy chosen by a worker's `policy` label also uses it if `cache_aware` is the router's own policy. Block ranking needs token IDs. Requests that are matched by text, such as the tool-chat fallback above, are still compared by their text match rate.
 
 ### Best For
