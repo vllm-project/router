@@ -97,9 +97,16 @@ impl VerifiedPair<'_> {
         };
         if let Some(c) = candidate.as_ref() {
             // A restarted source can reuse the exact same address.
+            let worker_api_key = self.remote.engine_api_key();
             let source = within_queue_deadline(
                 deadline,
-                identify_uncached(self.input.client, &c.source, self.input.headers, cfg),
+                identify_uncached(
+                    self.input.client,
+                    &c.source,
+                    self.input.headers,
+                    worker_api_key.as_deref(),
+                    cfg,
+                ),
             )
             .await?;
             if c.topology_revision != self.revision
@@ -118,6 +125,7 @@ impl VerifiedPair<'_> {
                 .as_ref()
                 .is_some_and(|c| c.source == *d && c.engine == self.de)
         {
+            let worker_api_key = self.remote.engine_api_key();
             within_queue_deadline(
                 deadline,
                 local_prefix(
@@ -125,6 +133,7 @@ impl VerifiedPair<'_> {
                     d,
                     self.input.request,
                     self.input.headers,
+                    worker_api_key.as_deref(),
                     &self.de,
                     cfg.max_metadata_bytes,
                 ),
@@ -281,13 +290,25 @@ impl VerifiedPair<'_> {
         self.runtime.check_queue_budget(dispatch)
     }
 
+    /// The wait keeps the Program's D seat, so never start it for a P that is
+    /// already gone. P can still change meanwhile: `check_start` runs after it.
+    async fn reserve_prefill(
+        &self,
+        dispatch: &ProgramDispatch,
+    ) -> Result<OwnedSemaphorePermit, ScheduleError> {
+        if !self.registrations_live(false) {
+            return Err(ScheduleError::NoTargets);
+        }
+        self.runtime.reserve_prefill(&self.p.id, dispatch).await
+    }
+
     /// Local execution already owns D. Only a remote retry needs P.
     async fn activate_fallback(
         &self,
         dispatch: &ProgramDispatch,
         attempt: &PdAttempt,
     ) -> Result<OwnedSemaphorePermit, ScheduleError> {
-        let permit = self.runtime.reserve_prefill(&self.p.id, dispatch).await?;
+        let permit = self.reserve_prefill(dispatch).await?;
         self.check_start(dispatch, false).await?;
         let activated = attempt.activate_local_fallback();
         if !activated {
@@ -296,16 +317,19 @@ impl VerifiedPair<'_> {
         Ok(permit)
     }
 
+    #[allow(clippy::result_large_err)]
     async fn read(
         &self,
         dispatch: &ProgramDispatch,
         params: Option<&Value>,
     ) -> Result<Value, PrefillError> {
+        let worker_api_key = self.remote.engine_api_key();
         prefill(
             self.input.client,
             &self.p,
             self.input.request,
             self.input.headers,
+            worker_api_key.as_deref(),
             params,
             &self.remote.config,
             self.runtime.queue_deadline(dispatch),
@@ -397,7 +421,15 @@ impl VerifiedPair<'_> {
         }
         let mut dr = input.request.clone();
         dr["kv_transfer_params"] = params;
-        let request = builder(input.client, d, input.path, input.headers).json(&dr);
+        let worker_api_key = self.remote.engine_api_key();
+        let request = builder(
+            input.client,
+            d,
+            input.path,
+            input.headers,
+            worker_api_key.as_deref(),
+        )
+        .json(&dr);
         // Local Decode starts the attempt. Remote Decode continues the Prefill attempt.
         if route == PdPath::LocalAppend {
             self.runtime
@@ -498,7 +530,7 @@ impl WarmRequest<'_> {
         let mut permit = if local {
             None
         } else {
-            match runtime.reserve_prefill(&pair.p.id, &dispatch).await {
+            match pair.reserve_prefill(&dispatch).await {
                 Ok(slot) => Some(slot),
                 Err(error) => return WarmOutcome::Rejected(error),
             }

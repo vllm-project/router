@@ -319,6 +319,7 @@ impl PdLoadManager {
             admitted_at: now,
             loads: self.loads.clone(),
             prefill: selection.prefill.endpoint.clone(),
+            diverted_from: selection.diverted_from.clone(),
             prefill_trace: selection.prefill_trace.clone(),
             observation: KvRouteAttempt::for_http(prediction, &prefill.endpoint.http_url),
             decode_prompt_tokens: prompt,
@@ -488,6 +489,7 @@ impl PdLoadManager {
             admitted_at: std::time::Instant::now(),
             loads: self.loads.clone(),
             prefill,
+            diverted_from: None,
             prefill_trace,
             observation: None,
             decode_prompt_tokens,
@@ -547,6 +549,7 @@ struct AttemptInner {
     admitted_at: std::time::Instant,
     loads: Arc<Mutex<ProgramLoads>>,
     prefill: PdEndpoint,
+    diverted_from: Option<std::sync::Weak<dyn Worker>>,
     prefill_trace: Option<KvDecisionTrace>,
     /// Prompt length this attempt will hold on a Decode engine, counted once per request:
     /// the request's sequences share one copy of those blocks. `None` when the prompt was
@@ -767,8 +770,21 @@ impl PdAttempt {
             .map_or_else(tracing::Span::none, |trace| trace.dispatch_span(stage))
     }
 
-    pub(super) fn prefill_token_charge(&self) -> Option<u64> {
-        self.0.state.lock().prefill_tokens
+    /// Busy-prefill bypass takes precedence over diversion. Only the selected
+    /// rank owns this attempt's charge, so the original winner owes no deduction.
+    pub(super) fn bypass_prefill_load(
+        &self,
+        selected: &Arc<dyn Worker>,
+    ) -> (Arc<dyn Worker>, Option<u64>) {
+        match self
+            .0
+            .diverted_from
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            Some(preferred) => (preferred, Some(0)),
+            None => (selected.clone(), self.0.state.lock().prefill_tokens),
+        }
     }
 
     pub(super) fn apply_prefill_progress(&self, remaining: u64) {
