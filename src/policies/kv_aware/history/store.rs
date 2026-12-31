@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 const MAX_ENTRIES: usize = 128;
 pub(super) const PREFIX_TOKENS: usize = 256;
-// Expire 60s after the last successful output observation; reads never refresh
+// Expire 60s after the last eligible observation; reads never refresh
 // expiry. Replacement is fenced separately, but removal/clear inside a live
 // registration is not connected yet. A future event-driven fence must map the
 // affected source to its current registration and reject pre-event observations
@@ -19,7 +19,7 @@ pub(super) const PREFIX_TOKENS: usize = 256;
 const TTL: Duration = Duration::from_secs(60);
 
 /// A registration-scoped token prefix captured during worker selection and
-/// eligible to be committed only after an actual generated-output milestone.
+/// committed after generated output (Regular) or a validated handoff (Prefill).
 ///
 /// This is not evidence of engine cache residency.
 pub(crate) struct HistoryObservation {

@@ -520,6 +520,16 @@ Omit `--kv-aware-completion-history` to disable both observation and tie-breakin
 - **HTTP workers** — One prompt at `/v1/completions` or text chat at `/v1/chat/completions` with rendering enabled. With E+PD (`--epd-config`), all Chat requests, including text-only requests, use the transparent proxy and neither read nor record history. Eligible `/v1/completions` requests still use history.
 - **gRPC workers** — One list of token IDs at `/v1/completions` only.
 
+## Optional Prefill history
+
+**Experimental, off by default.** For [HTTP P/D](#http-pd), add `--kv-aware-prefill-history` with `--prefill-policy kv_aware --router-temperature 0`. Use at least two independent full-attention Prefill workers, each with an unranked HTTP URL, DP/TP/PP/DCP of 1, NIXL pull and [static event endpoints](#static-event-endpoints). Set `--kv-event-model` and provide a separate `--pd-kv-events` entry per P with matching replay addresses and topics. Check that each URL serves exactly the configured model and rank. The router cannot verify a static URL's physical topology.
+
+- Use a single text prompt or token ID vector at `/v1/completions` with the base model. Batches, Chat, unrecognized input options, service discovery, Program, EPD, gRPC and Prefill bypass are outside this experiment.
+- The ordinary P pick stands unless every eligible P has current evidence of zero KV credit. Even fractional credit blocks a hint. History can break a tie in cost and occupancy only for a strictly longer whole-block prefix without a higher token backlog. A hint never discounts the charge or pins D.
+- A complete P response must carry a new single-group pull handoff for this attempt and the full prepared input length. A later D failure does not erase the observation. The router stores a bounded prefix for up to 60 seconds per registration. It never reuses transfer parameters. The static event identity comes from the worker URL. NIXL supplies a separate engine ID and data endpoint. Matching the request ID correlates the attempt without authenticating that engine or proving cache residency.
+
+Check `vllm_router_history_decisions_total` for `phase="prefill_history_commit",reason="validated_handoff"` and `phase="prefill_history",reason="override"`. Input skips use `phase="prefill_history_input"`. Compare actual P cache hits and time to first token with the flag off and on. Overrides alone do not measure a benefit.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -591,6 +601,7 @@ Transfer credits are fractions of reusable tokens counted as work avoided. `0` i
 | `--kv-penalty-disk` | Float in `[0, 1]` | `0.3` | Set credit for reusable KV on disk. |
 | `--kv-aware-session-affinity-ttl-secs` | Integer from `1` to `31536000` seconds | Off | Enable session affinity with an idle expiration. In P/D, apply a soft preference to the session's Decode worker. `--session-affinity hard` or `soft` does not apply to `kv_aware`. |
 | `--kv-aware-completion-history` | Flag | Off | Use [recent prompt prefixes](#optional-prefix-history) to break ties between workers. |
+| `--kv-aware-prefill-history` | Flag | Off | Use [Prefill history](#optional-prefill-history) for equal-cost HTTP P/D choices. |
 | `--prefix-preparation-timeout-ms` | Integer from `1` to `60000` | `1000` | Deadline shared by the HTTP workers of one preparation fan-out to prepare token IDs through `/render` or `/tokenize`. Workers that miss it are skipped for scoring. |
 | `--kv-event-strict-recovery` | Flag | Off | After loss of event history, require complete recovery or a worker KV cache clear before restoring cache credit. Requests continue routing by load during recovery. |
 

@@ -393,6 +393,8 @@ pub(crate) struct HttpTokenInput {
     pub prompts: Arc<[Vec<u32>]>,
     pub image: Option<ImagePrefix>,
     pub source: &'static str,
+    /// Direct IDs or preparation returned by the requested worker URL.
+    pub same_endpoint: bool,
 }
 
 /// Adapter and embedding fields still have no cache identity. Multimodal
@@ -429,6 +431,7 @@ pub(crate) fn router_token_inputs(
         prompts: prompts.clone(),
         image: None,
         source: "prepared",
+        same_endpoint: false,
     });
     urls.into_iter().map(|url| (url, input.clone())).collect()
 }
@@ -462,6 +465,7 @@ pub(crate) async fn prepare_http_token_inputs(
                         prompts: prompts.clone(),
                         image: None,
                         source: "token_ids",
+                        same_endpoint: true,
                     }),
                 )
             })
@@ -507,7 +511,7 @@ pub(crate) async fn prepare_http_token_inputs(
                     return (url, Err("preparation_timeout"));
                 }
                 let result = async {
-                    let (prompts, source, image) = match http_input_json(
+                    let (prompts, source, image, same_endpoint) = match http_input_json(
                         client,
                         cache_scope,
                         &url,
@@ -518,17 +522,19 @@ pub(crate) async fn prepare_http_token_inputs(
                     )
                     .await
                     {
-                        Ok(rendered) if image => {
+                        Ok((rendered, direct)) if image => {
                             let (tokens, image) = http_rendered_image(&rendered)?;
-                            (Arc::from(vec![tokens]), "render", Some(image))
+                            (Arc::from(vec![tokens]), "render", Some(image), direct)
                         }
-                        Ok(rendered) => (http_rendered_tokens(&rendered)?, "render", None),
+                        Ok((rendered, direct)) => {
+                            (http_rendered_tokens(&rendered)?, "render", None, direct)
+                        }
                         Err("render_unavailable") if !image => {
                             let requests = tokenize_fallback
                                 .get_or_init(|| http_tokenize_fallback(body, route))
                                 .as_ref()
                                 .ok_or("render_unavailable")?;
-                            let prompts = http_tokenize_prompts(
+                            let (prompts, direct) = http_tokenize_prompts(
                                 client,
                                 cache_scope,
                                 &url,
@@ -538,7 +544,7 @@ pub(crate) async fn prepare_http_token_inputs(
                                 deadline,
                             )
                             .await?;
-                            (Arc::from(prompts), "tokenize", None)
+                            (Arc::from(prompts), "tokenize", None, direct)
                         }
                         Err(reason) => return Err(reason),
                     };
@@ -549,6 +555,7 @@ pub(crate) async fn prepare_http_token_inputs(
                         prompts,
                         source,
                         image,
+                        same_endpoint,
                     })
                 }
                 .await;
@@ -625,10 +632,11 @@ async fn http_tokenize_prompts(
     headers: Option<&http::HeaderMap>,
     api_key: Option<&str>,
     deadline: tokio::time::Instant,
-) -> Result<Vec<Vec<u32>>, &'static str> {
+) -> Result<(Vec<Vec<u32>>, bool), &'static str> {
     let mut prompts = Vec::with_capacity(requests.len());
+    let mut same_endpoint = true;
     for request in requests {
-        let tokenized = http_input_json(
+        let (tokenized, direct) = http_input_json(
             client,
             cache_scope,
             url,
@@ -638,6 +646,7 @@ async fn http_tokenize_prompts(
             deadline,
         )
         .await?;
+        same_endpoint &= direct;
         let ids = dense_token_ids(&tokenized["tokens"])?;
         if tokenized["count"].as_u64() != Some(ids.len() as u64)
             || tokenized["max_model_len"]
@@ -648,7 +657,7 @@ async fn http_tokenize_prompts(
         }
         prompts.push(ids);
     }
-    Ok(prompts)
+    Ok((prompts, same_endpoint))
 }
 
 async fn http_input_json(
@@ -659,7 +668,7 @@ async fn http_input_json(
     body: &(impl serde::Serialize + ?Sized),
     (headers, api_key): (Option<&http::HeaderMap>, Option<&str>),
     deadline: tokio::time::Instant,
-) -> Result<serde_json::Value, &'static str> {
+) -> Result<(serde_json::Value, bool), &'static str> {
     let endpoint = format!("{}{path}", base.trim_end_matches('/'));
     if cache_scope.is_some_and(|(registry, revision)| {
         registry.preparation_endpoint_missing(&endpoint, revision)
@@ -688,13 +697,12 @@ async fn http_input_json(
                 "preparation_unavailable"
             }
         })?;
+    let same_endpoint = response.url().as_str() == endpoint
+        || reqwest::Url::parse(&endpoint).is_ok_and(|expected| &expected == response.url());
     match response.status() {
         reqwest::StatusCode::NOT_FOUND => {
             if let Some((registry, revision)) = cache_scope {
-                let original_url = reqwest::Url::parse(&endpoint);
-                if original_url.is_ok_and(|url| response.url() == &url)
-                    && is_missing_fastapi_route(response).await
-                {
+                if same_endpoint && is_missing_fastapi_route(response).await {
                     registry.remember_missing_preparation_endpoint(endpoint, revision);
                 }
             }
@@ -706,13 +714,14 @@ async fn http_input_json(
         status if !status.is_success() => return Err("preparation_rejected"),
         _ => {}
     }
-    response.json().await.map_err(|error| {
+    let value = response.json().await.map_err(|error| {
         if error.is_timeout() {
             "preparation_timeout"
         } else {
             "invalid_preparation_response"
         }
-    })
+    })?;
+    Ok((value, same_endpoint))
 }
 
 /// FastAPI returns a small `detail` object for an unregistered route. vLLM

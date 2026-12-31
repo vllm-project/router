@@ -139,6 +139,7 @@ class RouterArgs:
     decode_session_affinity_ttl_secs: Optional[int] = None
     # JSON encoder orchestration. Appended so existing positional slots stay put.
     epd_config: Optional[str] = None
+    kv_aware_prefill_history: bool = False
 
     @staticmethod
     def add_cli_args(
@@ -315,6 +316,12 @@ class RouterArgs:
             action="store_true",
             default=RouterArgs.kv_aware_completion_history,
             help="Use bounded prefix history to break eligible Regular kv_aware ties",
+        )
+        parser.add_argument(
+            f"--{prefix}kv-aware-prefill-history",
+            action="store_true",
+            default=RouterArgs.kv_aware_prefill_history,
+            help="Break eligible static HTTP NIXL Prefill ties using validated handoff history",
         )
         parser.add_argument(
             f"--{prefix}session-affinity",

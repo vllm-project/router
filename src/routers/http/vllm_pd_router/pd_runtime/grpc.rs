@@ -139,6 +139,7 @@ impl PdRuntime {
             affinity_key,
             session_key,
             session_hold,
+            ..
         }) = self
             .admit_pair_with_tokens(
                 &prefill_workers,

@@ -1177,3 +1177,109 @@ fn completion_history_rechecks_an_accepted_miss_after_same_stream_replay() {
     assert_eq!(prediction.cached_tokens(), Some(0));
     release_receipt(&workers, &fresh);
 }
+
+#[test]
+fn prefill_history_requires_current_zero_prices_even_outside_the_tie() {
+    use crate::kv_index::source::test_support::replay_same_stream;
+    use crate::policies::pd::{PdPrefillInput, StageLoad};
+
+    let policy = KvAwarePolicy::default();
+    let workers = ["http://p0", "http://p1", "http://p2"].map(|url| {
+        Arc::new(BasicWorker::new(
+            url.into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        )) as Arc<dyn Worker>
+    });
+    let sources = workers
+        .each_ref()
+        .map(|worker| register_empty_history_worker(&policy, worker, &target(worker.url(), 0), 2));
+    let prompts = [vec![1, 2, 3, 4, 5]];
+    let inputs = workers
+        .each_ref()
+        .map(|w| (w.as_ref(), prompts.as_slice(), true));
+    let prepared = workers
+        .iter()
+        .map(|worker| {
+            (
+                worker.url().to_owned(),
+                PdPrefillInput {
+                    prompts: Some(Arc::from(prompts.clone())),
+                    image: None,
+                    allow_credit: true,
+                    fallback_reason: None,
+                },
+            )
+        })
+        .collect();
+    let capture = policy.capture_prefill_history(&workers, "model").unwrap();
+    let price = || {
+        let mut prices = policy
+            .prepare_prefill_prices(&inputs, &mut PromptHashes::new())
+            .unwrap();
+        prices.attach_prefill_history(&policy, &capture, &workers, &prepared);
+        prices
+    };
+    let observation = |prices: &PdWorkPrices| {
+        prices
+            .prefill_observation(workers[1].as_ref(), &prompts[0])
+            .unwrap()
+            .0
+    };
+    assert!(observation(&price()).commit(&policy, workers[1].as_ref()));
+    assert_eq!(
+        policy.observed_completion_prefix(workers[1].as_ref(), &prompts[0]),
+        4
+    );
+
+    let refine = |prices: &PdWorkPrices, cost, occupancy, backlog| {
+        let validated = prices.validate(&workers);
+        for worker in &workers {
+            assert_eq!(
+                validated
+                    .prefill_work(worker.url())
+                    .unwrap()
+                    .new_prefill_tokens,
+                5
+            );
+        }
+        validated.refine_prefill_tie(
+            &policy,
+            0,
+            workers.iter().map(AsRef::as_ref),
+            &[5.0, cost, 105.0],
+            &[0, occupancy, 1],
+            &[0, backlog, 100].map(|tokens| StageLoad {
+                requests: 0,
+                tokens: Some(tokens),
+            }),
+        )
+    };
+    let warm = price();
+    assert_eq!(refine(&warm, 5.0, 0, 0), (1, "override"));
+    for (cost, occupancy, backlog) in [(6.0, 0, 0), (5.0, 1, 0), (5.0, 0, 1)] {
+        assert_eq!(refine(&warm, cost, occupancy, backlog), (0, "no_tie"));
+    }
+
+    // This worker is too busy to win, but its missing or stale view cannot
+    // certify zero for the other workers.
+    replay_same_stream(&sources[2]);
+    assert_eq!(refine(&warm, 5.0, 0, 0), (0, "missing_evidence"));
+    assert_eq!(refine(&price(), 5.0, 0, 0), (1, "override"));
+    let mut store = full_store(&prompts[0][..2], 2, None);
+    store.medium = Some("STORAGE".into());
+    sources[2]
+        .apply_batch(0, &event_batch(vec![KVEvent::BlockStored(store)]))
+        .unwrap();
+    // Two disk tokens have positive credit (0.6), even though the bill is 5.
+    assert_eq!(refine(&price(), 5.0, 0, 0), (0, "positive_credit"));
+
+    let late = observation(&warm);
+    let worker = &workers[1];
+    register_empty_history_worker(&policy, worker, &target(worker.url(), 0), 2);
+    assert!(!late.commit(&policy, worker.as_ref()));
+    assert!(price()
+        .prefill_observation(worker.as_ref(), &prompts[0])
+        .is_none());
+}

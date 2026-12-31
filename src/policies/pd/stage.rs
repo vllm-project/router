@@ -1,4 +1,4 @@
-use super::types::{PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision};
+use super::types::{PdEndpoint, PdReadLoad, PdRequestContext, Stage, StageDecision, StagePricing};
 use super::worker::with_sampled_load;
 use crate::core::worker::PrefillActivity;
 use crate::core::Worker;
@@ -103,6 +103,14 @@ pub(super) fn select_stage(
         })
         .collect();
     let unknown_backlog = stage == Stage::Prefill && unknown_work;
+    let history = match (stage, context.prefill_pricing) {
+        (Stage::Prefill, Some(StagePricing::Validated(prices)))
+            if prices.prefill_history && !context.probe =>
+        {
+            Some(prices)
+        }
+        _ => None,
+    };
     let mut prefill_fallback = "pool_estimate_unavailable";
     if let (Stage::Prefill, Some(kv), false) = (stage, kv_aware_ops(policy), unknown_backlog) {
         let inputs: Option<Vec<_>> = projected
@@ -134,8 +142,26 @@ pub(super) fn select_stage(
             debug!(version = 1, stage = "prefill", endpoints = ?indices.iter()
                 .map(|&index| &endpoints[index]).collect::<Vec<_>>(), ?costs, ?occupancy,
                 remaining_work = ?work, "P/D token-cost candidates");
-            if let Some(mut picked) = kv.pick_prefill(&costs, &occupancy) {
-                let preferred = picked;
+            // P follows actual token work across the full eligible pool;
+            // decode session affinity must never filter or pin prefill.
+            if let Some(ordinary) = kv.pick_prefill(&costs, &occupancy) {
+                let preferred = history.map_or(ordinary, |prices| {
+                    let (picked, reason) = prices.refine_prefill_tie(
+                        policy,
+                        ordinary,
+                        indices.iter().map(|&index| workers[index].as_ref()),
+                        &costs,
+                        &occupancy,
+                        &samples,
+                    );
+                    crate::metrics::RouterMetrics::record_history_decision(
+                        "prefill_history",
+                        reason,
+                    );
+                    picked
+                });
+                // A zero-credit history tie-break is not a hotspot diversion.
+                let mut picked = preferred;
                 let credit = |i: usize| {
                     inputs[i]
                         .1
@@ -198,7 +224,9 @@ pub(super) fn select_stage(
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
                 let credited_tokens = credit(picked);
-                let outcome = if !estimate.placement_verified {
+                let outcome = if preferred != ordinary {
+                    "history_hint"
+                } else if !estimate.placement_verified {
                     "unverified_identity"
                 } else {
                     "prefix_cost"
@@ -251,6 +279,16 @@ pub(super) fn select_stage(
             );
             prefill_fallback = "invalid_prefill_costs";
         }
+    }
+    if history.is_some() {
+        crate::metrics::RouterMetrics::record_history_decision(
+            "prefill_history",
+            if unknown_backlog {
+                "unknown_prefill_backlog"
+            } else {
+                "unknown_prefill_work"
+            },
+        );
     }
     let mut decode_prices_used = false;
     let pinned = context.session.and_then(|session| {

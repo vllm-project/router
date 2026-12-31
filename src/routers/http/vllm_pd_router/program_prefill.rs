@@ -47,6 +47,7 @@ impl PdRuntime {
                 headers,
                 Some(prompts),
                 true,
+                None,
             )
             .await;
         let input = pd::ProgramPrefillInput {

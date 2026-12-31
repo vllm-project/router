@@ -88,6 +88,8 @@ class Router:
         kv_penalty_disk: Disk-tier transfer credit for kv_aware. Default: 0.3
         kv_aware_session_affinity_ttl_secs: Idle TTL in seconds for kv_aware session
             affinity (1-31536000). None disables affinity. Default: None
+        kv_aware_prefill_history: Use validated handoffs to break eligible static
+            HTTP NIXL Prefill ties. Default: False
         kv_aware_completion_history: Use bounded prefix history to break eligible
             Regular kv_aware ties. Default: False
         session_affinity: 'off', 'hard', or 'soft'. 'hard' pins a session to the

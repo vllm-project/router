@@ -406,6 +406,12 @@ impl KvIndexSupervisor {
         self.static_pd_sources.contains_key(base)
     }
 
+    pub(crate) fn has_named_single_rank_pd_source(&self, base: &str) -> bool {
+        self.static_pd_sources
+            .get(base)
+            .is_some_and(crate::config::PdKvEventSources::is_named_single_rank)
+    }
+
     pub(crate) fn local_prefill_revision(&self, base: &str, rank: u32) -> Option<u64> {
         if self
             .static_pd_sources

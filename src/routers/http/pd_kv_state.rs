@@ -11,7 +11,8 @@ use crate::core::{Worker, WorkerRegistry};
 use crate::kv_index::discovery::{split_worker_rank, CONTROL_TIMEOUT};
 use crate::kv_index::KvIndexSupervisor;
 use crate::policies::{
-    kv_aware_ops, KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PdWorkPrices, PromptHashes,
+    kv_aware_ops, register_kv_target_for_policy, CompletionHistoryRequest, HistoryPlugin,
+    KvAwareOps, KvAwarePolicy, LoadBalancingPolicy, PdWorkPrices, PromptHashes,
 };
 use axum::http::HeaderMap;
 use serde_json::Value;
@@ -32,6 +33,8 @@ struct TargetRegistration {
     revision: u64,
     decode: bool,
     discovery: Option<Weak<[u8]>>,
+    // A source can outlive a registry replacement at the same URL.
+    history_worker: Option<Weak<dyn Worker>>,
 }
 
 pub(super) struct PdKvState {
@@ -51,6 +54,7 @@ pub(super) struct PdKvState {
     grpc_program: bool,
     render_images: bool,
     nixl_decode_replay: bool,
+    pub(super) history_enabled: bool,
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     credit_gate: Mutex<()>,
 }
@@ -99,6 +103,8 @@ impl PdKvState {
         state.supervisor.set_mooncake_endpoint(mooncake_endpoint);
         state.supervisor.set_pd_connector(connector);
         state.registry = Some(registry);
+        state.history_enabled =
+            config.kv_aware_prefill_history && config.prefill_history_support().is_ok();
         state.prefill_policy = prefill_policy;
         state.decode_policy = decode_policy;
         let state = Arc::new(state);
@@ -157,6 +163,7 @@ impl PdKvState {
             grpc_program: false,
             render_images: true,
             nixl_decode_replay: false,
+            history_enabled: false,
             #[cfg(all(test, feature = "cpu", feature = "ready"))]
             credit_gate: Mutex::new(()),
         }
@@ -417,13 +424,27 @@ impl PdKvState {
                         || reg.provider.is_none()
                         || reg.current.is_some()
                 });
+                let history_policy = self.prefill_policy.as_deref().filter(|_| {
+                    self.history_enabled
+                        && stage == 0
+                        && self
+                            .supervisor
+                            .has_named_single_rank_pd_source(worker.base_url())
+                });
                 let target = TargetRegistration {
                     revision: registration.map_or(0, |registration| registration.revision),
                     decode: stage == 1,
                     discovery: discovered.get(worker.url()).cloned(),
+                    history_worker: history_policy.map(|_| Arc::downgrade(worker)),
                 };
                 if targets.get(worker.url()).is_some_and(|old| {
-                    old.revision == target.revision && old.decode == target.decode
+                    old.revision == target.revision
+                        && old.decode == target.decode
+                        && match (&old.history_worker, &target.history_worker) {
+                            (Some(a), Some(b)) => a.ptr_eq(b),
+                            (None, None) => true,
+                            _ => false,
+                        }
                 }) {
                     continue;
                 }
@@ -440,7 +461,17 @@ impl PdKvState {
                         })
                     })
                     .cloned();
-                policy.register_worker(worker.as_ref(), info, provider);
+                if let Some(history_policy) = history_policy.filter(|_| provider.is_some()) {
+                    register_kv_target_for_policy(
+                        history_policy,
+                        worker,
+                        registration,
+                        None,
+                        Some(HistoryPlugin),
+                    );
+                } else {
+                    policy.register_worker(worker.as_ref(), info, provider);
+                }
                 targets.insert(worker.url().to_owned(), target);
             }
         }
@@ -509,6 +540,7 @@ impl PdKvState {
         headers: Option<&HeaderMap>,
         router_prompts: Option<&Arc<[Vec<u32>]>>,
         defer_decode: bool,
+        history: Option<CompletionHistoryRequest>,
     ) -> (
         HashMap<String, PdPrefillInput>,
         Option<PdWorkPrices>,
@@ -556,10 +588,41 @@ impl PdKvState {
                 }
             },
         );
+        // Ordinary placement may use a redirected render. A response from another
+        // endpoint cannot authorize a hint for this registry generation.
+        let history = history.filter(|_| {
+            let reason = if prefill_results
+                .values()
+                .any(|r| r.as_ref().is_ok_and(|v| !v.same_endpoint))
+            {
+                "redirected_input"
+            } else if prefill_workers.iter().any(|w| !self.is_current_worker(w)) {
+                "stale_registration"
+            } else {
+                return true;
+            };
+            crate::metrics::RouterMetrics::record_history_decision("prefill_history_input", reason);
+            false
+        });
         let prepared = Self::build_prefill_inputs(request, &allow_credit, prefill_results);
         let mut hashes = PromptHashes::new();
-        let prefill_prices = kv_aware_ops(prefill_policy.as_ref())
+        let mut prefill_prices = kv_aware_ops(prefill_policy.as_ref())
             .and_then(|kv| Self::prefill_prices(kv, prefill_workers, &prepared, &mut hashes));
+        if let Some(capture) = history {
+            if let Some(prices) = &mut prefill_prices {
+                prices.attach_prefill_history(
+                    prefill_policy.as_ref(),
+                    &capture,
+                    prefill_workers,
+                    &prepared,
+                );
+            } else {
+                crate::metrics::RouterMetrics::record_history_decision(
+                    "prefill_history_input",
+                    "missing_evidence",
+                );
+            }
+        }
         let decode_prices = if decode_priced_here {
             let kv = kv_aware_ops(decode_policy.as_ref()).expect("priced decode policy");
             self.decode_prices_from_results(
@@ -815,7 +878,7 @@ impl PdKvState {
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod kv_input_tests {
+pub(super) mod kv_input_tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerType};
     use crate::policies::{kv_aware_ops, KvAwarePolicy, PromptHashes};
@@ -846,6 +909,7 @@ mod kv_input_tests {
                 headers,
                 None,
                 true,
+                None,
             )
             .await;
         (inputs, prices)
@@ -1121,14 +1185,14 @@ mod kv_input_tests {
         }
     }
 
-    struct TestPublisher {
+    pub(in crate::routers::http) struct TestPublisher {
         live: zmq::Socket,
         replay: zmq::Socket,
         topic: &'static str,
     }
 
     impl TestPublisher {
-        fn new(topic: &'static str) -> Self {
+        pub(in crate::routers::http) fn new(topic: &'static str) -> Self {
             let context = zmq::Context::new();
             let bound = |kind| {
                 let socket = context.socket(kind).unwrap();
@@ -1168,7 +1232,10 @@ mod kv_input_tests {
             })
         }
 
-        fn static_source(&self, model: &str) -> crate::config::PdKvEventSources {
+        pub(in crate::routers::http) fn static_source(
+            &self,
+            model: &str,
+        ) -> crate::config::PdKvEventSources {
             let (live, replay) = self.endpoints();
             crate::config::PdKvEventSources {
                 endpoints: vec![live],
@@ -1179,7 +1246,11 @@ mod kv_input_tests {
             }
         }
 
-        async fn replay_empty_and_publish(&self, rank: u32, events: &[crate::kv_index::KVEvent]) {
+        pub(in crate::routers::http) async fn replay_empty_and_publish(
+            &self,
+            rank: u32,
+            events: &[crate::kv_index::KVEvent],
+        ) {
             async fn receive(socket: &zmq::Socket) -> Vec<Vec<u8>> {
                 tokio::time::timeout(Duration::from_secs(3), async {
                     loop {
@@ -1605,6 +1676,7 @@ mod kv_input_tests {
                     revision: 1,
                     decode: true,
                     discovery: None,
+                    history_worker: None,
                 },
             );
         }
@@ -1734,6 +1806,7 @@ mod kv_input_tests {
                     None,
                     Some(&prompts),
                     false,
+                    None,
                 )
                 .await;
             let commit = state

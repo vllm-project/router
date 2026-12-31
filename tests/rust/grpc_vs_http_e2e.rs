@@ -76,6 +76,7 @@ fn test_config(worker_urls: Vec<String>) -> RouterConfig {
         disable_circuit_breaker: true,
         kv_aware_session_affinity_ttl_secs: None,
         kv_aware_completion_history: false,
+        kv_aware_prefill_history: false,
         session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
         session_affinity_ttl_secs: 7200,
         prefill_session_affinity: None,

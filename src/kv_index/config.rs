@@ -34,6 +34,18 @@ pub struct PdKvEventSources {
 }
 
 impl PdKvEventSources {
+    pub(crate) fn is_named_single_rank(&self) -> bool {
+        self.endpoints.len() == 1
+            && self
+                .model
+                .as_deref()
+                .is_some_and(|model| !model.trim().is_empty())
+            && self
+                .hybrid
+                .as_ref()
+                .is_none_or(|layout| layout.ranks.len() == 1 && layout.is_plain_full_attention())
+    }
+
     /// HTTP vLLM 0.30 has no event discovery. A declared full-attention
     /// layout binds each publisher to a per-boot topic and replay endpoint.
     pub(crate) fn supports_prefill_bypass(&self, worker: &str) -> bool {

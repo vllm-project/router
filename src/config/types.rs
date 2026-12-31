@@ -130,6 +130,9 @@ pub struct RouterConfig {
     /// This heuristic is separate from worker-reported KV events and session affinity.
     #[serde(default)]
     pub kv_aware_completion_history: bool,
+    /// Permit static HTTP Prefill to use history on equal-cost NIXL pull choices.
+    #[serde(default)]
+    pub kv_aware_prefill_history: bool,
     /// Pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
     /// In P/D it is the default for both stage pins.
     #[serde(default)]
@@ -1564,6 +1567,7 @@ impl Default for RouterConfig {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            kv_aware_prefill_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefill_session_affinity: None,
@@ -1610,6 +1614,59 @@ impl RouterConfig {
         if !matches!(self.mode, RoutingMode::Regular { .. }) {
             return Err("not_regular");
         }
+        self.history_policy_support(&self.policy)
+    }
+
+    pub(crate) fn prefill_history_support(&self) -> Result<(), &'static str> {
+        let RoutingMode::VllmPrefillDecode {
+            prefill_urls,
+            decode_urls,
+            discovery_address,
+            ..
+        } = &self.mode
+        else {
+            return Err("not_prefill_decode");
+        };
+        self.history_policy_support(self.mode.get_prefill_policy(&self.policy))?;
+        if self.epd.is_some() {
+            return Err("encoder_disaggregation");
+        }
+        if self.kv_connector != KvConnector::Nixl {
+            return Err("unsupported_connector");
+        }
+        if discovery_address.is_some() || self.has_service_discovery() {
+            return Err("discovery");
+        }
+        if prefill_urls
+            .iter()
+            .any(|(url, _)| crate::backend::is_grpc_url(url))
+            || decode_urls
+                .iter()
+                .any(|url| crate::backend::is_grpc_url(url))
+        {
+            return Err("grpc");
+        }
+        if prefill_urls.iter().any(|(url, _)| {
+            crate::kv_index::discovery::split_worker_rank(url)
+                .1
+                .is_some()
+        }) {
+            return Err("rank_pinned");
+        }
+        if prefill_urls.is_empty()
+            || prefill_urls.iter().any(|(url, _)| {
+                !self
+                    .pd_kv_event_sources
+                    .get(url)
+                    .is_some_and(PdKvEventSources::is_named_single_rank)
+            })
+        {
+            return Err("missing_static_source");
+        }
+        Ok(())
+    }
+
+    fn history_policy_support(&self, policy: &PolicyConfig) -> Result<(), &'static str> {
         if self.enable_igw {
             return Err("inference_gateway");
         }
@@ -1619,7 +1676,7 @@ impl RouterConfig {
         if self.intra_node_data_parallel_size != 1 {
             return Err("multi_rank");
         }
-        match &self.policy {
+        match policy {
             PolicyConfig::KvAware {
                 router_temperature, ..
             } if *router_temperature == 0.0 => Ok(()),
@@ -1810,6 +1867,7 @@ mod tests {
         assert!(config.log_dir.is_none());
         assert!(config.log_level.is_none());
         assert!(!config.kv_aware_completion_history);
+        assert!(!config.kv_aware_prefill_history);
     }
 
     #[test]
@@ -1905,6 +1963,49 @@ mod tests {
             !serde_json::from_value::<RouterConfig>(json)
                 .unwrap()
                 .kv_event_strict_recovery
+        );
+    }
+
+    #[test]
+    fn prefill_history_requires_named_static_http_nixl_workers() {
+        let p = "http://127.0.0.1:8000";
+        let mut config = RouterConfig {
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![(p.into(), None)],
+                decode_urls: vec!["http://127.0.0.1:8001".into()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            ..Default::default()
+        };
+        assert_eq!(config.prefill_history_support(), Err("not_kv_aware"));
+        config.policy = serde_json::from_value(serde_json::json!({"type": "kv_aware"})).unwrap();
+        assert_eq!(
+            config.prefill_history_support(),
+            Err("missing_static_source")
+        );
+        config.pd_kv_event_sources.insert(
+            p.into(),
+            serde_json::from_value(serde_json::json!({
+                "model": "example", "endpoints": ["tcp://127.0.0.1:5557"]
+            }))
+            .unwrap(),
+        );
+        assert_eq!(config.prefill_history_support(), Ok(()));
+        config.kv_connector = KvConnector::Mooncake;
+        assert_eq!(
+            config.prefill_history_support(),
+            Err("unsupported_connector")
+        );
+        config.kv_connector = KvConnector::Nixl;
+        config.epd = Some(EpdConfig {
+            encoder_urls: vec![p.into()],
+            consumer_zmq_addrs: HashMap::new(),
+        });
+        assert_eq!(
+            config.prefill_history_support(),
+            Err("encoder_disaggregation")
         );
     }
 
@@ -2595,6 +2696,7 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            kv_aware_prefill_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefill_session_affinity: None,
@@ -2680,6 +2782,7 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            kv_aware_prefill_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefill_session_affinity: None,
@@ -2762,6 +2865,7 @@ mod tests {
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
             kv_aware_completion_history: false,
+            kv_aware_prefill_history: false,
             session_affinity: SessionAffinityMode::Off,
             session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
             prefill_session_affinity: None,

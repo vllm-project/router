@@ -101,6 +101,28 @@ class TestKvLauncherArgs:
         assert args.kv_aware_completion_history is history
         assert isinstance(Router.from_args(args)._router, NativeRouter)
 
+    def test_prefill_history_native_constructor(self):
+        from vllm_router_rs import Router as NativeRouter
+
+        args = parse_router_args(
+            [
+                "--vllm-pd-disaggregation",
+                "--prefill",
+                "http://p:8000",
+                "--decode",
+                "http://d:8000",
+                "--prefill-policy",
+                "kv_aware",
+                "--pd-kv-events",
+                "http://p:8000=tcp://127.0.0.1:5557",
+                "--kv-event-model",
+                "example",
+                "--kv-aware-prefill-history",
+            ]
+        )
+        assert args.kv_aware_prefill_history and not args.kv_aware_completion_history
+        assert isinstance(Router.from_args(args)._router, NativeRouter)
+
     def test_mooncake_store_events_reaches_native_config(self):
         # A subprocess times out if losing the option lets the server start.
         result = subprocess.run(
@@ -417,10 +439,12 @@ class TestSessionAffinityArgs:
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
             "epd_config",
+            "kv_aware_prefill_history",
         ]
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
         assert signature.parameters["epd_config"].default is None
+        assert signature.parameters["kv_aware_prefill_history"].default is False
 
         from vllm_router_rs import PolicyType
 

@@ -14,6 +14,7 @@ use super::pd_router::PdRouterBase;
 use super::pd_types::{
     PDRouterError, PdAttempt, PdEndpoint, PdPrefillInput, PdRequestContext, Stage, StagePricing,
 };
+use super::prefill_history::{fresh_prefill_handoff, prefill_history_model, PrefillObservation};
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
 };
@@ -240,6 +241,7 @@ struct AdmittedPair {
 /// Admission result, carrying what a deferred commitment needs to re-decide.
 struct Admission {
     selection: super::pd_types::ObservedPdSelection,
+    prefill_observation: Option<PrefillObservation>,
     attempt: PdAttempt,
     decode_tokens: Option<WorkerTokenInputs>,
     /// Resolved once at admission so the commitment does not re-read the
@@ -2653,6 +2655,227 @@ mod tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
 
+    /// Exercise real admission and HTTP dispatch. The KV publishers have a
+    /// known prefix for an unrelated request so the misses are authoritative.
+    #[tokio::test]
+    async fn prefill_history_observes_full_handoff_and_keeps_the_full_charge() {
+        use super::super::pd_kv_state::kv_input_tests::TestPublisher;
+        use super::super::prefill_history::fixture_handoff;
+        use crate::config::{RouterConfig, RoutingMode};
+        use crate::kv_index::{source::test_support::full_store, KVEvent};
+        use crate::policies::{kv_aware_policy, PromptHashes};
+        use axum::{
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::time::Duration;
+        use tokio::sync::{mpsc, oneshot};
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let (send, mut calls) = mpsc::unbounded_channel();
+        let mut app = Router::new()
+            .route(
+                "/{stage}/v1/completions/render",
+                post(|| async { axum::response::Redirect::temporary("/redirected") }),
+            )
+            .route(
+                "/redirected",
+                post(|| async { Json(json!({"token_ids":vec![42;33]})) }),
+            )
+            .route("/{stage}/health", get(|| async { "ok" }))
+            .route(
+                "/{stage}/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"m","parent":null}]})) }),
+            );
+        for stage in ["p0", "p1", "d"] {
+            let send = send.clone();
+            app = app.route(
+                &format!("/{stage}/v1/completions"),
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let send = send.clone();
+                    async move {
+                        let (tx, rx) = oneshot::channel::<Response>();
+                        send.send((stage, headers, body, tx)).unwrap();
+                        rx.await.unwrap()
+                    }
+                }),
+            );
+        }
+        let base = spawn_test_server(app).await;
+        let publishers = [TestPublisher::new("kv/a"), TestPublisher::new("kv/b")];
+        let prefill_urls: Vec<_> = (0..2).map(|i| (format!("{base}/p{i}"), None)).collect();
+        let config = RouterConfig {
+            pd_kv_event_sources: prefill_urls
+                .iter()
+                .zip(&publishers)
+                .map(|((url, _), publisher)| (url.clone(), publisher.static_source("m")))
+                .collect(),
+            mode: RoutingMode::VllmPrefillDecode {
+                prefill_urls,
+                decode_urls: vec![format!("{base}/d")],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            policy: serde_json::from_value(json!({"type":"kv_aware"})).unwrap(),
+            kv_aware_prefill_history: true,
+            kv_connector: KvConnector::Nixl,
+            worker_startup_timeout_secs: 5,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = crate::routers::factory::RouterFactory::create_router(&ctx)
+            .await
+            .unwrap();
+        let runtime = &router
+            .as_any()
+            .downcast_ref::<VllmPDRouter>()
+            .unwrap()
+            .runtime;
+        let pd = &runtime.pd_router;
+        let policy = runtime.policy_registry.get_prefill_policy();
+        let kv = kv_aware_policy(policy.as_ref()).unwrap();
+        let workers = pd.worker_registry.get_prefill_workers();
+        assert_eq!(workers.len(), 2);
+        let unrelated = vec![9; 33];
+        let events = [KVEvent::BlockStored(full_store(&unrelated[..32], 16, None))];
+        for publisher in &publishers {
+            publisher.replay_empty_and_publish(0, &events).await;
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while workers.iter().any(|worker| {
+                kv_aware_ops(policy.as_ref())
+                    .unwrap()
+                    .estimate_prefill_work(
+                        &[(worker.as_ref(), std::slice::from_ref(&unrelated), true)],
+                        &mut PromptHashes::new(),
+                    )[0]
+                .new_prefill_tokens
+                    != 1
+            }) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("both P sources should be live");
+
+        let request = serde_json::from_value(json!({"model":"m","prompt":vec![42;33]})).unwrap();
+        let mut learned = None;
+        let mut prior = Value::Null;
+        for turn in 0..3 {
+            let respond = async {
+                let (stage, headers, _, tx) = calls.recv().await.unwrap();
+                let worker = pd
+                    .worker_registry
+                    .get_by_url(&format!("{base}/{stage}"))
+                    .unwrap();
+                let observed = || kv.observed_completion_prefix(worker.as_ref(), &[42; 33]);
+                if let Some(previous) = learned {
+                    assert_eq!(stage, previous, "use the learned P for the repeated tie");
+                }
+                assert_eq!(observed(), if turn == 2 { 32 } else { 0 });
+                let load = pd.pd_load.snapshot();
+                assert_eq!(
+                    load[&(Stage::Prefill, PdEndpoint::for_worker(worker.as_ref()))]
+                        .active_prefill_tokens,
+                    33
+                );
+                let mut handoff = fixture_handoff(
+                    headers["x-request-id"].to_str().unwrap(),
+                    usize::from(stage == "p1"),
+                );
+                if turn == 0 {
+                    handoff["kv_transfer_params"]["remote_num_tokens"] = json!(1);
+                }
+                let params = &handoff["kv_transfer_params"];
+                assert_ne!(params["remote_request_id"], prior);
+                prior = params["remote_request_id"].clone();
+
+                let bytes = Bytes::from(serde_json::to_vec(&handoff).unwrap());
+                let (finish, finished) = oneshot::channel();
+                let (poll, polled) = oneshot::channel();
+                let first = bytes.slice(..bytes.len() - 1);
+                let chunks = futures_util::stream::once(async move {
+                    poll.send(()).unwrap();
+                    Ok::<_, std::io::Error>(first)
+                })
+                .chain(futures_util::stream::once(async move {
+                    finished.await.unwrap();
+                    Ok(bytes.slice(bytes.len() - 1..))
+                }));
+                tx.send(Response::new(Body::from_stream(chunks))).unwrap();
+                polled.await.unwrap();
+                assert_eq!(observed(), if turn == 2 { 32 } else { 0 });
+                finish.send(()).unwrap();
+                let (decode, _, body, tx) = calls.recv().await.unwrap();
+                assert_eq!(decode, "d");
+                assert_eq!(&body["kv_transfer_params"], params);
+                if turn != 0 {
+                    learned = Some(stage);
+                }
+                assert_eq!(observed(), if turn == 0 { 0 } else { 32 });
+                tx.send(StatusCode::SERVICE_UNAVAILABLE.into_response())
+                    .unwrap();
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(router.route_completion(None, &request, None), respond)
+            })
+            .await
+            .expect("P and D dispatch should both complete");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(pd.pd_load.snapshot().is_empty());
+        }
+        let decodes = pd.worker_registry.get_decode_workers();
+        let admit = |body| {
+            runtime.admit_pair(
+                &workers,
+                &decodes,
+                body,
+                "/v1/completions",
+                None,
+                false,
+                true,
+            )
+        };
+        // A redirected render still supplies ordinary pricing but cannot train a P.
+        let text = json!({"model":"m","prompt":"example"});
+        let redirected = admit(&text).await.unwrap();
+        assert!(redirected.prefill_observation.is_none());
+        drop(redirected);
+        assert!(handle.render().contains("redirected_input"));
+
+        // Install the real bypass hook. Even if this request later falls back
+        // to a full P/D dispatch, it cannot read or record history.
+        let ids = json!({"model":"m","prompt":vec![42;33]});
+        assert!(admit(&ids).await.unwrap().prefill_observation.is_some());
+        crate::server::PdPrefillBypassConfig {
+            policy: Some(crate::server::PdPrefillBypassPolicy::ShortSuffix),
+            ..Default::default()
+        }
+        .prepare(&ctx.router_config)
+        .unwrap()
+        .unwrap()
+        .install(router.as_ref())
+        .unwrap();
+        assert!(admit(&ids).await.unwrap().prefill_observation.is_none());
+        assert!(pd.pd_load.snapshot().is_empty());
+        let metrics = handle.render();
+        assert!(metrics.contains("bypass_enabled"));
+        assert!(
+            metrics.lines().any(|line| {
+                line.contains("phase=\"prefill_history\"")
+                    && (line.contains("reason=\"override\"")
+                        || line.contains("reason=\"eligible_ordinary\""))
+            }),
+            "real admission must consume the history witness: {metrics}"
+        );
+    }
+
     /// The static cold path must dispatch with the exact registrations scored,
     /// not with a pre-wait handle whose URL was re-registered.
     #[tokio::test]
@@ -2865,6 +3088,7 @@ mod tests {
                     "/v1/completions",
                     None,
                     attempt,
+                    None,
                     None,
                     None,
                 )
@@ -4001,6 +4225,7 @@ mod tests {
                         "/v1/completions",
                         None,
                         attempt,
+                        None,
                         None,
                         None,
                     ),
@@ -5452,6 +5677,7 @@ mod tests {
                 "/v1/completions",
                 None,
                 attempt.clone(),
+                None,
                 None,
                 None,
             );
@@ -8249,6 +8475,7 @@ mod tests {
                     None,
                     None,
                     true,
+                    None,
                 )
                 .await;
             assert_eq!(inputs[&url].image.is_some(), !epd);
@@ -9491,6 +9718,7 @@ mod tests {
                 affinity_key,
                 session_key,
                 session_hold,
+                ..
             } = router
                 .runtime
                 .admit_pair_with_tokens(
@@ -9584,6 +9812,7 @@ mod tests {
             affinity_key,
             session_key,
             session_hold,
+            ..
         } = router
             .runtime
             .admit_pair_with_tokens(
@@ -9970,6 +10199,7 @@ mod tests {
                 affinity_key,
                 session_key,
                 session_hold,
+                ..
             } = router
                 .runtime
                 .admit_pair_with_tokens(
