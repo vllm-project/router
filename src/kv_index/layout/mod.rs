@@ -12,7 +12,7 @@ mod evidence;
 mod restore;
 
 pub(super) use evidence::full_attention_matches;
-pub(super) use evidence::{credit_from_pages, TailDrop};
+pub(super) use evidence::{credit_from_pages, DraftWindows, TailDrop};
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use restore::common_reusable_tokens;
 pub(super) use restore::{AlignedTailDrop, DenseLookup};
