@@ -235,6 +235,7 @@ impl AdmissionTransaction<'_> {
                         .and_then(|hints| hints.expected_output_tokens);
                 }
                 let now = Instant::now();
+                decision.in_flight_private_tokens.clear();
                 decision.paused_at = Some(now);
                 decision.pause_when_idle = false;
                 decision.ttl_deadline = None;

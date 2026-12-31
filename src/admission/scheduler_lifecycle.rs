@@ -346,6 +346,15 @@ impl Admission {
             .cloned()
             .zip(actual_output_tokens);
         if let Some(decision) = state.decisions.get_mut(dispatch.program()) {
+            decision
+                .in_flight_private_tokens
+                .remove(&dispatch.attempt_id());
+            if runtime_after
+                .as_ref()
+                .is_some_and(|runtime| runtime.in_flight_requests == 0)
+            {
+                decision.in_flight_private_tokens.clear();
+            }
             let previous_context = decision.last_context_tokens;
             let context_growth_tokens = previous_context.and_then(|previous| {
                 let growth = observed_prompt_tokens.saturating_sub(previous);
@@ -602,7 +611,7 @@ impl Admission {
             {
                 self.protect_successor(&mut state, &target_id);
             }
-            Self::adjust_usage(&mut state, &target_id, delta);
+            Self::adjust_usage_for(&mut state, &target_id, Some(dispatch.program()), delta, now);
         }
         if let Some(sample) = request_sample {
             state
@@ -740,7 +749,7 @@ impl Admission {
         if state.runtime.release_idle(program, now) {
             state.capacity_waiters.remove(program);
             if let Some((target_id, tokens)) = active_relief {
-                Self::adjust_usage(state, &target_id, -tokens);
+                Self::adjust_usage_for(state, &target_id, Some(program), -tokens, now);
             }
             state.decisions.remove(program);
             state.bindings.release_program(program);

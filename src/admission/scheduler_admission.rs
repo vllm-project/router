@@ -347,7 +347,13 @@ impl<'a> Arrival<'a> {
                         || ((ledger.config.pd_mode || ledger.capacity_first())
                             && current_tokens < previous_tokens))
                 {
-                    Admission::adjust_usage(state, &placement, current_tokens - previous_tokens);
+                    Admission::adjust_usage_for(
+                        state,
+                        &placement,
+                        Some(&reference),
+                        current_tokens - previous_tokens,
+                        arrived_at,
+                    );
                     if current_tokens < previous_tokens {
                         ledger.wake_capacity_waiters(state);
                     }
@@ -477,7 +483,15 @@ impl Admission {
         {
             return None;
         }
-        state.runtime.restart_attempt(old, now)
+        let replacement = state.runtime.restart_attempt(old, now)?;
+        if let Some(decision) = state.decisions.get_mut(replacement.program()) {
+            if let Some(tokens) = decision.in_flight_private_tokens.remove(&old.attempt_id()) {
+                decision
+                    .in_flight_private_tokens
+                    .insert(replacement.attempt_id(), tokens);
+            }
+        }
+        Some(replacement)
     }
 
     fn activate_binding_only(&self, state: &mut ProgramSchedulerState, program: &ProgramRef) {
@@ -586,9 +600,10 @@ impl Admission {
             }
         }
         if let Some((target, tokens)) = before {
+            let now = Instant::now();
             let decision = state.decisions.get_mut(program).unwrap();
             let remaining = if after.state == ProgramState::Paused {
-                let now = Instant::now();
+                decision.in_flight_private_tokens.clear();
                 decision.paused_at = Some(now);
                 decision.last_pause_reason = Some(ProgramPauseReason::RequestCancelled);
                 decision.rounds_since_activation = 0;
@@ -603,7 +618,7 @@ impl Admission {
             if !self.config.pd_mode && remaining > 0.0 && remaining < tokens {
                 self.protect_successor(&mut state, &target);
             }
-            Self::adjust_usage(&mut state, &target, remaining - tokens);
+            Self::adjust_usage_for(&mut state, &target, Some(program), remaining - tokens, now);
         }
         if after.waiting_requests == 0 {
             state.capacity_waiters.remove(program);
@@ -1206,7 +1221,8 @@ impl Admission {
         } else {
             decision.private_tokens(self.decode_buffer_tokens())
         };
-        Self::adjust_usage(state, target_id, tokens);
+        decision.in_flight_private_tokens.clear();
+        Self::adjust_usage_for(state, target_id, Some(program), tokens, now);
         state.dequeue_bound(program);
         state.runtime.notify_front(program);
         info!(
@@ -1285,6 +1301,7 @@ impl Admission {
         }
         state.capacity_waiters.remove(program);
         if let Some(decision) = state.decisions.get_mut(program) {
+            decision.in_flight_private_tokens.clear();
             decision.paused_at = Some(now);
             decision.last_pause_reason = Some(reason);
             decision.rounds_since_activation = 0;
@@ -1293,7 +1310,7 @@ impl Admission {
             decision.pause_when_idle = false;
             Self::restart_shared_prefix_freshness(decision, now);
         }
-        Self::adjust_usage(state, &target_id, -tokens);
+        Self::adjust_usage_for(state, &target_id, Some(program), -tokens, now);
         info!(
             event = "program_pause",
             program = %program.redacted_id(),
@@ -1470,6 +1487,20 @@ impl AdmissionTransaction<'_> {
                 decision.context = dispatch.context_facts();
                 decision.context_shrink_observations = 0;
             }
+            let dispatch_private = decision.private_tokens_from_context(
+                dispatch.context_tokens(),
+                config.progress_ttl.decode_buffer_tokens,
+                if config.pd_mode {
+                    dispatch.request_hints().expected_output_tokens
+                } else {
+                    None
+                },
+            );
+            decision
+                .in_flight_private_tokens
+                .insert(dispatch.attempt_id(), dispatch_private);
+            decision.dispatch_seq = decision.dispatch_seq.saturating_add(1);
+            decision.record_dispatch(decision.dispatch_seq, dispatch.dispatched_at());
         }
         if freed_capacity {
             ledger.reschedule_waiters(state, Instant::now());
