@@ -222,6 +222,15 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         (None, PERF_JOBS | PD_JOBS),
         (["src/main.rs"], PERF_JOBS | PD_JOBS),
         ([".buildkite/test-nightly.yml"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml", "src/logging.rs"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml", "src/policies/kv_aware.rs"], POLICY_JOBS),
+        (
+            [
+                ".buildkite/test-nightly.yml",
+                "tests/python/e2e/perf/router_policy/cases/pd_merge_new.json",
+            ],
+            {"router-policy-perf-e2e"},
+        ),
         (["tests/python/unit/test_example.py"], set()),
         (["wit/router-middleware.wit"], set()),
         (["src/policies/random.rs"], set()),
@@ -603,9 +612,16 @@ def test_nightly_agentx_job(upload_pipeline, target):
         (["tests/python/e2e/helpers/kv_runtime.py"], True),
         (["docker/Dockerfile.ci"], True),
         ([".buildkite/ci_apt_packages.conf"], True),
-        ([".buildkite/test-ready.yml"], True),
+        ([".buildkite/test-ready.yml"], False),
+        (
+            [
+                ".buildkite/test-ready.yml",
+                "tests/python/e2e/function/mooncake_store/real_worker.py",
+            ],
+            True,
+        ),
         ([".buildkite/ci_mirror_hardwares.yml"], True),
-        ([".buildkite/scripts/upload_pipeline.py"], True),
+        ([".buildkite/scripts/upload_pipeline.py"], False),
         (["tests/python/e2e/perf/baseline.py"], False),
     ],
 )
