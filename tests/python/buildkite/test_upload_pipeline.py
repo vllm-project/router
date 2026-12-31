@@ -203,15 +203,16 @@ def test_ready_upload_filters_l4_jobs(
     assert selected_l4_jobs == expected_l4_jobs
 
 
+AGENTX_JOBS = {f"router-{target}-perf-e2e" for target in ("program", "smg", "dynamo")}
 POLICY_JOBS = {
     "router-policy-perf-e2e",
     "router-policy-pd-disagg-perf-e2e",
 }
-PERF_JOBS = POLICY_JOBS | {"grpc-perf-e2e"}
+PERF_JOBS = POLICY_JOBS | AGENTX_JOBS | {"grpc-perf-e2e"}
 MORI_JOBS = {"pd-disagg-moriio-test", "pd-disagg-moriio-rdma-test"}
 POWER_OF_TWO_JOBS = {"pd-disagg-test", "grpc-pd-disagg-test"}
 PD_JOBS = POWER_OF_TWO_JOBS | MORI_JOBS
-PD_ROUTER_JOBS = PD_JOBS | {"router-policy-pd-disagg-perf-e2e"}
+PD_ROUTER_JOBS = PD_JOBS | AGENTX_JOBS | {"router-policy-pd-disagg-perf-e2e"}
 PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
 
 
@@ -225,6 +226,12 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         (["wit/router-middleware.wit"], set()),
         (["src/policies/random.rs"], set()),
         (["src/logging.rs"], set()),
+        (["src/admission/scheduler_admission.rs"], AGENTX_JOBS),
+        (["tests/python/e2e/perf/router_policy/competitors/launch.py"], AGENTX_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/data/agentx-l4-pd-merge-c8.jsonl"],
+            AGENTX_JOBS,
+        ),
         (["tests/python/e2e/perf/l1_encode/test_l1_encode.py"], set()),
         ([".buildkite/ci_mirror_hardwares.yml"], PERF_JOBS | PD_JOBS),
         (
@@ -233,9 +240,9 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         ),
         (["src/policies/consistent_hash.rs"], MORI_JOBS),
         (["src/policies/power_of_two.rs"], POWER_OF_TWO_JOBS),
-        (["src/policies/kv_aware.rs"], POLICY_JOBS),
-        (["src/kv_index/routing_provider.rs"], POLICY_JOBS),
-        (["src/policies/cache_aware.rs"], PERF_JOBS),
+        (["src/policies/kv_aware.rs"], POLICY_JOBS | AGENTX_JOBS),
+        (["src/kv_index/routing_provider.rs"], POLICY_JOBS | AGENTX_JOBS),
+        (["src/policies/cache_aware.rs"], PERF_JOBS - AGENTX_JOBS),
         (["src/backend/grpc.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
         (["src/routers/factory.rs"], PERF_JOBS | PD_JOBS),
         (["src/policies/registry.rs"], PERF_JOBS | PD_JOBS),
@@ -244,8 +251,14 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         (["src/routers/http/vllm_pd_router.rs"], PD_ROUTER_JOBS),
         (["src/routers/http/pd_request_error.rs"], PD_ROUTER_JOBS),
         (["src/routers/http/producer_stream.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
-        (["src/routers/http/pd_kv_state.rs"], {"router-policy-pd-disagg-perf-e2e"}),
-        (["src/routers/http/router.rs"], {"grpc-perf-e2e", "router-policy-perf-e2e"}),
+        (
+            ["src/routers/http/pd_kv_state.rs"],
+            AGENTX_JOBS | {"router-policy-pd-disagg-perf-e2e"},
+        ),
+        (
+            ["src/routers/http/router.rs"],
+            AGENTX_JOBS | {"grpc-perf-e2e", "router-policy-perf-e2e"},
+        ),
         (["docker/Dockerfile.ci"], PERF_JOBS | POWER_OF_TWO_JOBS),
         ([".buildkite/ci_apt_packages.conf"], PERF_JOBS | POWER_OF_TWO_JOBS),
         ([".buildkite/scripts/install_packages.sh"], PERF_JOBS | PD_JOBS),
@@ -265,11 +278,11 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
         ),
         (
             ["tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py"],
-            POLICY_JOBS,
+            POLICY_JOBS | AGENTX_JOBS,
         ),
         (
             ["src/policies/consistent_hash.rs", "src/policies/kv_aware.rs"],
-            MORI_JOBS | POLICY_JOBS,
+            MORI_JOBS | POLICY_JOBS | AGENTX_JOBS,
         ),
         (["tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh"], {"pd-disagg-test"}),
         (
@@ -281,7 +294,10 @@ PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
             {"pd-disagg-moriio-test"},
         ),
         (["tests/python/e2e/perf/baseline.py"], PERF_JOBS),
-        (["tests/python/e2e/perf/router_policy/stack_launcher.py"], POLICY_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/stack_launcher.py"],
+            POLICY_JOBS | AGENTX_JOBS,
+        ),
         (["tests/python/e2e/perf/grpc/conftest.py"], {"grpc-perf-e2e"}),
         (["benches/backend/bench_prefix_kvhit.py"], {"grpc-perf-e2e"}),
         (["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"], PD_JOBS),
@@ -313,17 +329,22 @@ def test_nightly_policy_inputs_follow_layout(layout, job, upload_test_steps):
     inputs = set()
     for manifest in manifests:
         inputs.add(manifest.relative_to(ROOT).as_posix())
-        inputs.add(
-            json.loads(manifest.read_text(encoding="utf-8-sig"))["runtime"][
-                "trace_path"
-            ]
-        )
+        case = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        if "workload_from" not in case:
+            inputs.add(case["runtime"]["trace_path"])
     for path in sorted(inputs):
         _, steps = upload_test_steps("upload-nightly-pipeline", [path])
-        assert {step["key"] for step in steps if "key" in step} == {
-            "l1-encode-perf-e2e",
-            job,
-        }, path
+        expected = {"l1-encode-perf-e2e", job}
+        if path.endswith(
+            (
+                "_cache_aware.json",
+                "_competitors.json",
+                "_program_kv_aware.json",
+                "agentx-l4-pd-decode-c8.jsonl",
+            )
+        ):
+            expected |= AGENTX_JOBS
+        assert {step["key"] for step in steps if "key" in step} == expected, path
 
 
 @pytest.mark.parametrize(
@@ -537,6 +558,40 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
             },
         }
     ]
+
+
+@pytest.mark.parametrize("target", ["program", "smg", "dynamo"])
+def test_nightly_agentx_job(upload_pipeline, target):
+    pipeline = yaml.safe_load(
+        upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")
+    )
+    (step,) = [
+        item
+        for item in _leaf_steps(pipeline["steps"])
+        if item.get("key") == f"router-{target}-perf-e2e"
+    ]
+    pd = next(
+        item
+        for item in _leaf_steps(pipeline["steps"])
+        if item.get("key") == "router-policy-pd-disagg-perf-e2e"
+    )
+    for key in ("AGENTX_CELL_GAP_SEC", "AGENTX_PORT_SETTLE_SEC"):
+        assert step["env"][key] == pd["env"][key]
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 4
+    assert pod["nodeSelector"]["vllm.ai/ci-pool"] == "l4-isolated"
+    assert step["if"] == 'build.env("ROCM_ONLY") != "1"'
+    assert "image-build" in step["depends_on"]
+    command = "\n".join(step["command"])
+    if target == "program":
+        assert "test_router_policy_scenarios.py --program" in command
+        assert "competitors/install.sh" not in command
+    else:
+        assert command.index(f"competitors/install.sh {target}") < command.index(
+            f"test_router_policy_scenarios.py --competitor {target}"
+        )
+    assert "tests/python/e2e/results/perf/router_policy/**/*" in step["artifact_paths"]
+    assert "tests/python/e2e/run/perf/router_policy/c*-*/**/*" in step["artifact_paths"]
 
 
 @pytest.mark.parametrize(

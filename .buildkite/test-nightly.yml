@@ -414,7 +414,7 @@ steps:
         depends_on:
           - "upload-nightly-pipeline"
           - "image-build"
-        env:
+        env: &agentx_timing
           AGENTX_CELL_GAP_SEC: "${AGENTX_CELL_GAP_SEC:-15}"
           AGENTX_PORT_SETTLE_SEC: "${AGENTX_PORT_SETTLE_SEC:-5}"
         command: python -m pytest -p tests.python.helpers.perf_job_retry --perf-job-retry-suite=router-policy-pd -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py -k 'pd_disagg and c8'
@@ -422,6 +422,97 @@ steps:
         artifact_paths:
           - "tests/python/e2e/results/perf/router_policy/**/*"
           - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
+
+      - label: ":bar_chart: Perf · AgentX Router Program (c8)"
+        key: "router-program-perf-e2e"
+        source_file_dependencies: &agentx_dependencies
+          - .buildkite/test-nightly.yml
+          - src/main.rs
+          - src/routers/factory.rs
+          - src/policies/registry.rs
+          - src/routers/http/dp_utils.rs
+          - docker/Dockerfile.ci
+          - .buildkite/ci_apt_packages.conf
+          - .buildkite/ci_mirror_hardwares.yml
+          - .buildkite/scripts/install_packages.sh
+          - src/backend/
+          - src/routers/http/producer_stream.rs
+          - pytest.ini
+          - conftest.py
+          - tests/python/conftest.py
+          - tests/python/helpers/
+          - tests/python/e2e/perf/*.py
+          - src/policies/kv_aware.rs
+          - src/policies/kv_aware/
+          - src/kv_index/
+          - tests/python/e2e/perf/router_policy/*.py
+          - src/routers/http/router.rs
+          - src/routers/http/router/
+          - src/policies/regular.rs
+          - src/routers/http/vllm_pd_router.rs
+          - src/routers/http/vllm_pd_router/
+          - src/routers/http/pd_router.rs
+          - src/routers/http/pd_types.rs
+          - src/routers/http/pd_request_error.rs
+          - src/policies/factory.rs
+          - src/routers/http/pd_kv_state.rs
+          - src/admission/
+          - src/program_scheduling/
+          - src/metrics.rs
+          - tests/python/e2e/perf/router_policy/competitors/
+          - tests/python/e2e/perf/router_policy/cases/pd_*_cache_aware.json
+          - tests/python/e2e/perf/router_policy/cases/pd_*_competitors.json
+          - tests/python/e2e/perf/router_policy/cases/pd_*_program_kv_aware.json
+          - tests/python/e2e/perf/router_policy/data/agentx-l4-pd-decode-c8.jsonl
+          - tests/python/e2e/perf/router_policy/data/agentx-l4-pd-merge-c8.jsonl
+          - tests/python/e2e/perf/router_policy/data/extract_agentx*.py
+        if: build.env("ROCM_ONLY") != "1"
+        timeout_in_minutes: 180
+        mirror_hardwares: l4_4
+        depends_on:
+          - "upload-nightly-pipeline"
+          - "image-build"
+        env: *agentx_timing
+        command: python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --program
+        artifact_paths:
+          - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
+          - "tests/python/e2e/results/perf/router_policy/**/*"
+
+      - label: ":bar_chart: Perf · AgentX SMG (c8)"
+        key: "router-smg-perf-e2e"
+        source_file_dependencies: *agentx_dependencies
+        if: build.env("ROCM_ONLY") != "1"
+        timeout_in_minutes: 180
+        mirror_hardwares: l4_4
+        depends_on:
+          - "upload-nightly-pipeline"
+          - "image-build"
+        env: *agentx_timing
+        command: |
+          set -e
+          bash tests/python/e2e/perf/router_policy/competitors/install.sh smg
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --competitor smg
+        artifact_paths:
+          - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
+          - "tests/python/e2e/results/perf/router_policy/**/*"
+
+      - label: ":bar_chart: Perf · AgentX Dynamo (c8)"
+        key: "router-dynamo-perf-e2e"
+        source_file_dependencies: *agentx_dependencies
+        if: build.env("ROCM_ONLY") != "1"
+        timeout_in_minutes: 180
+        mirror_hardwares: l4_4
+        depends_on:
+          - "upload-nightly-pipeline"
+          - "image-build"
+        env: *agentx_timing
+        command: |
+          set -e
+          bash tests/python/e2e/perf/router_policy/competitors/install.sh dynamo
+          python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --competitor dynamo
+        artifact_paths:
+          - "tests/python/e2e/run/perf/router_policy/c*-*/**/*"
+          - "tests/python/e2e/results/perf/router_policy/**/*"
 
   - group: "AMD Test"
     key: "pd-disagg-moriio-tests"
