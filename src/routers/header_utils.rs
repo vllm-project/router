@@ -1,5 +1,8 @@
 use axum::body::Body;
 use axum::extract::Request;
+use axum::http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE,
+};
 use axum::http::HeaderMap;
 
 use crate::policies::RequestHeaders;
@@ -61,6 +64,84 @@ pub fn sanitize_request_headers(headers: &HeaderMap) -> HeaderMap {
         }
     }
     forwarded
+}
+
+/// Options for copying client headers onto a request whose JSON body is
+/// rewritten by the router.
+#[derive(Default)]
+pub struct ForwardedRequestHeaders<'a> {
+    /// Worker API key configured on the router. When present it replaces the
+    /// client's Authorization header.
+    pub api_key: Option<&'a str>,
+    /// Rank selected by the router. When present it replaces a client-supplied
+    /// X-data-parallel-rank.
+    pub dp_rank: Option<usize>,
+    /// Strip the client's Accept-Encoding and request an uncompressed body for
+    /// response usage observers.
+    pub identity_encoding: bool,
+    /// The request body is parsed and re-serialized, so headers describing the
+    /// original bytes must not be relayed.
+    pub body_reencoded: bool,
+    /// Router-owned headers that must not be copied from the client.
+    pub router_owned: &'a [&'a str],
+}
+
+/// Copy sanitized client headers onto a forwarding request and apply the
+/// router-owned auth, DP rank and encoding headers after the client values.
+pub fn apply_forwarded_request_headers(
+    mut request: reqwest::RequestBuilder,
+    headers: Option<&HeaderMap>,
+    options: ForwardedRequestHeaders<'_>,
+) -> reqwest::RequestBuilder {
+    if let Some(headers) = headers {
+        for (name, value) in &sanitize_request_headers(headers) {
+            let name_str = name.as_str();
+            let stale_body_header = options.body_reencoded
+                && (name == CONTENT_ENCODING
+                    || matches!(
+                        name_str,
+                        "content-digest" | "repr-digest" | "digest" | "content-md5"
+                    ));
+            if name == CONTENT_LENGTH
+                || name == CONTENT_TYPE
+                || stale_body_header
+                || (options.api_key.is_some() && name == AUTHORIZATION)
+                || (options.dp_rank.is_some() && name_str == "x-data-parallel-rank")
+                || (options.identity_encoding && name == ACCEPT_ENCODING)
+                || options
+                    .router_owned
+                    .iter()
+                    .any(|owned| name_str.eq_ignore_ascii_case(owned))
+                || TRACE_HEADER_NAMES.contains(&name_str)
+            {
+                continue;
+            }
+            request = request.header(name, value);
+        }
+    }
+    if options.identity_encoding {
+        request = request.header(ACCEPT_ENCODING, "identity");
+    }
+    if let Some(key) = options.api_key {
+        request = request.header(AUTHORIZATION, format!("Bearer {key}"));
+    }
+    if let Some(rank) = options.dp_rank {
+        request = request.header("x-data-parallel-rank", rank.to_string());
+    }
+    request
+}
+
+/// True when a response carries a content coding other than `identity`.
+///
+/// Usage observers inspect the wire bytes directly, so a compressed success
+/// response cannot be parsed as JSON or SSE.
+pub fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        !value
+            .as_bytes()
+            .trim_ascii()
+            .eq_ignore_ascii_case(b"identity")
+    })
 }
 
 /// Field names that a `Connection` header points at.
@@ -359,5 +440,48 @@ mod tests {
                 .map(|(_, value)| value.as_str()),
             Some("Bearer token")
         );
+    }
+
+    #[test]
+    fn test_apply_forwarded_request_headers_owns_auth_rank_identity_and_reencoded_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer client-key".parse().unwrap());
+        headers.insert("x-data-parallel-rank", "0".parse().unwrap());
+        headers.insert("accept-encoding", "gzip, br".parse().unwrap());
+        headers.insert("content-encoding", "gzip".parse().unwrap());
+        headers.insert("content-digest", "sha-256=stale".parse().unwrap());
+        headers.insert("x-request-id", "client-id".parse().unwrap());
+        headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+        headers.insert("x-custom", "kept".parse().unwrap());
+
+        let request = apply_forwarded_request_headers(
+            reqwest::Client::new().post("https://worker.invalid/v1/messages"),
+            Some(&headers),
+            ForwardedRequestHeaders {
+                api_key: Some("router-key"),
+                dp_rank: Some(1),
+                identity_encoding: true,
+                body_reencoded: true,
+                router_owned: &["x-request-id"],
+            },
+        )
+        .build()
+        .unwrap();
+        let sent = request.headers();
+
+        assert_eq!(sent.get_all("authorization").iter().count(), 1);
+        assert_eq!(sent["authorization"], "Bearer router-key");
+        assert_eq!(sent.get_all("x-data-parallel-rank").iter().count(), 1);
+        assert_eq!(sent["x-data-parallel-rank"], "1");
+        assert_eq!(sent.get_all("accept-encoding").iter().count(), 1);
+        assert_eq!(sent["accept-encoding"], "identity");
+        assert_eq!(sent["anthropic-version"], "2023-06-01");
+        assert_eq!(sent["x-custom"], "kept");
+        for dropped in ["content-encoding", "content-digest", "x-request-id", "host"] {
+            assert!(
+                !sent.contains_key(dropped),
+                "{dropped} must not be forwarded"
+            );
+        }
     }
 }

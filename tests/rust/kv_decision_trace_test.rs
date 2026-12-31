@@ -1361,12 +1361,6 @@ async fn route_bypass(
     spans
 }
 
-fn bypass_layout(publisher: &kv_fixture::KvPublisher) -> Value {
-    let mut layout = json!(publisher.layout("trace-model", 16));
-    layout["nixl_pull_local_prefill"] = json!(true);
-    layout
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn http_bypass_dispatch_belongs_to_decode() {
     let (_session, exporter) = trace_session().await;
@@ -1395,7 +1389,7 @@ async fn assert_http_bypass(exporter: &InMemorySpanExporter, id: u64, kv_prefill
         .route("/kv_event_sources", get(Json(sources)))
         .route(
             "/kv_routing_capabilities",
-            get(Json(bypass_layout(&publisher))),
+            get(Json(publisher.layout("trace-model", 16))),
         );
     let p = HttpWorker::spawn(true, false, false).await;
     let d =
@@ -1405,7 +1399,7 @@ async fn assert_http_bypass(exporter: &InMemorySpanExporter, id: u64, kv_prefill
     assert_http_dispatch(&spans, &d, "decode");
     let calls = d.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].0["kv_transfer_params"]["max_local_prefill_tokens"].is_u64());
+    assert!(calls[0].0.get("kv_transfer_params").is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1414,6 +1408,7 @@ async fn grpc_bypass_dispatch_belongs_to_decode() {
 
     let (_session, exporter) = trace_session().await;
     let publisher = kv_fixture::KvPublisher::bind();
+    let layout = publisher.layout("trace-model", 16);
     let sources = KvEventSourcesResponse {
         sources: vec![pb::KvEventSource {
             transport: "zmq".into(),
@@ -1423,7 +1418,7 @@ async fn grpc_bypass_dispatch_belongs_to_decode() {
             data_parallel_rank: Some(0),
             ..Default::default()
         }],
-        kv_routing_capabilities: Some(serde_json::to_vec(&bypass_layout(&publisher)).unwrap()),
+        kv_routing_capabilities: Some(serde_json::to_vec(&layout).unwrap()),
     };
     let p = MockVllmRsServer::spawn().await;
     let d = MockVllmRsServer::spawn_with_kv_event_sources(16, "trace-model", sources).await;
@@ -1431,7 +1426,7 @@ async fn grpc_bypass_dispatch_belongs_to_decode() {
     assert!(p.captured().is_empty());
     let calls = d.captured();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].kv_transfer_params.as_ref().unwrap()["max_local_prefill_tokens"].is_u64());
+    assert!(calls[0].kv_transfer_params.is_none());
 }
 
 #[tokio::test(flavor = "current_thread")]

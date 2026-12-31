@@ -55,7 +55,7 @@ width. `f32` and `f64` are floating-point values. Python's `integer` and
 | `--max-payload-size` | `usize` | `536870912` | `integer` | `536870912` | Maximum request body size in bytes; the default is 512 MiB. |
 | `--request-timeout-secs` | `u64` | `1800` | `integer` | `1800` | Request timeout in seconds. |
 | `--listen-backlog` | `u32` | `128` | `integer` | `128` | `listen(2)` backlog of the client-facing socket: how many completed connections can wait to be accepted. The kernel caps it at `net.core.somaxconn`. Raise it for clients that open many connections at once. Accepted range: 1 to 2147483647 in both CLIs. |
-| `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP SSE hand-off. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
+| `--sse-forward-stall-timeout-secs` | `u64` | `120` | `integer` | `120` | Maximum wait for downstream queue capacity on each bounded HTTP or parsed gRPC SSE hand-off and for Prefill once the parsed gRPC Decode buffer fills in concurrent P/D. Defaults to 120 seconds. Must be greater than 0. Independent of the upstream request timeout. |
 | `--pool-idle-timeout-secs` | `u64` | `2` | — | — | Idle lifetime for pooled backend HTTP connections in seconds; 0 disables reuse. |
 | `--max-concurrent-requests` | `usize` | `32768` | `integer` | `32768` | Token bucket capacity for request admission; does not enforce a hard limit on in-flight requests. |
 | `--queue-size` | — | — | `integer` | `100` | Pending request queue capacity; `0` disables queuing and returns 429 when full. |
@@ -111,8 +111,13 @@ and the Rust OpenAI backend use different configuration paths. See
 | `--kv-penalty-external` | `f64` | `0.6` | `float` | `0.6` | Transfer credit for an authorized external KV source. Worker events alone cannot establish shared-pool residency. |
 | `--kv-penalty-disk` | `f64` | `0.3` | `float` | `0.3` | Disk-tier KV transfer credit for kv_aware. |
 | `--kv-aware-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle affinity TTL in seconds (1–31536000); unset disables affinity. In PD mode, applies only to decode. |
-| `--session-affinity` | `off, hard` | `off` | `off, hard` | `off` | Hard pin in front of a stateless policy. `off` leaves current launch lines unchanged. Regular HTTP router only; P/D and OpenAI modes log a warning and leave it off. |
-| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard session pin is forgotten. Must be 1–31536000 with `--session-affinity hard`; ignored while `off`. |
+| `--kv-aware-completion-history` | `flag` | `false` | `flag` | `false` | Use [recent prompt prefixes](load_balancing/kv_aware.md#optional-prefix-history) to break ties between `kv_aware` workers. |
+| `--session-affinity` | `off, hard, soft` | `off` | `off, hard, soft` | `off` | [Session pin](load_balancing/README.md#session-pin) in front of a stateless policy. `hard` never moves because of load. `soft` keeps the pin while its load is below `ceil((sum(load)+1)/n)` and otherwise places again with `--policy`. `kv_aware`, `sticky_least_loaded`, `consistent_hash`, and `rendezvous_hash` keep their own placement and log a warning; so does OpenAI mode. In P/D it pins both stages, and a stage flag overrides one stage; see [upgrading a P/D deployment](load_balancing/README.md#upgrading-a-pd-deployment). |
+| `--session-affinity-ttl-secs` | `u64` | `7200` | `integer` | `7200` | Idle seconds before a hard or soft session pin is forgotten. Must be 1–31536000 while the pin is on; ignored while `off`. |
+| `--prefill-session-affinity` | `off, hard, soft` | `unset` | `off, hard, soft` | `unset` | P/D prefill session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
+| `--decode-session-affinity` | `off, hard, soft` | `unset` | `off, hard, soft` | `unset` | P/D decode session pin; unset inherits `--session-affinity`. Ignored with a warning without `--vllm-pd-disaggregation` or `--enable-igw`. |
+| `--prefill-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D prefill pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
+| `--decode-session-affinity-ttl-secs` | `u64` | `unset` | `integer` | `unset` | Idle seconds for the P/D decode pin (1–31536000); unset inherits `--session-affinity-ttl-secs`. Ignored with a warning while that pin is off. |
 | `--prefix-preparation-timeout-ms` | `u64` | `1000` | `integer` | `1000` | Deadline in milliseconds (1–60000) shared by one request's candidate HTTP workers to prepare token IDs through `/render` or `/tokenize`, used by `cache_aware` and `kv_aware`. A worker that has not answered by then has no prepared tokens for that request. |
 | `--cache-threshold` | `f32` | `0.3` | `float` | `0.3` | Cache-match threshold from 0.0 to 1.0 for cache-aware routing. |
 | `--balance-abs-threshold` | `usize` | `64` | `integer` | `64` | Cache-aware load balancing absolute threshold; used together with the relative threshold. |
@@ -127,7 +132,9 @@ is triggered when both `(max_load - min_load) > balance_abs_threshold` and
 consistent-hash virtual-node count, which is `160`. In the regular router,
 `power_of_two` load polling uses `--worker-startup-check-interval` (default
 `30` seconds) from either CLI. The internal policy configuration's
-`load_check_interval_secs` value is not used by this polling loop. See
+`load_check_interval_secs` value is not used by this polling loop. The poll
+is vLLM `GET /load`. Enable `--enable-server-load-tracking` on each HTTP
+worker; the default all-zero body is discarded. See
 [routing policies](load_balancing/README.md).
 
 Without service discovery, `power_of_two` requires at least two workers. A
@@ -137,7 +144,7 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 
 | Option | Rust value | Rust default | Python value | Python default | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--epd-config` | `string` | `unset` | — | — | JSON encoder orchestration configuration for Rust E+PD or E/P/D routing. |
+| `--epd-config` | `string` | `unset` | `string` | `unset` | JSON encoder orchestration for Rust E+PD or E/P/D routing. Rust gRPC EPD with `Prompt.Media` needs vLLM 0.36.0 or later. Startup and later worker adds refuse a gRPC encoder or consumer older than that, or whose engine version is empty or unreadable. See [EPD routing](epd.md). |
 | `--vllm-pd-disaggregation` | `flag` | `false` | `flag` | `false` | Enable vLLM prefill/decode (PD) routing. |
 | `--prefill` | `URL [PORT or none] (repeatable)` | `[]` | `string [1..] (repeatable)` | `unset` | Add one prefill URL and optional bootstrap port: `--prefill URL [PORT]`. Omit the port or pass `none` for no bootstrap port. |
 | `--decode` | `string (repeatable)` | `[]` | `string (repeatable)` | `unset` | Add one decode URL per occurrence: `--decode URL`. |
@@ -146,8 +153,8 @@ PD stage using an explicit power-of-two policy needs two workers for that stage.
 | `--pd-kv-events` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Static prefill or decode KV publishers as URL=ENDPOINT[,ENDPOINT...]; a source belongs to a stage whose policy is kv_aware. Endpoints follow DP-rank order; block size is 16. |
 | `--pd-pair` | `string (repeatable)` | `[]` | `string (repeatable)` | `[]` | Restrict a mixed P/D pool to transfer-compatible pairs as `PREFILL=DECODE[,DECODE...]`. |
 | `--pd-bypass-policy` | `PdPrefillBypassPolicy` | unset | `short_suffix, busy_prefill, short_suffix_or_busy_prefill` | unset | [Prefill bypass](load_balancing/kv_aware.md#prefill-bypass) is off by default. Both CLIs accept all three policies. |
-| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | D must have a cached prefix and fewer uncached tokens than this limit (minimum `2`). |
-| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | D must compute less than this fraction of the prompt for `short_suffix`. Range `(0, 1]`. |
+| `--pd-bypass-d-max-tokens` | `usize` | `2048` | `integer` | `2048` | D must have a cached prefix and an estimated uncached token count below this limit (minimum `2`). |
+| `--pd-bypass-d-max-ratio` | `f64` | `0.7` | `float` | `0.7` | The estimated uncached fraction on D must be below this value for `short_suffix`. Range `(0, 1]`. |
 | `--pd-bypass-p-busy-ratio` | `f64` | unset | `float` | unset | P is busy above this fraction of its batch token budget. Required for `busy_prefill` and `short_suffix_or_busy_prefill`. |
 
 PD workers can come from static URLs, vLLM ZMQ discovery, or Kubernetes
@@ -288,12 +295,13 @@ has tracing support.
 | `--api-key-validation-urls` | `string [0..] (repeatable)` | `[]` | — | — | Validation URLs; an empty list falls back to comma-separated `API_KEY_VALIDATION_URLS` from the environment or `.env`. |
 
 When `--api-key` is set, the router sends it as a Bearer token on its own HTTP
-requests to workers, including health checks, cache flushes, and load queries.
-For P/D, flush and load probes send it only to workers configured at startup.
-Health checks for workers registered through `--enable-igw` remain anonymous.
-With `--allow-plaintext-grpc-worker-auth`, configured `grpc://` transports use
-the token for health, inference and control RPCs.
-Clients authenticate to the router separately with `--api-key-validation-urls`.
+requests to workers, including health checks, cache flushes, and load queries
+(`GET /load`). For P/D, flush and load probes send it only to workers
+configured at startup. Health checks for workers registered through
+`--enable-igw` remain anonymous. With `--allow-plaintext-grpc-worker-auth`,
+configured `grpc://` transports, including encoder URLs from `--epd-config`,
+use the token for health, inference and control RPCs. Clients authenticate to
+the router separately with `--api-key-validation-urls`.
 
 The startup wait and `add_worker` always probe `/health`, regardless of
 `--health-check-endpoint`.
