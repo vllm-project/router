@@ -333,6 +333,10 @@ impl PdRuntime {
             })
         })
         .await;
+        let prefill_stage = prepared
+            .as_ref()
+            .ok()
+            .and_then(|_| stage_metrics::stage(MetricStage::PrefillDispatch));
         let prefill_response = match prepared {
             Ok(prepared) => prepared.send().instrument(dispatch).await,
             Err(error) => {
@@ -350,6 +354,7 @@ impl PdRuntime {
                 program_prefill.and_then(|program| program.permit),
             )
             .await?;
+        drop(prefill_stage);
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
@@ -373,6 +378,7 @@ impl PdRuntime {
         // target can be chosen against live state without delaying dispatch:
         // the decode request body is built from this same response.
         if let Some(commit) = commit {
+            let _routing_stage = stage_metrics::stage(MetricStage::Route);
             let pinned = self.prefill_pinned_to_provisional(
                 prefill_worker.as_ref(),
                 Some(&prefill_response_json),
@@ -543,6 +549,7 @@ impl PdRuntime {
         // deadline covers its preparation as it covers Prefill's on P/D.
         let prepared = prepare_before_dispatch(deadline, async {
             if let Some(commit) = commit {
+                let _routing_stage = stage_metrics::stage(MetricStage::Route);
                 decode_worker = self
                     .select_and_commit_decode(attempt, commit, &request, headers, false)
                     .await?;
@@ -620,10 +627,17 @@ impl PdRuntime {
     {
         let base = prefill_base.to_owned();
         let pending = attempt.clone();
+        // A pending leg can move to a drain task without the request's task-local state.
+        let prefill_stage = stage_metrics::stage(MetricStage::PrefillDispatch);
+        let decode_stage = stage_metrics::stage(MetricStage::DecodeDispatch);
         let mut p = Box::pin(async move {
+            let _stage = prefill_stage;
             Self::consume_prefill_response(prefill.await, &base, &pending, prefill_permit).await
         });
-        let mut d = Box::pin(decode);
+        let mut d = Box::pin(async move {
+            let _stage = decode_stage;
+            decode.await
+        });
         let (prefill_result, early_decode) = tokio::select! {
             result = &mut p => (result, None),
             result = &mut d => {
@@ -784,6 +798,7 @@ impl PdRuntime {
             .await
         } else {
             let prefill_fut = async {
+                let _stage = stage_metrics::stage(MetricStage::PrefillDispatch);
                 self.finish_prefill_response(
                     prefill.await,
                     &prefill_base_url,
@@ -794,7 +809,11 @@ impl PdRuntime {
                 .await
             };
             // Only expand the optional JSON once both legs have completed.
-            prefill_first(prefill_fut, decode)
+            let decode_fut = async {
+                let _stage = stage_metrics::stage(MetricStage::DecodeDispatch);
+                decode.await
+            };
+            prefill_first(prefill_fut, decode_fut)
                 .await
                 .map(|(bytes, response)| (serde_json::from_slice::<Value>(&bytes).ok(), response))
         };

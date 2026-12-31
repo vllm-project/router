@@ -11,6 +11,7 @@ impl PdRuntime {
         turn: AuthorizedTurn<'_>,
     ) -> Response {
         let AuthorizedTurn {
+            mut routing_stage,
             runtime,
             mut completion,
             decode_targets,
@@ -71,6 +72,7 @@ impl PdRuntime {
                         warm_remote.clone(),
                         &mut RunningTurn(&mut completion),
                         &self.pd_router.pd_load,
+                        &mut routing_stage,
                     )
                     .await;
                     // Only a declined turn is counted by the cold path. A rejection
@@ -115,6 +117,7 @@ impl PdRuntime {
         // its semaphore: a batch that never runs Prefill must not queue on it.
         let skip_prefill_gate =
             self.skip_copied_completion_prefill(path, &request, prefill_worker.as_ref());
+        drop(routing_stage);
         let permit = if skip_prefill_gate {
             if let Err(error) = runtime.check_queue_budget(completion.dispatch()) {
                 completion.finish(false);

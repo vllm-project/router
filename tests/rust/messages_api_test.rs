@@ -132,6 +132,21 @@ async fn messages_passthrough_forwards_body_unchanged() {
 }
 
 #[tokio::test]
+async fn messages_records_preprocessing_and_routing_once() {
+    let ctx = Ctx::new(PolicyConfig::RoundRobin, vec![worker_config(0.0)], |_| {}).await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (status, _) = ctx.post(&agent_body(None, "hi").to_string(), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let scrape = recorder.handle().render();
+    for stage in ["preprocess", "route"] {
+        let count = format!(r#"vllm_router_stage_duration_seconds_count{{stage="{stage}"}} 1"#);
+        assert!(scrape.lines().any(|line| line == count), "{scrape}");
+    }
+    ctx.shutdown().await;
+}
+
+#[tokio::test]
 async fn messages_invalid_json_uses_anthropic_error_shape() {
     let ctx = Ctx::new(PolicyConfig::RoundRobin, vec![worker_config(0.0)], |_| {}).await;
     let (status, resp) = ctx.post("{not json", &[]).await;

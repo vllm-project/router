@@ -245,6 +245,7 @@ impl PdRuntime {
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Response {
+        let routing_stage = stage_metrics::stage(MetricStage::Route);
         let (
             prefill_worker,
             decode_worker,
@@ -267,6 +268,7 @@ impl PdRuntime {
                 return (StatusCode::SERVICE_UNAVAILABLE, error).into_response();
             }
         };
+        drop(routing_stage);
         // The admission-time decode pick is provisional when the commitment is
         // deferred: it seeds the request id and the Prefill parameters only.
         let commit = attempt.decode_pending_commit().then(|| {
@@ -307,12 +309,14 @@ impl PdRuntime {
         headers: Option<&HeaderMap>,
     ) -> Response {
         // Body is already a serde_json::Value, use it directly
+        stage_metrics::end_preprocess();
         let request_json = body;
 
         if self.use_discovery {
             // Discovery mode - use vLLM-specific two-stage processing
             self.process_vllm_request(request_json, path, headers).await
         } else {
+            let routing_stage = stage_metrics::stage(MetricStage::Route);
             // Direct URL mode - use worker registry, filtered by availability
             if let Some(state) = &self.pd_router.kv_state {
                 state.start_prefill_observer();
@@ -369,6 +373,7 @@ impl PdRuntime {
                         .into_response();
                 }
             };
+            drop(routing_stage);
             let prefill_idx = selection.prefill.worker_index;
             let decode_idx = selection.decode.worker_index;
 

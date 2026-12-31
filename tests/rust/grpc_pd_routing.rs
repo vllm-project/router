@@ -4012,3 +4012,53 @@ async fn grpc_pd_releases_prefill_charge_when_the_stream_is_cancelled() {
     wait_gauge(&prefill, 0.0).await;
     assert_eq!(prefill.aborts(), [prefill.captured()[0].request_id.clone()]);
 }
+
+#[tokio::test]
+async fn grpc_pd_does_not_record_http_preprocessing_for_rejected_messages() {
+    use axum::{body::Body, http::Request};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    use vllm_router_rs::{
+        routers::RouterFactory,
+        server::{build_app, AppState},
+    };
+
+    let p = program_prefill(None).await;
+    let d = MockVllmRsServer::spawn().await;
+    let context = create_test_context(RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(p.grpc_url.clone(), None)],
+            decode_urls: vec![d.grpc_url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        },
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    });
+    let router = Arc::from(RouterFactory::create_router(&context).await.unwrap());
+
+    let app = build_app(
+        Arc::new(AppState {
+            router,
+            context,
+            concurrency_queue_tx: None,
+            router_manager: None,
+        }),
+        1024,
+        vec![],
+        vec![],
+        false,
+    );
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let request = Request::post("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"test-model","max_tokens":8,"messages":[{"role":"user","content":"hello"}]}"#)).unwrap();
+    assert_eq!(app.oneshot(request).await.unwrap().status(), 400);
+    let scrape = recorder.handle().render();
+    assert!(
+        !scrape.contains("vllm_router_stage_duration_seconds_count{"),
+        "{scrape}"
+    );
+}

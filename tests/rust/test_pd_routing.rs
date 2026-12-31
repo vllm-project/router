@@ -226,6 +226,53 @@ mod test_pd_routing {
         Load(&'static [&'static str]),
     }
 
+    async fn assert_decode_only_stages(
+        router: Box<dyn RouterTrait>,
+        context: Arc<AppContext>,
+        body: Value,
+    ) {
+        use tower::ServiceExt;
+        use vllm_router_rs::server::{build_app, AppState};
+        let state = Arc::new(AppState {
+            router: Arc::from(router),
+            context,
+            concurrency_queue_tx: None,
+            router_manager: None,
+        });
+        let app = build_app(state, 1024 * 1024, vec![], vec![], true);
+        let request = axum::http::Request::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        assert_eq!(app.oneshot(request).await.unwrap().status(), StatusCode::OK);
+        let scrape = recorder.handle().render();
+        assert!(
+            scrape.contains(r#"vllm_router_stage_duration_seconds_count{stage="route"} 2"#),
+            "{scrape}"
+        );
+        assert!(scrape.contains(r#"vllm_router_stage_requests{stage="route"} 0"#));
+        assert!(scrape
+            .contains(r#"vllm_router_stage_duration_seconds_count{stage="decode_dispatch"} 1"#));
+        assert!(!scrape
+            .contains(r#"vllm_router_stage_duration_seconds_count{stage="prefill_dispatch"}"#));
+    }
+
+    #[tokio::test]
+    async fn multi_prompt_decode_only_times_deferred_selection() {
+        let decode = post(|| async { Json(json!({"choices": []})) });
+        let (router, (context, server, _)) = start_pd(
+            pd_app(decode, false),
+            Some((&Case::Stock, &KvPublisher::bind())),
+        )
+        .await;
+        // KV-aware Decode selects again at dispatch, even when the batch skips Prefill.
+        let body = json!({"model":"mock-model","prompt":[[1,2],[3,4]],"max_tokens":8});
+        assert_decode_only_stages(router, context, body).await;
+        server.abort();
+    }
+
     async fn check_bypass(policy: Policy, case: Case) {
         let stock = matches!(case, Case::Stock | Case::Static);
         let publisher = if stock {
@@ -337,6 +384,9 @@ mod test_pd_routing {
             cold["prompt"][0] = json!(1234);
             assert_eq!(send(cold).await.status(), StatusCode::OK);
             assert_eq!(take(), ["P", "D"]);
+
+            assert_decode_only_stages(router, context, completion("warm")).await;
+            assert_eq!(take(), ["local"]);
         } else if let Case::Load(after) = case {
             warm().await;
             // With 68 of 100 tokens uncached, only a busy P can trigger bypass.

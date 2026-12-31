@@ -18,6 +18,7 @@ use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
 };
 use super::router::prepare_error_status;
+use super::stage_metrics::{self, Stage as MetricStage};
 use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
@@ -1505,6 +1506,8 @@ impl VllmPDRouter {
         path: &str,
         prompts: Option<&Arc<[Vec<u32>]>>,
     ) -> Result<Option<AuthorizedTurn<'a>>, crate::program_core::ScheduleError> {
+        stage_metrics::end_preprocess();
+        let mut routing_stage = stage_metrics::stage(MetricStage::Route);
         let discovery = prompts.is_none() && self.runtime.use_discovery;
         let decode_targets = pd_program_adapter::decode_targets(
             &self.runtime.pd_router.worker_registry,
@@ -1525,20 +1528,27 @@ impl VllmPDRouter {
             path,
             prompts,
         };
-        let completion = runtime
-            .acquire(
-                headers,
-                request,
-                path,
-                (&decode_targets, eligibility),
-                prompts.map(AsRef::as_ref),
-                runtime
-                    .scheduler
-                    .uses_kv_aware_binding()
-                    .then_some(&scorer as &dyn crate::program_core::SessionRankScorer),
-            )
-            .await?;
-        Ok(completion.map(|completion| AuthorizedTurn {
+        let admission = runtime.acquire(
+            headers,
+            request,
+            path,
+            (&decode_targets, eligibility),
+            prompts.map(AsRef::as_ref),
+            runtime
+                .scheduler
+                .uses_kv_aware_binding()
+                .then_some(&scorer as &dyn crate::program_core::SessionRankScorer),
+        );
+        let Some(completion) =
+            stage_metrics::admission_wait(admission, routing_stage.as_mut()).await?
+        else {
+            if let Some(stage) = routing_stage {
+                stage.discard();
+            }
+            return Ok(None);
+        };
+        Ok(Some(AuthorizedTurn {
+            routing_stage,
             runtime: &runtime.execution,
             completion,
             decode_targets,
@@ -1739,6 +1749,7 @@ impl VllmPDRouter {
         headers: Option<&HeaderMap>,
         body: &crate::protocols::spec::ChatCompletionRequest,
     ) -> Response {
+        stage_metrics::disable();
         let workers = match self.runtime.available_grpc_workers() {
             Ok(workers) => workers,
             Err(response) => return *response,
@@ -1789,6 +1800,7 @@ impl VllmPDRouter {
         body: &crate::protocols::spec::CompletionRequest,
         request_json: Value,
     ) -> Response {
+        stage_metrics::disable();
         let lowered = match crate::backend::prepare_grpc_completion(body) {
             Ok(lowered) => lowered,
             Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
