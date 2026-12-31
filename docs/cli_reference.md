@@ -251,7 +251,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | `--health-failure-threshold` | `u32` | `3` | `integer` | `3` | Consecutive failed health checks before marking a worker unhealthy. |
 | `--health-success-threshold` | `u32` | `2` | `integer` | `2` | Consecutive successful health checks before marking a worker healthy. |
 | `--health-check-timeout-secs` | `u64` | `5` | `integer` | `5` | Health check request timeout in seconds. |
-| `--health-check-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between runtime health checks. |
+| `--health-check-interval-secs` | `u64` | `60` | `integer` | `60` | Seconds between runtime health checks. At most 128 workers are checked at once, so each 128 workers that do not answer add about one `--health-check-timeout-secs` to a round. |
 | `--health-check-endpoint` | `string` | `/health` | `string` | `/health` | Worker health endpoint path. |
 | `--worker-canary-interval-secs` | `u64` | `0` | `integer` | `0` | Idle worker generation check interval, or 0 to disable. See [worker canary](worker_canary.md). |
 
