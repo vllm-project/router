@@ -98,7 +98,7 @@ impl StageSessionAffinity {
 mod tests {
     use super::*;
     use crate::config::{PolicyConfig, RoutingMode};
-    use SessionAffinityMode::{Hard, Off};
+    use SessionAffinityMode::{Hard, Off, Soft};
 
     fn pd_config() -> RouterConfig {
         RouterConfig {
@@ -135,6 +135,11 @@ mod tests {
             (pin(Hard, 900), pin(Hard, 60))
         );
         assert!(resolved.warnings.is_empty());
+
+        config.session_affinity = Soft;
+        config.decode_session_affinity = Some(Off);
+        let resolved = StageSessionAffinity::resolve(&config);
+        assert_eq!((resolved.prefill.mode, resolved.decode.mode), (Soft, Off));
     }
 
     #[test]

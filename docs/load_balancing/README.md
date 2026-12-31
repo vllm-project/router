@@ -24,14 +24,14 @@ identifies `http://a:8000` as `vllm_router_worker_load{worker="0"}`.
 
 | Policy | Best For | Session Affinity | Load Aware |
 |--------|----------|------------------|------------|
-| `round_robin` | General purpose, even distribution | With `--session-affinity hard` | No |
-| `random` | Simple deployments | With `--session-affinity hard` | No |
+| `round_robin` | General purpose, even distribution | With `--session-affinity hard` or `soft` | No |
+| `random` | Simple deployments | With `--session-affinity hard` or `soft` | No |
 | `consistent_hash` | Multi-turn conversations, KV cache reuse | Yes | No |
-| `power_of_two` | Load-sensitive workloads | With `--session-affinity hard` | Yes |
-| `cache_aware` | Prefix caching optimization | Yes (cache-based); hard pin holds the session worker | Yes |
+| `power_of_two` | Load-sensitive workloads | With `--session-affinity hard` or `soft` | Yes |
+| `cache_aware` | Prefix caching optimization | Yes (cache-based); `--session-affinity hard` or `soft` holds the session worker while the pin holds | Yes |
 | `kv_aware` | KV reuse and stage-aware load scoring | Optional | Yes |
 
-`--session-affinity` defaults to `off`. See [Hard session pin](#hard-session-pin).
+`--session-affinity` defaults to `off`. See [Session pin](#session-pin).
 
 ---
 
@@ -150,9 +150,10 @@ vllm-router --policy round_robin --worker-urls http://worker1:8000,http://worker
 ### Behavior
 
 - Cycles through workers: worker1 → worker2 → worker3 → worker1 → ...
+- With `--enable-igw`, cycles through each model's regular workers independently
 - Skips unhealthy workers automatically
 - Simple and predictable distribution
-- Each request may go to a different worker unless `--session-affinity hard` pins a returning session
+- Each request may go to a different worker unless `--session-affinity hard` or `soft` pins a returning session
 
 ### Best For
 
@@ -175,7 +176,7 @@ vllm-router --policy random --worker-urls http://worker1:8000,http://worker2:800
 ### Behavior
 
 - Uniform random selection among healthy workers
-- A new request may go to a different worker unless `--session-affinity hard` pins a returning session
+- A new request may go to a different worker unless `--session-affinity hard` or `soft` pins a returning session
 - Statistically even distribution over many requests
 
 ### Best For
@@ -201,7 +202,7 @@ vllm-router --policy power_of_two --worker-urls http://worker1:8000,http://worke
 1. Randomly pick two healthy workers
 2. Score each by worker-reported load plus requests admitted since that sample
 3. Route to the worker with lower load
-4. With `--session-affinity hard`, a returning session stays on the worker that first served it
+4. With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds
 
 Worker-reported load is vLLM `GET /load` (`server_load`). Stock vLLM returns
 `{"server_load": 0}` unless each HTTP worker is started with
@@ -263,9 +264,17 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 After scale-out, regular requests with long shared prefixes may move to newer workers. The first request may incur a cold prefill. Equal best matches prefer the least loaded worker, and a fixed hash may break a remaining tie. Other lowest-load ties are random.
 
-With `--session-affinity hard`, a returning session stays on the worker that first served it, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
+With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 
 HTTP workers that have not prepared token IDs within the shared deadline are routed by load. If busy workers prepare slowly, raise it, for example `--prefix-preparation-timeout-ms 2000`; see the [CLI reference](../cli_reference.md).
+
+For native HTTP `POST /v1/chat/completions` with function tools, `cache_aware` can
+keep text-prefix affinity for text-only conversations when workers cannot provide
+prompt tokens. This fallback is disabled when session affinity is on, when a
+client `Authorization` header is forwarded, or when `--api-key` is configured.
+It does not apply to transparent-proxy or Responses traffic, LoRA, multimodal
+inputs, or prompt modifiers such as `truncate_prompt_tokens`. Affinity is learned
+only after a successful response, including a successful retry.
 
 ### Best For
 
@@ -300,15 +309,15 @@ Send the same `x-session-id` header or `session_params.session_id` on each turn;
 
 In P/D mode, affinity applies only to decode. A busy decoder may be replaced by a less busy one; prefill is selected independently for each request.
 
-`--session-affinity hard` does not apply to `kv_aware`. That policy keeps this decode affinity and logs a warning if the hard pin is also requested.
+`--session-affinity hard` or `soft` does not apply to `kv_aware`. That policy keeps this decode affinity and logs a warning if the pin is also requested.
 
 Multiple router replicas need ingress stickiness to preserve affinity.
 
 ---
 
-## Hard session pin
+## Session pin
 
-`--session-affinity hard` keeps a returning session on the worker that first served it. The default is `off`, which leaves every request to `--policy`.
+`--session-affinity hard` keeps a returning session on the worker that first served it. `--session-affinity soft` keeps that pin while its load is below `ceil((sum(load)+1)/n)` and otherwise places again with `--policy`. The sum and `n` cover the healthy workers this request can still use. The default is `off`, which leaves every request to `--policy`.
 
 ```bash
 vllm-router --policy round_robin --session-affinity hard \
@@ -326,7 +335,9 @@ A session is pinned per model. An agent or thread id sent with the session (`X-C
 | Request | Placement |
 |---------|-----------|
 | First turn of a session | `--policy` picks the worker, and the pin binds to it |
-| Later turn | The pinned worker, whatever its load |
+| Later turn, `hard` | The pinned worker, whatever its load |
+| Later turn, `soft`, pin below fair share | The pinned worker |
+| Later turn, `soft`, pin at or above fair share | `--policy` places again; the pin moves if that pick leaves the worker |
 | Later turn after the pin expired, or after its worker became unhealthy or left | `--policy` picks again, and the pin moves |
 | Retry of a failed turn, regular router | Another worker when one is healthy; the pin stays where it was |
 | No session id | `--policy`; no pin is created |
@@ -335,7 +346,7 @@ A pin expires after `--session-affinity-ttl-secs` without a request (default `72
 
 ### Which policies take the pin
 
-| Policy | With `--session-affinity hard` |
+| Policy | With `--session-affinity hard` or `soft` |
 |--------|--------------------------------|
 | `random`, `round_robin`, `power_of_two` | The policy places new sessions |
 | `least_load` | New sessions go to the worker with the fewest live pins |
@@ -352,8 +363,9 @@ In P/D, each stage has its own pin, and the stage's own policy decides whether i
 |-------------|-------------|------------|
 | no session flag | off | off |
 | `--session-affinity hard` | hard | hard |
+| `--session-affinity soft` | soft | soft |
 | `--session-affinity hard --prefill-session-affinity off` | off | hard |
-| `--decode-session-affinity hard` | off | hard |
+| `--decode-session-affinity soft` | off | soft |
 
 ```bash
 vllm-router --vllm-pd-disaggregation \
@@ -397,7 +409,7 @@ See the [CLI reference](../cli_reference.md) for every flag.
 |--------------------------|--------------------|
 | Repeated prefixes with compatible worker KV events, when both KV reuse and worker load matter | `kv_aware` |
 | Repeated prefixes (for example, a shared system prompt) without compatible worker KV events | `cache_aware` |
-| Send requests with the same session ID to the same worker | `consistent_hash`, or `--session-affinity hard` with a stateless policy |
+| Send requests with the same session ID to the same worker | `consistent_hash`, or `--session-affinity hard` or `soft` with a stateless policy |
 | Uneven worker load, such as when request complexity varies | `power_of_two` |
 | Even request counts across workers for stateless workloads such as batch inference | `round_robin` |
 | Uniform random worker selection for simple testing or development | `random` |
@@ -422,8 +434,8 @@ This allows optimizing each stage independently:
   [`kv_aware`](#kv-aware) for event-based prefix reuse.
 - **Decode**: Inherits the main policy. Override it with `--decode-policy`
   (for example, `round_robin` or [`kv_aware`](#pd-decode-load)).
-- **Session pin**: `--session-affinity hard` pins both stages. A stage flag
-  can pin only prefill or only decode. See [Hard session pin](#hard-session-pin).
+- **Session pin**: `--session-affinity hard` or `soft` pins both stages. A stage flag
+  can pin only prefill or only decode. See [Session pin](#session-pin).
 
 `grpc://` prefill and decode workers must run vLLM ≥ 0.30.0. The router
 warns at startup when a worker reports an older `engine_version`, and

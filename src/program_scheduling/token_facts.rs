@@ -30,7 +30,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenFactSource {
-    /// Byte-count estimator with usage feedback (legacy path).
+    /// Byte estimate, or a client ID count during capacity-first probation.
     Estimated,
     /// Token IDs supplied by the client and forwarded to the Engine verbatim.
     ClientTokenIds,
@@ -112,6 +112,7 @@ pub struct TokenFacts {
     tokens: usize,
     source: TokenFactSource,
     fingerprint: Option<TokenizerFingerprint>,
+    forwarded_client_ids: bool,
 }
 
 impl TokenFacts {
@@ -120,6 +121,7 @@ impl TokenFacts {
             tokens,
             source: TokenFactSource::ClientTokenIds,
             fingerprint: Some(fingerprint),
+            forwarded_client_ids: true,
         }
     }
 
@@ -128,6 +130,18 @@ impl TokenFacts {
             tokens,
             source: TokenFactSource::PreparedTokenIds,
             fingerprint: Some(fingerprint),
+            forwarded_client_ids: false,
+        }
+    }
+
+    /// Prepared gRPC IDs keep their existing verification source.
+    pub(crate) fn prepared_client_token_ids(
+        tokens: usize,
+        fingerprint: TokenizerFingerprint,
+    ) -> Self {
+        Self {
+            forwarded_client_ids: true,
+            ..Self::prepared_token_ids(tokens, fingerprint)
         }
     }
 
@@ -358,8 +372,22 @@ impl ContextTokens {
         self.fallback
     }
 
+    /// An eligible client ID prompt has no text to estimate from. During
+    /// capacity-first probation, size it by the forwarded IDs and retain the
+    /// original byte estimate for revocation or missing usage.
+    pub(crate) fn with_client_id_estimate(mut self) -> Self {
+        if self.fallback != Some(TokenFactFallback::FingerprintUnverified) {
+            return self;
+        }
+        if let Some(ids) = self.shadow.filter(|fact| fact.forwarded_client_ids) {
+            self.tokens = ids.tokens();
+            self.fingerprint = ids.fingerprint();
+        }
+        self
+    }
+
     pub(crate) fn fallback_if_revoked(self, revoked: bool) -> Self {
-        if revoked && self.source.is_prepared() {
+        if revoked && self.fingerprint.is_some() {
             Self::estimated(self.estimated_tokens)
                 .with_fallback(TokenFactFallback::FingerprintRevoked)
         } else {
