@@ -181,6 +181,7 @@ impl PdRuntime {
                 Ok(guard) => handoff = EpdHandoff::new(guard),
                 Err(error) => {
                     RouterMetrics::record_request_error(path, "encoder_error");
+                    attempt.withdraw_prompt();
                     return attempt.track_response(error.into_response());
                 }
             }
@@ -461,6 +462,8 @@ impl PdRuntime {
             )
             .await
         {
+            // P never ran: the session pin gets its previous prompt back.
+            attempt.withdraw_prompt();
             attempt.release();
             return response;
         }
@@ -474,6 +477,7 @@ impl PdRuntime {
                     .as_ref()
                     .is_some_and(|turn| !turn.observations.dispatch_is_current(turn.dispatch))
             {
+                attempt.withdraw_prompt();
                 attempt.release();
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -497,6 +501,7 @@ impl PdRuntime {
         ) {
             Ok(params) => params,
             Err(reason) => {
+                attempt.withdraw_prompt();
                 attempt.release();
                 return (StatusCode::INTERNAL_SERVER_ERROR, reason).into_response();
             }

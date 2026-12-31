@@ -15,6 +15,7 @@ mod kv_aware;
 mod least_load;
 pub(crate) mod pd;
 mod power_of_two;
+pub(crate) mod prefill_charge;
 mod random;
 mod registry;
 pub(crate) mod regular;
@@ -47,6 +48,7 @@ pub(crate) use kv_aware::{
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
 pub use power_of_two::PowerOfTwoPolicy;
+pub use prefill_charge::PrefillCharge;
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use rendezvous_hash::RendezvousHashPolicy;
@@ -144,6 +146,16 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// through [`Self::select_by_loads`]. The session pin uses this to place a
     /// new session by live pin counts.
     fn ranks_by_load(&self) -> bool {
+        false
+    }
+
+    /// Whether a P/D prefill stage ranks this policy's candidates by their
+    /// in-flight prompt tokens instead of in-flight requests, and charges each
+    /// prefill pick its prompt work (see [`prefill_charge`]). A session pin in
+    /// front of the policy then places new sessions by those loads, not by its
+    /// session counts. The stage still compares request counts while any
+    /// eligible candidate holds a request of unknown size.
+    fn ranks_prefill_by_tokens(&self) -> bool {
         false
     }
 

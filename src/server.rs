@@ -101,10 +101,19 @@ impl AppContext {
                 .kv_aware_session_affinity_ttl_secs
                 .map(std::time::Duration::from_secs),
         );
+        let regular_pin = regular_session_pin(&router_config);
+        let stage_pins = stage_session_pins(&router_config);
+        if router_config.session_affinity_parent_header.is_some()
+            && !regular_pin.is_enabled()
+            && !stage_pins.prefill.is_enabled()
+            && !stage_pins.decode.is_enabled()
+        {
+            warn!("--session-affinity-parent-header has no effect without a session pin");
+        }
         let policy_registry = Arc::new(
             policy_registry
-                .with_session_affinity(regular_session_pin(&router_config))
-                .with_stage_pins(stage_session_pins(&router_config)),
+                .with_session_affinity(regular_pin)
+                .with_stage_pins(stage_pins),
         );
 
         let router_manager = None;
@@ -129,12 +138,20 @@ impl AppContext {
     }
 }
 
-fn session_pin(setting: PinSetting) -> Arc<SessionAffinity> {
+fn session_pin(setting: PinSetting, config: &RouterConfig) -> Arc<SessionAffinity> {
     Arc::new(match setting.mode {
         SessionAffinityMode::Off => SessionAffinity::off(),
-        SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs),
-        SessionAffinityMode::Soft => SessionAffinity::soft(setting.ttl_secs),
+        SessionAffinityMode::Hard => SessionAffinity::hard(setting.ttl_secs)
+            .with_parent_header(parent_session_header(config)),
+        SessionAffinityMode::Soft => SessionAffinity::soft(setting.ttl_secs)
+            .with_parent_header(parent_session_header(config)),
     })
+}
+
+/// `--session-affinity-parent-header`, which validation already checked.
+fn parent_session_header(config: &RouterConfig) -> Option<http::HeaderName> {
+    let name = config.session_affinity_parent_header.as_deref()?;
+    http::HeaderName::from_bytes(name.trim().as_bytes()).ok()
 }
 
 /// The pin of the regular router. P/D pins each stage on its own instead.
@@ -147,10 +164,13 @@ fn regular_session_pin(config: &RouterConfig) -> Arc<SessionAffinity> {
     if openai || config.mode.is_pd_mode() {
         return Arc::new(SessionAffinity::off());
     }
-    let pin = session_pin(PinSetting {
-        mode: config.session_affinity,
-        ttl_secs: config.session_affinity_ttl_secs,
-    });
+    let pin = session_pin(
+        PinSetting {
+            mode: config.session_affinity,
+            ttl_secs: config.session_affinity_ttl_secs,
+        },
+        config,
+    );
     // Each request asks for its own model's policy, so other models can still
     // be pinned under a default policy that is not.
     if requested && pin.for_policy(config.policy.name()).is_none() {
@@ -168,8 +188,8 @@ fn stage_session_pins(config: &RouterConfig) -> StagePins {
         warn!("{warning}");
     }
     let pins = StagePins {
-        prefill: session_pin(stages.prefill),
-        decode: session_pin(stages.decode),
+        prefill: session_pin(stages.prefill, config),
+        decode: session_pin(stages.decode, config),
     };
     let (prefill_policy, decode_policy) = config.stage_policies();
     for (stage, setting, pin, policy) in [
@@ -1937,6 +1957,43 @@ mod tests {
         }
         drop(listener);
         queued
+    }
+
+    #[test]
+    fn session_pins_read_the_configured_parent_header() {
+        use crate::config::{PolicyConfig, RoutingMode};
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-parent-session-id", "p1".parse().unwrap());
+        let parent = |pin: &SessionAffinity| pin.parent_session(Some(&headers)).map(str::to_owned);
+
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::RoundRobin,
+        );
+        config.session_affinity = SessionAffinityMode::Hard;
+        assert_eq!(parent(&regular_session_pin(&config)), None);
+        config.session_affinity_parent_header = Some("X-Parent-Session-ID".to_string());
+        assert_eq!(parent(&regular_session_pin(&config)).as_deref(), Some("p1"));
+        config.session_affinity = SessionAffinityMode::Off;
+        assert_eq!(parent(&regular_session_pin(&config)), None);
+
+        let mut pd = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                decode_urls: vec!["http://decode:8000".to_string()],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: None,
+            },
+            PolicyConfig::RoundRobin,
+        );
+        pd.session_affinity_parent_header = Some("x-parent-session-id".to_string());
+        pd.prefill_session_affinity = Some(SessionAffinityMode::Hard);
+        let pins = stage_session_pins(&pd);
+        assert_eq!(parent(&pins.prefill).as_deref(), Some("p1"));
+        assert_eq!(parent(&pins.decode), None);
     }
 
     #[tokio::test]

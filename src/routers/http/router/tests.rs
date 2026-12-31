@@ -7878,9 +7878,15 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
             affinity_key: None,
             cache_read_fallback: None,
         }
-        .select(&workers, None, &[], Some(&affinity), Some(key), |_| {
-            panic!("cache-aware does not use legacy inputs")
-        })
+        .select(
+            &workers,
+            None,
+            &[],
+            Some(&affinity),
+            Some(key),
+            None,
+            |_| panic!("cache-aware does not use legacy inputs"),
+        )
         .unwrap()
         .worker
         .url()

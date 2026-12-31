@@ -929,6 +929,30 @@ impl ConfigValidator {
 
     /// Validate compatibility between different configuration sections
     fn validate_compatibility(config: &RouterConfig) -> ConfigResult<()> {
+        if let Some(name) = &config.session_affinity_parent_header {
+            if http::HeaderName::from_bytes(name.trim().as_bytes()).is_err() {
+                return Err(ConfigError::InvalidValue {
+                    field: "session_affinity_parent_header".to_string(),
+                    value: name.clone(),
+                    reason: "Must be an HTTP header name".to_string(),
+                });
+            }
+        }
+        // The token signal ranks a P/D prefill stage and charges each prefill
+        // its prompt; no other stage or routing mode reads it.
+        if config.least_load_signal == LeastLoadSignal::Tokens
+            && !(matches!(config.mode, RoutingMode::VllmPrefillDecode { .. })
+                && matches!(
+                    config.mode.get_prefill_policy(&config.policy),
+                    PolicyConfig::LeastLoad
+                ))
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--least-load-signal tokens needs --vllm-pd-disaggregation with a \
+                         least_load prefill policy"
+                    .into(),
+            });
+        }
         // Check whether vLLM supplies the P/D worker list dynamically.
         let has_vllm_discovery = matches!(
             &config.mode,
@@ -1341,6 +1365,62 @@ mod tests {
         config.prefill_session_affinity = Some(SessionAffinityMode::Hard);
         config.decode_session_affinity = Some(SessionAffinityMode::Hard);
         assert!(ConfigValidator::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn parent_session_header_must_be_a_header_name() {
+        let mut config = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::LeastLoad,
+        );
+        config.session_affinity_parent_header = Some("X-Dynamo-Parent-Session-ID".into());
+        assert!(ConfigValidator::validate(&config).is_ok());
+        for bad in ["", "bad header", "x:y"] {
+            config.session_affinity_parent_header = Some(bad.into());
+            assert!(ConfigValidator::validate(&config).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn least_load_token_signal_needs_a_pd_least_load_prefill() {
+        let pd = |prefill_policy: Option<PolicyConfig>, policy: PolicyConfig| {
+            let mut config = RouterConfig::new(
+                RoutingMode::VllmPrefillDecode {
+                    prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+                    decode_urls: vec!["http://decode:8000".to_string()],
+                    prefill_policy,
+                    decode_policy: None,
+                    discovery_address: None,
+                },
+                policy,
+            );
+            config.least_load_signal = LeastLoadSignal::Tokens;
+            config
+        };
+        // The prefill stage inherits the main policy or sets its own.
+        assert!(ConfigValidator::validate(&pd(None, PolicyConfig::LeastLoad)).is_ok());
+        assert!(ConfigValidator::validate(&pd(
+            Some(PolicyConfig::LeastLoad),
+            PolicyConfig::Random
+        ))
+        .is_ok());
+        assert!(ConfigValidator::validate(&pd(
+            Some(PolicyConfig::RoundRobin),
+            PolicyConfig::LeastLoad
+        ))
+        .is_err());
+
+        let mut regular = RouterConfig::new(
+            RoutingMode::Regular {
+                worker_urls: vec!["http://worker:8000".to_string()],
+            },
+            PolicyConfig::LeastLoad,
+        );
+        assert!(ConfigValidator::validate(&regular).is_ok());
+        regular.least_load_signal = LeastLoadSignal::Tokens;
+        assert!(ConfigValidator::validate(&regular).is_err());
     }
 
     #[test]

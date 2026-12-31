@@ -66,6 +66,7 @@ impl RegularRequest<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn select<'a>(
         &self,
         available: &[Arc<dyn Worker>],
@@ -73,6 +74,7 @@ impl RegularRequest<'_> {
         excluded: &[String],
         pin: Option<&SessionAffinity>,
         session_key: Option<&str>,
+        parent: Option<&str>,
         legacy_input: impl FnOnce(LegacyText) -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<SelectedWorker> {
         if available.is_empty() {
@@ -99,6 +101,8 @@ impl RegularRequest<'_> {
                     candidates: available,
                     excluded,
                     stage: "regular",
+                    rank_by_candidate_load: false,
+                    parent,
                     hold: None,
                 },
                 |skip| {
@@ -299,7 +303,7 @@ mod tests {
         let pin = SessionAffinity::hard(60);
         let pick = |pin, key| {
             request
-                .select(&workers, None, &[], pin, key, |kind| {
+                .select(&workers, None, &[], pin, key, None, |kind| {
                     let text = match kind {
                         LegacyText::CacheKey => "cache",
                         LegacyText::Request => "request",
@@ -314,7 +318,7 @@ mod tests {
         assert_eq!(pick(Some(&pin), None).url(), workers[1].url());
         assert_eq!(pick(Some(&pin), Some("turn")).url(), workers[1].url());
         let hit = request
-            .select(&workers, None, &[], Some(&pin), Some("turn"), |_| {
+            .select(&workers, None, &[], Some(&pin), Some("turn"), None, |_| {
                 panic!("a sticky hit must not materialize either text")
             })
             .unwrap();
@@ -351,6 +355,7 @@ mod tests {
                     excluded,
                     Some(&affinity),
                     Some("turn"),
+                    None,
                     |_| (None, None),
                 )
                 .unwrap()
@@ -415,9 +420,15 @@ mod tests {
         };
         metrics::with_local_recorder(&recorder, || {
             let pinned = request
-                .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
-                    (None, None)
-                })
+                .select(
+                    &workers,
+                    None,
+                    &[],
+                    Some(&affinity),
+                    Some("s"),
+                    None,
+                    |_| (None, None),
+                )
                 .unwrap()
                 .worker;
             for _ in 0..5 {
@@ -440,6 +451,7 @@ mod tests {
                     &[failed.url().to_string()],
                     Some(&affinity),
                     Some("s"),
+                    None,
                     |_| (None, None),
                 )
                 .unwrap()
@@ -456,9 +468,15 @@ mod tests {
         let affinity = SessionAffinity::soft(7200);
         let request = regular_request(&policy);
         let pinned = request
-            .select(&workers, None, &[], Some(&affinity), Some("s"), |_| {
-                (None, None)
-            })
+            .select(
+                &workers,
+                None,
+                &[],
+                Some(&affinity),
+                Some("s"),
+                None,
+                |_| (None, None),
+            )
             .unwrap()
             .worker;
         for _ in 0..5 {
@@ -480,6 +498,7 @@ mod tests {
                 &[failed.url().to_string()],
                 Some(&affinity),
                 Some("s"),
+                None,
                 |_| (None, None),
             )
             .unwrap()

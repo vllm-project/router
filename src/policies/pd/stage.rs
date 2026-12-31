@@ -3,8 +3,9 @@ use super::worker::with_sampled_load;
 use crate::core::worker::PrefillActivity;
 use crate::core::Worker;
 use crate::kv_decision::{KvDecisionOutcome, KvDecisionReceipt, KvDecisionStage};
+use crate::policies::prefill_charge::{self, prefill_token_load, SizedPrompt};
 use crate::policies::{cache_aware_policy, kv_aware_ops, LoadBalancingPolicy};
-use crate::session_affinity::{PinRequest, RouteResult};
+use crate::session_affinity::{PinRequest, RecordedPrompt, RouteResult};
 use smallvec::SmallVec;
 use std::sync::Arc;
 use tracing::debug;
@@ -67,6 +68,10 @@ fn stage_pick_excluding(
     allowed.get(chosen).copied()
 }
 
+/// A stage decision, its KV receipt, and the preferred Prefill index before
+/// hotspot diversion.
+pub(super) type StagePick = (StageDecision, Option<KvDecisionReceipt>, Option<usize>);
+
 /// The optional index identifies the preferred Prefill before hotspot diversion.
 pub(super) fn select_stage(
     loads: &impl PdReadLoad,
@@ -76,7 +81,48 @@ pub(super) fn select_stage(
     indices: &[usize],
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
-) -> Option<(StageDecision, Option<KvDecisionReceipt>, Option<usize>)> {
+) -> Option<StagePick> {
+    select_stage_recording(loads, stage, workers, endpoints, indices, policy, context)
+        .map(|(decision, _)| decision)
+}
+
+/// [`select_stage`], also returning the prompt a token-ranked prefill pick
+/// recorded on its session pin, for the attempt to withdraw if prefill never
+/// runs.
+pub(super) fn select_stage_recording(
+    loads: &impl PdReadLoad,
+    stage: Stage,
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+) -> Option<(StagePick, Option<Arc<RecordedPrompt>>)> {
+    let mut recorded = None;
+    let decision = select_stage_inner(
+        loads,
+        stage,
+        workers,
+        endpoints,
+        indices,
+        policy,
+        context,
+        &mut recorded,
+    )?;
+    Some((decision, recorded))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_stage_inner(
+    loads: &impl PdReadLoad,
+    stage: Stage,
+    workers: &[Arc<dyn Worker>],
+    endpoints: &[PdEndpoint],
+    indices: &[usize],
+    policy: &dyn LoadBalancingPolicy,
+    context: &PdRequestContext<'_>,
+    recorded: &mut Option<Arc<RecordedPrompt>>,
+) -> Option<StagePick> {
     let kv_aware = kv_aware_ops(policy).is_some();
     let decision_started = (kv_aware && !context.probe).then(std::time::Instant::now);
     // Keep the caller slice order. Static pools pass registry registration
@@ -90,12 +136,18 @@ pub(super) fn select_stage(
     // unknown work. Sample once for both the fallback and token paths.
     let unknown_work = samples.iter().any(|sample| sample.tokens.is_none());
     let decode_tokens_known = stage == Stage::Decode && kv_aware && !unknown_work;
+    // `least_load` with `--least-load-signal tokens` ranks Prefill by
+    // in-flight prompt tokens while every candidate's work is known, and
+    // charges each pick its prompt work (`policies::prefill_charge`).
+    let token_prefill = stage == Stage::Prefill && !kv_aware && policy.ranks_prefill_by_tokens();
     let projected: Vec<_> = indices
         .iter()
         .zip(&samples)
         .map(|(&index, sample)| {
             let load = if decode_tokens_known {
                 sample.tokens.unwrap_or_default() as usize
+            } else if token_prefill && !unknown_work {
+                prefill_token_load(sample.tokens.unwrap_or_default(), sample.requests)
             } else {
                 sample.requests
             };
@@ -263,6 +315,8 @@ pub(super) fn select_stage(
             session.hold.filter(|_| stage == Stage::Decode),
         ))
     });
+    // The session pin's raw outcome, for the token Prefill charge below.
+    let mut pin_outcome = None;
     let (picked, affinity_outcome, affinity_binding) = if let Some((key, pin, hold)) = pinned {
         let registered: Vec<_> = indices
             .iter()
@@ -277,6 +331,8 @@ pub(super) fn select_stage(
                 candidates: &projected,
                 excluded: retry,
                 stage: stage_label(stage),
+                rank_by_candidate_load: token_prefill,
+                parent: context.session.and_then(|session| session.parent),
                 hold,
             },
             |skip| {
@@ -290,6 +346,7 @@ pub(super) fn select_stage(
             },
             |_| context.stage_cache(stage),
         )?;
+        pin_outcome = Some((key, pin, outcome));
         (
             picked,
             (outcome == RouteResult::StickyHit).then_some("sticky_hit"),
@@ -398,6 +455,58 @@ pub(super) fn select_stage(
     let selected_tokens = selected_input
         .and_then(|input| input.prompts.as_ref())
         .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum());
+    // The session stays on its pinned worker, where its previous prompt is
+    // cached: a sticky hit, or a soft pin the policy picked again.
+    let stays = |outcome| matches!(outcome, RouteResult::StickyHit | RouteResult::Kept);
+    let token_charge = token_prefill
+        .then(|| {
+            let text = context.legacy_policy_input;
+            let prompt = text.map(SizedPrompt::of);
+            // The pin keeps the session's last prompt on its worker: a sticky
+            // hit is sized against it, and every pinned pick records its own.
+            // A health probe records nothing.
+            let sticky = match (pin_outcome, &prompt) {
+                (Some((key, pin, outcome)), Some(prompt))
+                    if !context.probe
+                        && matches!(
+                            outcome,
+                            RouteResult::StickyHit
+                                | RouteResult::Kept
+                                | RouteResult::Bind
+                                | RouteResult::Rebind
+                                | RouteResult::Inherit
+                        ) =>
+                {
+                    let previous = pin.exchange_prompt(key, prompt.clone());
+                    // Kept for the attempt: a request that never runs prefill
+                    // puts the session's previous prompt back.
+                    *recorded = context.session.map(|session| {
+                        Arc::new(RecordedPrompt::new(
+                            session.pins.prefill.clone(),
+                            key,
+                            prompt.clone(),
+                            previous.clone(),
+                        ))
+                    });
+                    stays(outcome).then_some(previous)
+                }
+                (Some((_, _, outcome)), _) if stays(outcome) => Some(None),
+                _ => None,
+            };
+            let placement = match &sticky {
+                Some(previous) => prefill_charge::Placement::StickyHit {
+                    previous: previous.as_ref(),
+                },
+                None => prefill_charge::Placement::Placed,
+            };
+            prefill_charge::charge(
+                selected_tokens,
+                prompt.as_ref(),
+                placement,
+                text.is_some_and(prefill_charge::text_skips_prefix_cache_read),
+            )
+        })
+        .flatten();
     // Preserve the existing StageDecision/metric fallback vocabulary. Receipts
     // separately describe why a complete pool estimate could not be used.
     let fallback_reason = if stage == Stage::Prefill && kv_aware {
@@ -429,7 +538,9 @@ pub(super) fn select_stage(
     Some((
         StageDecision {
             fallback_reason,
-            credited_prefix_tokens: selected_tokens.map(|_| 0),
+            credited_prefix_tokens: token_charge.map_or(selected_tokens.map(|_| 0), |charge| {
+                Some(charge.cached_tokens)
+            }),
             worker_index,
             endpoint: endpoints[worker_index].clone(),
             // Unknown P token work falls back to occupancy; Decode records the
@@ -449,7 +560,8 @@ pub(super) fn select_stage(
                     (worker.load() as u64).saturating_add(additional) as f64
                 }
             }),
-            new_prefill_tokens: selected_tokens,
+            new_prefill_tokens: token_charge
+                .map_or(selected_tokens, |charge| Some(charge.new_tokens)),
             affinity_outcome,
             affinity: affinity_binding,
         },

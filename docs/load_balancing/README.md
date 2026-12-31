@@ -335,6 +335,7 @@ A session is pinned per model. An agent or thread id sent with the session (`X-C
 | Request | Placement |
 |---------|-----------|
 | First turn of a session | `--policy` picks the worker, and the pin binds to it |
+| First turn of a session that names a live parent session | The parent's worker, within a fan-out bound; see [parent sessions](#parent-sessions) |
 | Later turn, `hard` | The pinned worker, whatever its load |
 | Later turn, `soft`, pin below fair share | The pinned worker |
 | Later turn, `soft`, pin at or above fair share | `--policy` places again; the pin moves if that pick leaves the worker |
@@ -349,7 +350,7 @@ A pin expires after `--session-affinity-ttl-secs` without a request (default `72
 | Policy | With `--session-affinity hard` or `soft` |
 |--------|--------------------------------|
 | `random`, `round_robin`, `power_of_two` | The policy places new sessions |
-| `least_load` | New sessions go to the worker with the fewest live pins |
+| `least_load` | New sessions go to the worker with the fewest live pins; with [`--least-load-signal tokens`](#least_load-token-signal-pd-prefill), a P/D prefill stage places them by in-flight prompt tokens |
 | `cache_aware` | Prefix match and load place new sessions. A later turn does not rerank, and its prompt is still recorded on the pinned worker |
 | `kv_aware`, `sticky_least_loaded`, `consistent_hash`, `rendezvous_hash` | The policy keeps its own placement. The router logs a warning and leaves the pin off |
 
@@ -389,6 +390,41 @@ Earlier builds that accept `--session-affinity` ignore it in P/D, with a warning
 
 - Keep it, to pin both stages.
 - Add `--prefill-session-affinity off --decode-session-affinity off`, to keep the previous routing. Without `--enable-igw` you can remove the flag instead; with it, removing the flag also unpins regular models.
+
+#### least_load token signal (P/D prefill)
+
+In long multi-turn P/D traffic, sessions differ greatly in prompt size, so the number of requests or sessions on a prefill worker says little about the prefill queued on it. `--least-load-signal tokens` (default `requests`) makes a `least_load` prefill stage rank its candidates by in-flight prompt tokens:
+
+```bash
+vllm-router --vllm-pd-disaggregation \
+  --prefill http://prefill1:8000 --prefill http://prefill2:8000 \
+  --decode http://decode1:8000 --decode http://decode2:8000 \
+  --prefill-policy least_load --least-load-signal tokens \
+  --prefill-session-affinity hard
+```
+
+- A candidate's load is the prompt tokens charged to requests still in prefill there, plus 512 per such request. While any candidate holds a request of unknown size, the stage compares request counts instead.
+- With a prefill pin, a returning session stays on its worker, and a new session goes to the candidate with the fewest prompt tokens instead of the fewest pins. A `soft` pin computes its fair share from the same token loads: it holds while its worker is below that share, and otherwise the stage places the turn again by tokens.
+- Each prefill is charged its prompt: the rendered prompt when P/D admission renders it, else an estimate from the request body (4 bytes a token). A new or re-placed session is charged its whole prompt. A sticky hit is charged only what its body grew by since the session's previous request: the pin keeps 1 KiB block hashes of that body, and only the leading blocks the new body matches are credited. A request that skips the prefix cache (`skip_reading_prefix_cache`, or prompt scoring) is charged its whole prompt. A request that never runs prefill (a `/v1/completions` request with several prompts that vLLM P/D runs on Decode alone, a prefill bypass, or a request that fails before it is sent to the prefill worker, such as a refused gRPC capability check or a failed encoder stage) leaves the pin's body as it was, so the next sticky hit is not credited a prefix the prefill worker never computed.
+- The flag needs `--vllm-pd-disaggregation` with a `least_load` prefill policy (`--prefill-policy least_load`, or `--policy least_load` without a prefill override). Other stages keep request counts.
+
+### Parent sessions
+
+An agent's sub-agents usually start with their parent's prompt, which is already in the prefix cache of the parent's worker. `--session-affinity-parent-header` names a request header that carries the parent's session id. The first turn of a session that names a live parent goes to the parent's worker instead of `--policy`:
+
+```bash
+vllm-router --policy least_load --session-affinity hard \
+  --session-affinity-parent-header X-Parent-Session-ID \
+  --worker-urls http://worker1:8000,http://worker2:8000
+```
+
+- The header carries the parent's session id: the value of its session header, `agent_hint.session_id` or body `session_id`, or for `agentic_context` its `task_id` or `program_id`. The id also covers the parent's `id:*` agents. The parent must use the same identity source and model as the child. Of the parent's live pins, the most recently used one counts.
+- The child goes to the parent's worker only while that worker holds at most the fewest pins of any healthy worker plus `max(1, 10% of their mean)`, so a large fan-out cannot pile onto one worker. With a `soft` pin, the worker must also be below the fair share, as for a sticky hit. Otherwise `--policy` places it.
+- The child gets its own pin and idle timeout, and its turns do not keep the parent's pin alive. It keeps its worker after the parent ends.
+- Only a first turn inherits. A session that is already pinned follows its own pin (`hard` or `soft`), and one whose worker became unhealthy or left is placed again by `--policy`. A request without a session id, or whose parent is unknown, expired, or on an unhealthy worker, is placed as usual.
+- In P/D, each stage whose pin is on inherits on its own. With [`--least-load-signal tokens`](#least_load-token-signal-pd-prefill), the prefill stage charges an inherited turn its whole prompt, and places new sessions that do not inherit by prompt tokens.
+- An inherited placement records its prompt with the policy as a sticky hit does: `cache_aware` learns the child's prefix on that worker and counts the turn as `outcome="sticky_hit"`.
+- Unset, the default, no session inherits. The router warns at startup when the header is set but no session pin is on.
 
 ### Metrics
 

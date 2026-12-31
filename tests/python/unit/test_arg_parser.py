@@ -297,6 +297,29 @@ class TestSessionAffinityArgs:
         assert kwargs["decode_session_affinity"] == "off"
         assert kwargs["decode_session_affinity_ttl_secs"] == 900
 
+    def test_parent_header_defaults_to_off(self):
+        assert parse_router_args([]).session_affinity_parent_header is None
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_parent_header_reaches_the_native_router(self, use_prefix):
+        prefix = "router-" if use_prefix else ""
+        parser = argparse.ArgumentParser()
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        namespace = parser.parse_args(
+            [
+                f"--{prefix}session-affinity",
+                "hard",
+                f"--{prefix}session-affinity-parent-header",
+                "X-Parent-Session-ID",
+            ]
+        )
+        args = RouterArgs.from_cli_args(namespace, use_router_prefix=use_prefix)
+        args._validate_router_args()
+        with patch("vllm_router.router._Router") as native_router:
+            Router.from_args(args)
+        kwargs = native_router.call_args.kwargs
+        assert kwargs["session_affinity_parent_header"] == "X-Parent-Session-ID"
+
     def test_stage_fields_are_appended_for_positional_callers(self):
         import dataclasses
 
@@ -307,6 +330,7 @@ class TestSessionAffinityArgs:
             "decode_session_affinity",
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
+            "session_affinity_parent_header",
         ):
             assert names.index(name) > last_existing, name
 
@@ -417,6 +441,8 @@ class TestSessionAffinityArgs:
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
             "epd_config",
+            "least_load_signal",
+            "session_affinity_parent_header",
         ]
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False

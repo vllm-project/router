@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `--least-load-signal tokens` makes a `least_load` P/D prefill stage rank by
+  in-flight prompt tokens and, with a prefill session pin, place new sessions by
+  them. The default, `requests`, keeps the current routing. See
+  [least_load token signal](docs/load_balancing/README.md#least_load-token-signal-pd-prefill).
+- `--session-affinity-parent-header <NAME>` lets a new pinned session go to the
+  worker of the parent session named in that request header, within a fan-out
+  bound. Unset, sessions do not inherit. See
+  [parent sessions](docs/load_balancing/README.md#parent-sessions).
 - gRPC chat supports parsed tool calls and reasoning in JSON and SSE.
   See [worker requirements](docs/backend/grpc.md#capability-boundaries).
   Rust callers constructing `protocols::spec::Function` literals should

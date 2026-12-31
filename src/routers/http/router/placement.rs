@@ -238,6 +238,7 @@ impl Router {
                 excluded,
                 pin,
                 session,
+                session.and(pin.and_then(|pin| pin.parent_session(headers))),
                 |text| {
                     let policy_headers = (text != LegacyText::ToolChatFallback)
                         .then(|| {

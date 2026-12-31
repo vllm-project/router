@@ -88,10 +88,16 @@ impl RouterFactory {
         // Build both policies against the registry-owned affinity table so the
         // router-level kv_aware session-affinity TTL applies to the PD path too.
         let kv_affinity_table = ctx.policy_registry.kv_affinity_table();
-        let prefill_policy = PolicyFactory::create_from_config(
-            prefill_policy_config.unwrap_or(main_policy_config),
-            Some(&kv_affinity_table),
-        );
+        let prefill_config = prefill_policy_config.unwrap_or(main_policy_config);
+        // `--least-load-signal tokens` ranks the prefill stage by prompt tokens.
+        let prefill_policy: Arc<dyn crate::policies::LoadBalancingPolicy> =
+            if matches!(prefill_config, PolicyConfig::LeastLoad) {
+                Arc::new(crate::policies::LeastLoadPolicy::with_prefill_signal(
+                    ctx.router_config.least_load_signal,
+                ))
+            } else {
+                PolicyFactory::create_from_config(prefill_config, Some(&kv_affinity_table))
+            };
         let decode_policy = PolicyFactory::create_from_config(
             decode_policy_config.unwrap_or(main_policy_config),
             Some(&kv_affinity_table),

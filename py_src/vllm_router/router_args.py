@@ -139,6 +139,10 @@ class RouterArgs:
     decode_session_affinity_ttl_secs: Optional[int] = None
     # JSON encoder orchestration. Appended so existing positional slots stay put.
     epd_config: Optional[str] = None
+    # What least_load ranks P/D prefill candidates by: "requests" or "tokens".
+    least_load_signal: str = "requests"
+    # Header naming a new session's parent session id; None: no inheritance.
+    session_affinity_parent_header: Optional[str] = None
 
     @staticmethod
     def add_cli_args(
@@ -351,6 +355,23 @@ class RouterArgs:
                 help=f"Idle seconds for the P/D {stage} pin (1-31536000). Unset "
                 "inherits --session-affinity-ttl-secs.",
             )
+        parser.add_argument(
+            f"--{prefix}least-load-signal",
+            type=str,
+            default=RouterArgs.least_load_signal,
+            choices=["requests", "tokens"],
+            help="What least_load ranks P/D prefill candidates by: in-flight "
+            "requests, or in-flight prompt tokens (tokens needs "
+            "--vllm-pd-disaggregation with a least_load prefill policy).",
+        )
+        parser.add_argument(
+            f"--{prefix}session-affinity-parent-header",
+            type=str,
+            default=None,
+            help="Request header naming a new session's parent session id, for "
+            "example X-Dynamo-Parent-Session-ID. A new session whose parent holds "
+            "a live session pin goes to the parent's worker. Unset: no inheritance.",
+        )
         parser.add_argument(
             f"--{prefix}prefix-preparation-timeout-ms",
             type=int,
