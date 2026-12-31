@@ -282,7 +282,9 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 RouterMetrics::record_kv_routing_input("grpc", "prepared");
             }
             KvRequestTokens::Shared(Some(ids))
-        } else if kv.is_some() || policy.needs_cache_routing_key() {
+        } else if kv.is_some() || (target.is_none() && policy.needs_cache_routing_key()) {
+            // A Program target bypasses native prefix selection. KV-aware
+            // still needs the inputs to observe the bound worker's load.
             let skip_rpc = excluded.is_empty()
                 && keys.kv.as_ref().is_some_and(|key| {
                     kv.is_some_and(|ops| ops.has_affinity(&workers, lora_name, cache_salt, key))
