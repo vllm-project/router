@@ -1,5 +1,5 @@
 //! One observation per HTTP split attempt, up to the Decode response headers.
-use super::response_usage::is_failed_response;
+use super::completion_output::is_failed_completion;
 use http::StatusCode;
 use serde_json::Value;
 
@@ -55,12 +55,7 @@ impl Handoff {
     }
 
     pub(super) fn prefill(&mut self, path: &str, reply: &Value) {
-        let choice_error = reply["choices"].as_array().is_some_and(|choices| {
-            choices
-                .iter()
-                .any(|choice| choice["finish_reason"] == "error")
-        });
-        if !reply.is_object() || is_failed_response(reply) || choice_error {
+        if !reply.is_object() || is_failed_completion(reply) {
             *self = Self::Invalid;
         } else if path == "/v1/responses" {
             // A Responses prefill acknowledgement may carry only KV metadata.

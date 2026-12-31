@@ -17,7 +17,7 @@ use std::{
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
 use vllm_router_rs::{
     config::{KvConnector, PolicyConfig, RouterConfig, RoutingMode},
-    routers::{RouterFactory, RouterTrait},
+    routers::{http::vllm_pd_router::VllmPDRouter, RouterFactory, RouterTrait},
     server::AppContext,
 };
 
@@ -537,12 +537,6 @@ impl Fixture {
             control.d_flushed.clone(),
         )
         .await;
-        let discovery_address = if discovery {
-            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            Some(socket.local_addr().unwrap().to_string())
-        } else {
-            None
-        };
         let config = RouterConfig {
             enable_profiling,
             mode: RoutingMode::VllmPrefillDecode {
@@ -560,7 +554,8 @@ impl Fixture {
                 },
                 prefill_policy: None,
                 decode_policy: None,
-                discovery_address: discovery_address.clone(),
+                // Let ZMQ own the port from allocation through shutdown.
+                discovery_address: discovery.then(|| "127.0.0.1:*".into()),
             },
             kv_connector: connector,
             policy: PolicyConfig::Random,
@@ -573,10 +568,17 @@ impl Fixture {
         let router: Arc<dyn RouterTrait> =
             Arc::from(RouterFactory::create_router(&context).await.unwrap());
         let mut registration = None;
-        if let Some(address) = discovery_address {
+        if discovery {
+            let endpoint = router
+                .as_any()
+                .downcast_ref::<VllmPDRouter>()
+                .unwrap()
+                .discovery_endpoint()
+                .expect("discovery must be bound when the router is created");
             let zmq_context = zmq::Context::new();
             let socket = zmq_context.socket(zmq::DEALER).unwrap();
-            socket.connect(&format!("tcp://{address}")).unwrap();
+            socket.set_linger(0).unwrap();
+            socket.connect(endpoint).unwrap();
             let messages: Vec<Vec<u8>> = [("P", &p.url), ("D", &d.url)]
                 .into_iter()
                 .map(|(phase, url)| rmp_serde::to_vec_named(&json!({"type": phase, "http_address": url.trim_start_matches("http://"), "zmq_address": "127.0.0.1:9999"})).unwrap())
@@ -598,7 +600,9 @@ impl Fixture {
                     }
                 }
             });
-            tokio::time::timeout(Duration::from_secs(2), async {
+            let startup = Duration::from_secs(config.worker_startup_timeout_secs);
+            let mut last_health = axum::body::Body::empty();
+            let ready = tokio::time::timeout(startup, async {
                 loop {
                     let response = router
                         .health(http::Request::new(axum::body::Body::empty()))
@@ -606,11 +610,20 @@ impl Fixture {
                     if response.status().is_success() {
                         break;
                     }
+                    last_health = response.into_body();
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
             })
-            .await
-            .expect("real ZMQ registration must make discovery ready");
+            .await;
+            if ready.is_err() {
+                let details = axum::body::to_bytes(last_health, 1024)
+                    .await
+                    .unwrap_or_default();
+                panic!(
+                    "ZMQ discovery at {endpoint} was not ready after {startup:?}: {}",
+                    String::from_utf8_lossy(&details)
+                );
+            }
         }
         let gateway = serve(crate::common::test_app::create_test_app(
             router.clone(),

@@ -141,6 +141,7 @@ struct PdRuntime {
     discovery_workers: DiscoveredWorkerCache,
     /// Opt-in profiling sessions on vLLM workers
     profiler: PdProfiler,
+    sse_forward_stall_timeout: std::time::Duration,
     /// Intra-node data parallel size for DP-aware routing (automatically enabled when > 1)
     intra_node_data_parallel_size: usize,
     /// KV connector type
@@ -541,6 +542,7 @@ fn finalize_decode_stream(
     decode_response: reqwest::Response,
     prefill_response_json: Option<&Value>,
     path: &str,
+    multi_prompt: bool,
     observation: Option<&Arc<KvRouteAttempt>>,
 ) -> Result<Response, PdRequestError> {
     let status = decode_response.status();
@@ -572,6 +574,7 @@ fn finalize_decode_stream(
                 stream,
                 cached,
                 prefill_response_json.and_then(usage_merge::usage_snapshot),
+                multi_prompt,
                 observer,
             ))
         } else {
@@ -597,14 +600,7 @@ fn debug_headers(headers: &HeaderMap) -> Vec<(&'static str, &str)> {
 }
 
 fn response_is_encoded(headers: &HeaderMap) -> bool {
-    headers
-        .get_all(http::header::CONTENT_ENCODING)
-        .iter()
-        .any(|value| {
-            !value
-                .to_str()
-                .is_ok_and(|coding| coding.trim().eq_ignore_ascii_case("identity"))
-        })
+    header_utils::has_non_identity_content_encoding(headers)
 }
 
 fn finalize_decode_body(
@@ -1446,9 +1442,8 @@ impl PdRuntime {
     /// Prefill response returns. That holds for Mooncake and for NIXL in pull
     /// mode; it does not hold once a NIXL push identity is cached for any
     /// prefill endpoint, nor for MoRI-IO, whose Prefill parameters embed the
-    /// decode DP size. Nothing here is user-configurable: a connector whose
-    /// handshake tolerates a late decode choice simply always gets the better
-    /// decision.
+    /// decode DP size. Gated gRPC requests also require a fixed pair for
+    /// capability checks, even if the connector allows a late choice.
     fn decode_commit_can_defer(&self, prefill_workers: &[Arc<dyn Worker>]) -> bool {
         match self.kv_connector {
             // A discovered Nixl fleet may run P2pNccl, whose `PUT_ASYNC` pushes
@@ -1958,6 +1953,8 @@ impl VllmPDRouter {
         ctx: &Arc<crate::server::AppContext>,
     ) -> Result<Self, String> {
         let kv_connector = ctx.router_config.kv_connector;
+        let sse_forward_stall_timeout =
+            std::time::Duration::from_secs(ctx.router_config.sse_forward_stall_timeout_secs);
         if let Some(program) = &ctx.router_config.program_scheduling {
             program.validate_pd_transport(
                 !prefill_urls.is_empty()
@@ -2033,6 +2030,7 @@ impl VllmPDRouter {
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: true,
                     discovery_workers: DiscoveredWorkerCache::default(),
+                    sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
@@ -2040,7 +2038,8 @@ impl VllmPDRouter {
                     // Runtime Mooncake registration is tracked in #209.
                     mooncake_prefill_info: Arc::new(HashMap::new()),
                     nixl_prefill_info: RwLock::new(HashMap::new()),
-                    grpc_frontend: crate::backend::EngineFrontend::new(),
+                    grpc_frontend: crate::backend::EngineFrontend::new()
+                        .with_sse_stall_timeout(sse_forward_stall_timeout),
                 },
             })
         } else {
@@ -2061,15 +2060,10 @@ impl VllmPDRouter {
                     .map_err(|error| format!("tokenizer cache: {error}"))?
             } else {
                 crate::backend::EngineFrontend::with_request_timeout(request_timeout)
-            };
+            }
+            .with_sse_stall_timeout(sse_forward_stall_timeout);
 
             // Create underlying PD router with provided worker lists
-            let grpc_workers: Vec<String> = prefill_urls
-                .iter()
-                .map(|(url, _)| url.clone())
-                .chain(decode_urls.iter().cloned())
-                .filter(|url| crate::backend::is_grpc_url(url))
-                .collect();
             let pd_router = PdRouterBase::new(prefill_urls.clone(), decode_urls, ctx).await?;
             let grpc_frontend = grpc_frontend.with_worker_auth(pd_router.worker_auth.clone());
 
@@ -2135,15 +2129,6 @@ impl VllmPDRouter {
                 info!("Mooncake bootstrap query complete for all prefill nodes");
             }
 
-            // Program registration already requires a compatible engine version.
-            if program_runtime.is_none() && !grpc_workers.is_empty() {
-                crate::backend::control::warn_old_grpc_pd_workers_with_auth(
-                    grpc_workers.iter().map(String::as_str),
-                    &pd_router.worker_auth,
-                )
-                .await;
-            }
-
             Ok(Self {
                 program_runtime,
                 runtime: PdRuntime {
@@ -2163,6 +2148,7 @@ impl VllmPDRouter {
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: false,
                     discovery_workers: DiscoveredWorkerCache::default(),
+                    sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
                     kv_connector,
                     prefill_bypass: Default::default(),
@@ -2213,6 +2199,12 @@ impl VllmPDRouter {
     /// This allows access to worker information for refresh operations
     pub fn worker_registry(&self) -> &crate::core::WorkerRegistry {
         &self.runtime.pd_router.worker_registry
+    }
+
+    /// Bound ZMQ discovery endpoint, including the assigned port for a wildcard
+    /// bind. Direct URL mode has no discovery listener.
+    pub fn discovery_endpoint(&self) -> Option<&str> {
+        self.runtime.service_registry.bound_endpoint.as_deref()
     }
 
     /// Test hook: pin token ids so gRPC P/D tests do not load a model.
@@ -2618,7 +2610,7 @@ mod tests {
         logprobs: bool,
     ) -> Result<Response, PdRequestError> {
         if streaming {
-            finalize_decode_stream(response, prefill, path, None)
+            finalize_decode_stream(response, prefill, path, false, None)
         } else {
             let status = response.status();
             let headers = response.headers().clone();
@@ -3588,7 +3580,8 @@ mod tests {
                 let path = "/v1/chat/completions";
                 let response = if streaming {
                     let res = reqwest::get(&server).await.unwrap();
-                    finalize_decode_stream(res, Some(&prefill), path, Some(&attempt)).unwrap()
+                    finalize_decode_stream(res, Some(&prefill), path, false, Some(&attempt))
+                        .unwrap()
                 } else {
                     finalize_decode_body(
                         StatusCode::OK,
@@ -3652,6 +3645,7 @@ mod tests {
                         reqwest::get(&server).await.unwrap(),
                         Some(&prefill),
                         "/v1/completions",
+                        false,
                         attempt.as_ref(),
                     )
                 } else {
@@ -3725,6 +3719,7 @@ mod tests {
             reqwest::get(server).await.unwrap(),
             Some(&prefill),
             "/v1/completions",
+            false,
             Some(&attempt),
         )
         .unwrap();
@@ -3985,6 +3980,7 @@ mod tests {
                             Some((
                                 ObservedPdSelection {
                                     prefill: decision(&prefill),
+                                    diverted_from: None,
                                     decode: decision(&decode),
                                     prefill_trace: None,
                                     decode_trace: None,
@@ -7408,6 +7404,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transparent_pd_forwards_client_headers_and_overrides_router_owned_ones() {
+        let request = json!({
+            "model": "test",
+            "input": "Hello",
+            "stream": false
+        });
+        for concurrent in [false, true] {
+            let prefill_headers = Arc::new(std::sync::Mutex::new(Vec::<HeaderMap>::new()));
+            let decode_headers = Arc::new(std::sync::Mutex::new(Vec::<HeaderMap>::new()));
+            let p_headers = prefill_headers.clone();
+            let d_headers = decode_headers.clone();
+            let prefill_url = spawn_test_server(axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(_body): axum::Json<Value>| {
+                        let captured = p_headers.clone();
+                        async move {
+                            captured.lock().unwrap().push(headers);
+                            axum::Json(json!({"kv_transfer_params": {}}))
+                        }
+                    },
+                ),
+            ))
+            .await;
+            let decode_url = spawn_test_server(axum::Router::new().route(
+                "/v1/responses",
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(_body): axum::Json<Value>| {
+                        let captured = d_headers.clone();
+                        async move {
+                            captured.lock().unwrap().push(headers);
+                            axum::Json(json!({"id": "resp_test", "status": "completed"}))
+                        }
+                    },
+                ),
+            ))
+            .await;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                prefill_url,
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
+            let router = nixl_router_with_api_key(Some("router-key")).await;
+            if concurrent {
+                router.runtime.store_nixl_info(
+                    prefill.base_url(),
+                    None,
+                    json!({
+                        "transfer_mode": "push",
+                        "remote_engine_id": "prefill-engine",
+                        "remote_host": "127.0.0.1",
+                        "remote_port": 1234,
+                    }),
+                );
+            }
+            router.runtime.pd_router.worker_registry.register(prefill);
+            router.runtime.pd_router.worker_registry.register(decode);
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", "Bearer client-key".parse().unwrap());
+            headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+            headers.insert("anthropic-beta", "messages-2024-01-01".parse().unwrap());
+            headers.insert("x-tenant", "acme".parse().unwrap());
+            headers.insert("x-request-id", "client-id".parse().unwrap());
+            headers.insert("connection", "x-private-hop".parse().unwrap());
+            headers.insert("x-private-hop", "secret".parse().unwrap());
+            headers.insert("content-encoding", "gzip".parse().unwrap());
+            headers.insert("content-digest", "sha-256=stale".parse().unwrap());
+            headers.insert("accept-encoding", "gzip, br".parse().unwrap());
+
+            let response = router
+                .route_transparent(
+                    Some(&headers),
+                    "/v1/responses",
+                    &Method::POST,
+                    request.clone(),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "concurrent={concurrent}");
+
+            for (stage, captured) in [
+                ("prefill", prefill_headers.lock().unwrap().clone()),
+                ("decode", decode_headers.lock().unwrap().clone()),
+            ] {
+                assert_eq!(captured.len(), 1, "{stage}, concurrent={concurrent}");
+                let sent = &captured[0];
+                let context = format!("{stage}, concurrent={concurrent}: {sent:?}");
+                let authorization: Vec<_> = sent
+                    .get_all("authorization")
+                    .iter()
+                    .map(|value| value.to_str().unwrap())
+                    .collect();
+                assert_eq!(authorization, ["Bearer router-key"], "{context}");
+                assert_eq!(sent["anthropic-version"], "2023-06-01", "{context}");
+                assert_eq!(sent["anthropic-beta"], "messages-2024-01-01", "{context}");
+                assert_eq!(sent["x-tenant"], "acme", "{context}");
+                assert_eq!(sent.get_all("accept-encoding").iter().count(), 1);
+                assert_eq!(sent["accept-encoding"], "identity", "{context}");
+                assert_eq!(sent.get_all("x-request-id").iter().count(), 1, "{context}");
+                assert_ne!(sent["x-request-id"], "client-id", "{context}");
+                for dropped in [
+                    "connection",
+                    "x-private-hop",
+                    "content-encoding",
+                    "content-digest",
+                ] {
+                    assert!(
+                        !sent.contains_key(dropped),
+                        "{dropped} forwarded; {context}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn completions_with_several_prompts_skip_a_prefill_handoff_decode_would_copy() {
         let cases = [
             (json!({"prompt": "the cat sat"}), false),
@@ -7773,9 +7887,10 @@ mod tests {
 
     // --- NIXL transfer_id tests ---
 
-    async fn nixl_router() -> VllmPDRouter {
+    async fn nixl_router_with_api_key(api_key: Option<&str>) -> VllmPDRouter {
         let config = crate::config::RouterConfig {
             kv_connector: KvConnector::Nixl,
+            api_key: api_key.map(str::to_owned),
             ..Default::default()
         };
         let ctx = Arc::new(
@@ -7783,6 +7898,10 @@ mod tests {
                 .unwrap(),
         );
         VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap()
+    }
+
+    async fn nixl_router() -> VllmPDRouter {
+        nixl_router_with_api_key(None).await
     }
 
     fn nixl_prefill_worker() -> Arc<dyn Worker> {

@@ -17,8 +17,8 @@ use super::grpc::{
 use super::l1_encode_cache::{L1CacheConfig, L1CacheStats};
 use super::pb;
 use super::preprocess::{
-    tokenize_chat_request_timed, tokenize_chat_request_with_media, tokenize_completion_text,
-    FrontendHandle, TokenizeOut, TokenizerCache,
+    prepare_chat_request_timed, tokenize_completion_text, ChatPreparation, FrontendHandle,
+    TokenizeOut, TokenizerCache,
 };
 pub use super::vllm_frontend::MediaPartSource;
 use crate::protocols::media::media_part_kind;
@@ -86,11 +86,24 @@ impl PreparedRequest {
         }
     }
 
+    pub(crate) fn requires_chat_preflight(&self) -> bool {
+        self.handle.engine_reasoning_gate.is_some()
+    }
+
+    pub(crate) fn parsed_sse(&self) -> bool {
+        self.handle.output_chat.is_some() && self.request.stream
+    }
+
     /// The prompt as the worker will see it, for routing and admission: the
     /// EPD-expanded prompt when known, else the tokenized prompt.
     pub fn routing_token_ids(&self) -> &[u32] {
+        self.shared_prompt_ids()
+    }
+
+    /// Keep the decoder and chat processor on the same expanded EPD prompt.
+    pub(super) fn shared_prompt_ids(&self) -> &Arc<[u32]> {
         self.encoded_media()
-            .and_then(|media| media.routing_token_ids.as_deref())
+            .and_then(|media| media.routing_token_ids.as_ref())
             .unwrap_or(&self.tokenized.token_ids)
     }
 
@@ -353,6 +366,11 @@ impl EngineFrontend {
         self.grpc.auth.key_for(url)
     }
 
+    pub(crate) fn with_sse_stall_timeout(mut self, timeout: Duration) -> Self {
+        self.grpc.sse_stall_timeout = timeout;
+        self
+    }
+
     pub(crate) fn worker_auth(&self) -> &super::WorkerAuth {
         &self.grpc.auth
     }
@@ -427,18 +445,84 @@ impl EngineFrontend {
     /// Chat template + encode. Call once, before `policy.select`.
     pub async fn prepare(
         &self,
-        mut request: ChatCompletionRequest,
+        request: ChatCompletionRequest,
     ) -> Result<PreparedRequest, PrepareError> {
-        let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
-        let mut tokenized = tokenize_chat_request_timed(&request, &handle)
+        self.prepare_chat(request, false).await
+    }
+
+    /// On gRPC EPD, render media markers in template order. The encoder
+    /// stage fills the media before dispatch.
+    pub async fn prepare_with_media(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<PreparedRequest, PrepareError> {
+        self.prepare_chat(request, true).await
+    }
+
+    async fn prepare_chat(
+        &self,
+        mut request: ChatCompletionRequest,
+        allow_media: bool,
+    ) -> Result<PreparedRequest, PrepareError> {
+        let (mut handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
+        let ChatPreparation {
+            mut tokenized,
+            output_chat,
+            template_kwargs,
+            media_order,
+        } = prepare_chat_request_timed(&mut request, &handle, allow_media)
             .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
-        truncate_grpc_prompt(&request, &mut tokenized)?;
-        Ok(PreparedRequest::new(
+        // Text-only chat on an EPD pool still truncates. A positive limit can
+        // cut a marker away from its media item, so only that case is rejected.
+        if allow_media && media_markers_present(&request, media_order.as_deref()) {
+            reject_positive_media_truncation(&request)?;
+        } else {
+            truncate_grpc_prompt(&request, &mut tokenized)?;
+        }
+        let started = Instant::now();
+        let reasoning_ended = match output_chat.as_ref() {
+            Some(chat) => handle
+                .apply_chat_output_grammar(&mut request, chat, &tokenized.token_ids)
+                .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?,
+            None => None,
+        };
+        // Explicit answer constraints need the same thinking mode as rendering,
+        // even when the output parser did not construct a tool grammar. Keep
+        // the initial state unset unless the grammar covers token zero.
+        let constrained = output_chat.as_ref().is_some_and(|chat| {
+            chat.sampling_params.structured_outputs.is_some()
+                || request
+                    .structured_outputs
+                    .as_ref()
+                    .is_some_and(|p| p.structural_tag.is_some())
+        });
+        let engine_reasoning_gate = if constrained
+            && (reasoning_ended.is_some() || handle.reasoning_parser_name().is_some())
+        {
+            Some(super::pb::EngineReasoningGate {
+                reasoning_ended,
+                // Keep field 2 for workers that predate the JSON encoding.
+                chat_template_kwargs_encoding: Some(super::pb::engine_reasoning_gate::ChatTemplateKwargsEncoding::ChatTemplateKwargs(
+                    super::convert::json_to_proto_struct(&serde_json::json!(template_kwargs))
+                        .map_err(PrepareError::Invalid)?,
+                )),
+            })
+        } else {
+            None
+        };
+        tokenized.adapt_ms += started.elapsed().as_secs_f64() * 1000.0;
+        handle.output_chat = output_chat;
+        handle.engine_reasoning_gate = engine_reasoning_gate.map(Arc::new);
+        let mut prepared = PreparedRequest::new(
             Arc::new(request),
             tokenized,
             (handle, t_req, resolve_ms),
             ResponseShape::Chat,
-        ))
+        );
+        if allow_media {
+            prepared.set_pending_media(media_order);
+        }
+        Ok(prepared)
     }
 
     pub async fn prepare_for_token_count(
@@ -458,32 +542,6 @@ impl EngineFrontend {
             (handle, t_req, resolve_ms),
             ResponseShape::Chat,
         ))
-    }
-
-    /// `prepare` for experimental gRPC EPD: media parts render as markers and
-    /// `media` must be filled by the encoder stage before dispatch.
-    pub async fn prepare_with_media(
-        &self,
-        mut request: ChatCompletionRequest,
-    ) -> Result<PreparedRequest, PrepareError> {
-        let (handle, t_req, resolve_ms) = self.resolve_with_defaults(&mut request).await?;
-        let (mut tokenized, order) = tokenize_chat_request_with_media(&request, &handle)
-            .map_err(|e| PrepareError::Invalid(format!("preprocess: {e}")))?;
-        // Text-only chat on an EPD pool still truncates. A positive limit can
-        // cut a marker away from its media item, so only that case is rejected.
-        if media_markers_present(&request, order.as_deref()) {
-            reject_positive_media_truncation(&request)?;
-        } else {
-            truncate_grpc_prompt(&request, &mut tokenized)?;
-        }
-        let mut prepared = PreparedRequest::new(
-            Arc::new(request),
-            tokenized,
-            (handle, t_req, resolve_ms),
-            ResponseShape::Chat,
-        );
-        prepared.set_pending_media(order);
-        Ok(prepared)
     }
 
     /// Wire adapter path for `/v1/completions` on the regular gRPC pool.
@@ -625,6 +683,26 @@ impl EngineFrontend {
                 observer,
             )
             .await
+    }
+
+    pub(crate) async fn preflight_chat(
+        &self,
+        prepared: &mut PreparedRequest,
+        prefill: Option<&str>,
+        decode: &str,
+    ) -> Result<(), Response> {
+        if !prepared.requires_chat_preflight() {
+            return Ok(());
+        }
+        let check_decode = self.grpc.checked_channel(decode, prepared);
+        prepared.handle.checked_channels = Some(if let Some(prefill) = prefill {
+            let (p, d) =
+                tokio::try_join!(self.grpc.checked_channel(prefill, prepared), check_decode)?;
+            Arc::from([(prefill.to_owned(), p), (decode.to_owned(), d)])
+        } else {
+            Arc::from([(decode.to_owned(), check_decode.await?)])
+        });
+        Ok(())
     }
 
     pub fn remove_worker(&self, worker_url: &str) {
