@@ -1,3 +1,4 @@
+// Temporary path-selection check for the nightly Router Policy jobs.
 //! Exact KV-placement and live-load aware worker selection.
 
 use std::borrow::Cow;
