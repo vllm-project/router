@@ -116,27 +116,7 @@ impl Admission {
             if !self.config.binding_only
                 && self.pause_idle(state, &program, ProgramPauseReason::CapacityRepair, now)
             {
-                if let Some(target) = state
-                    .decisions
-                    .get(&program)
-                    .and_then(|decision| decision.last_target.clone())
-                {
-                    let queue = if self.config.global_queue {
-                        state
-                            .global_queues
-                            .entry(program.model_pool().to_string())
-                            .or_default()
-                    } else {
-                        state.rank_queues.entry(target.clone()).or_default()
-                    };
-                    if !queue.contains(&program) {
-                        queue.push_back(program.clone());
-                    }
-                    if let Some(decision) = state.decisions.get_mut(&program) {
-                        decision.queued_at.get_or_insert(now);
-                    }
-                    self.set_force_resume_deadline(state, &target, &program, now);
-                }
+                self.queue_head(state, &program, now);
             }
             let placement = state.runtime.placement(&program).map(str::to_string);
             if let Some(decision) = state.decisions.get_mut(&program) {
@@ -190,7 +170,7 @@ impl Admission {
                 Self::usage_unavailable(&state, model_pool),
             )
         };
-        super::resolve_context_tokens(
+        let context = super::resolve_context_tokens(
             self.config.token_count_mode,
             arrival,
             allowed,
@@ -199,7 +179,12 @@ impl Admission {
         )
         .fallback_if_usage_unavailable(
             self.config.token_count_mode.uses_prepared_facts() && usage_unavailable,
-        )
+        );
+        if self.capacity_first() {
+            context.with_client_id_estimate()
+        } else {
+            context
+        }
     }
 
     /// Record one arrival-time shadow admission counterfactual.
@@ -502,6 +487,70 @@ mod tests {
         };
         config.progress_ttl.token_capacity = Some(capacity);
         config
+    }
+
+    #[test]
+    fn cold_program_admission_uses_client_ids_only_in_exact_capacity_first() {
+        let fingerprint = TokenizerFingerprint::from_parts(&["capacity-first-client-ids"]);
+        let fact = TokenFacts::client_token_ids(42_000, fingerprint);
+        let arrival = ArrivalTokenFacts::new(4, Some(fact));
+        for (mode, capacity_first_binding, expected) in [
+            (TokenCountMode::Exact, true, 42_000),
+            (TokenCountMode::Exact, false, 4),
+            (TokenCountMode::Shadow, true, 4),
+            (TokenCountMode::Estimated, true, 4),
+        ] {
+            let mut cfg = config(mode, 100_000);
+            cfg.capacity_first_binding = capacity_first_binding;
+            let scheduler = ProgramScheduler::new(cfg);
+            let context = scheduler.resolve_arrival_tokens("model", arrival);
+            assert_eq!(
+                context.tokens(),
+                expected,
+                "{mode:?}, {capacity_first_binding}"
+            );
+            assert_eq!(context.source(), TokenFactSource::Estimated);
+            if expected == 42_000 {
+                assert_eq!(context.shadow_facts(), Some(fact));
+                assert_eq!(context.fingerprint(), Some(fingerprint));
+                assert_eq!(context.fallback_if_revoked(true).tokens(), 4);
+                assert_eq!(context.fallback_if_usage_unavailable(true).tokens(), 4);
+                let unobservable = arrival.with_observability(false);
+                assert_eq!(
+                    scheduler
+                        .resolve_arrival_tokens("model", unobservable)
+                        .tokens(),
+                    4
+                );
+                let rendered = ArrivalTokenFacts::new(
+                    4,
+                    Some(TokenFacts::prepared_token_ids(42_000, fingerprint)),
+                );
+                assert_eq!(
+                    scheduler.resolve_arrival_tokens("model", rendered).tokens(),
+                    4
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cold_program_admission_keeps_the_prepared_grpc_source() {
+        let fingerprint = TokenizerFingerprint::from_parts(&["capacity-first-grpc-ids"]);
+        let fact = TokenFacts::prepared_client_token_ids(42_000, fingerprint);
+        let arrival = ArrivalTokenFacts::new(4, Some(fact));
+        let mut cfg = config(TokenCountMode::Exact, 100_000);
+        cfg.capacity_first_binding = true;
+        let pending = ProgramScheduler::new(cfg.clone()).resolve_arrival_tokens("model", arrival);
+        assert_eq!(pending.tokens(), 42_000);
+        assert_eq!(
+            pending.shadow_facts().unwrap().source(),
+            TokenFactSource::PreparedTokenIds
+        );
+        cfg.token_count_verification_settlements = 0;
+        let verified = ProgramScheduler::new(cfg).resolve_arrival_tokens("model", arrival);
+        assert_eq!(verified.source(), TokenFactSource::PreparedTokenIds);
+        assert_eq!(verified.tokens(), 42_000);
     }
 
     #[tokio::test]

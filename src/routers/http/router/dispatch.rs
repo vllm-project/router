@@ -3,7 +3,8 @@
 use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
     runtime::{
-        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, WorkerAttempt,
+        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, OutcomeStream,
+        WorkerAttempt,
     },
     sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
@@ -27,6 +28,8 @@ use axum::{
     },
     response::{IntoResponse, Response},
 };
+use bytes::BytesMut;
+use futures_util::TryStreamExt;
 use std::time::Instant;
 use tracing::{debug, error, info, warn, Instrument};
 
@@ -83,6 +86,7 @@ impl Router {
             history,
             request_body,
             traffic,
+            outcome,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
@@ -102,20 +106,48 @@ impl Router {
                 )
                     .into_response();
             };
+            let mut prepared = prepared;
+            let mut transfers = None;
+            if let Some(epd) = &self.epd {
+                match epd
+                    .prepare_grpc(&self.frontend, &mut prepared, worker_url, headers)
+                    .await
+                {
+                    Ok(guard) => transfers = guard,
+                    Err(error) => {
+                        RouterMetrics::record_request_error(route, "encoder_error");
+                        if let Some(completion) = &program_completion {
+                            completion.finish(false);
+                        }
+                        let mut response = error.into_response();
+                        response
+                            .extensions_mut()
+                            .insert(super::super::epd::EncoderStageFailure);
+                        return response;
+                    }
+                }
+            }
             // Streams change phase at the output frame. Dropping the callback
             // must not release the outer request load guard.
             let slot = load.kv_slot();
             let decode_slot = slot.filter(|_| !is_stream).cloned();
-            let on_first_output = (decode_slot.is_some() || history.is_some()).then(|| {
-                Box::new(move || {
-                    if let Some(slot) = decode_slot {
-                        slot.begin_decode();
-                    }
-                    if let Some(attempt) = history {
-                        attempt.commit();
-                    }
-                }) as crate::backend::grpc::FirstOutputCallback
-            });
+            // PD's first output proves it consumed the EC pushes; response
+            // headers do not. The callback owns the guard, so a request that
+            // ends before that output drops it and cancels them.
+            let on_first_output =
+                (decode_slot.is_some() || history.is_some() || transfers.is_some()).then(|| {
+                    Box::new(move || {
+                        if let Some(slot) = decode_slot {
+                            slot.begin_decode();
+                        }
+                        if let Some(attempt) = history {
+                            attempt.commit();
+                        }
+                        if let Some(mut transfers) = transfers {
+                            transfers.disarm();
+                        }
+                    }) as crate::backend::grpc::FirstOutputCallback
+                });
             let on_progress = slot.cloned().map(|slot| {
                 Box::new(move |remaining| slot.apply_prefill_progress(remaining))
                     as crate::backend::grpc::PrefillProgressCallback
@@ -341,6 +373,9 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
+                    if let Some(outcome) = outcome.as_mut() {
+                        outcome.observe_tool_chat_json(status, &body);
+                    }
                     if let Some(attempt) = &kv_attempt {
                         observe_json_response(attempt, status, &body);
                     }
@@ -393,7 +428,12 @@ impl Router {
             let response_headers =
                 http_stream_headers(res.headers(), strip_usage, stages_on, http_ttfb_ms);
 
-            let stream = usage_stream::observe_sse_stream(res.bytes_stream(), kv_attempt, status);
+            let outcome = outcome.take_if(|_| status.is_success());
+            let stream = usage_stream::observe_sse_stream(
+                OutcomeStream::new(res.bytes_stream(), outcome),
+                kv_attempt,
+                status,
+            );
             let (forward, body_stream) =
                 sse_forward_channel(self.sse_forward_stall_timeout, worker_url, route);
             let (mut producer_output_frame, output_frame) = if tracked_completion.is_some() {
@@ -513,7 +553,7 @@ impl Router {
                 }
                 // A clean EOF resolves a pending CR at the observation limit.
                 // The delimiter itself was already handed to the client queue.
-                if stream_succeeded && !forward.tx.is_closed() {
+                if stream_succeeded && !forward.is_closed() {
                     let output = if let Some(attempt) = &mut history {
                         let (output, ready) = attempt.observe(None);
                         if ready {
@@ -613,46 +653,30 @@ impl Router {
             }
         };
 
-        // Add X-data-parallel-rank header for DP-aware routing
-        request_builder = dp_utils::add_dp_rank_header(request_builder, worker.dp_rank());
-
-        // Add JSON body if not null/empty
-        if !body.is_null() {
+        let observe_usage = program_completion.is_some() || kv_attempt.is_some();
+        let has_body = !body.is_null();
+        if has_body {
             request_builder = request_builder.json(&body);
         }
 
-        // Add authorization if configured
-        if self.epd.is_some() {
-            if let Some(headers) = headers {
-                // The same connection-aware filter the other forwarding paths
-                // use, so a field named by `Connection` or any other hop-by-hop
-                // field cannot reach the worker here either.
-                let sanitized = header_utils::sanitize_request_headers(headers);
-                for (name, value) in &sanitized {
-                    // When a backend api_key is configured it must win:
-                    // RequestBuilder::header appends, and vLLM reads the
-                    // first Authorization value.
-                    if self.api_key.is_some() && name == http::header::AUTHORIZATION {
-                        continue;
-                    }
-                    // reqwest derives these from the body and URL it sends.
-                    if name == http::header::CONTENT_LENGTH
-                        || name == http::header::CONTENT_TYPE
-                        || (worker.dp_rank().is_some() && name == DP_RANK_HEADER)
-                        || header_utils::TRACE_HEADER_NAMES.contains(&name.as_str())
-                    {
-                        continue;
-                    }
-                    request_builder = request_builder.header(name, value);
-                }
-            }
-        }
-        if let Some(ref key) = self.api_key {
-            request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
-        }
+        // Transparent dispatch never relays the original bytes: a non-null
+        // Value is re-serialized and a null Value is dropped. Body metadata
+        // from the client is stale in both cases.
+        request_builder = header_utils::apply_forwarded_request_headers(
+            request_builder,
+            headers,
+            header_utils::ForwardedRequestHeaders {
+                api_key: self.api_key.as_deref(),
+                dp_rank: worker.dp_rank(),
+                identity_encoding: observe_usage,
+                body_reencoded: true,
+                router_owned: &[],
+            },
+        );
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
+        let outcome = self.worker_outcome(worker.clone());
         let mut streaming_producer = None;
         let response = match otel_http::send_client_request(
             request_builder,
@@ -676,9 +700,32 @@ impl Router {
                         .as_ref()
                         .map(|c| c.dispatch().target_id.as_str()),
                 );
-                // Keep the circuit breaker informed, as the typed path does:
-                // 2xx/4xx count as success, 5xx as worker failure.
-                self.record_worker_outcome(worker.as_ref(), status);
+                if status.is_success()
+                    && observe_usage
+                    && header_utils::has_non_identity_content_encoding(response.headers())
+                {
+                    if let Some(attempt) = &kv_attempt {
+                        observe_unavailable(attempt, status, UnavailableReason::ResponseError);
+                    }
+                    if let Some(completion) = &program_completion {
+                        completion.finish(false);
+                    }
+                    outcome.record(false);
+                    RouterMetrics::record_request_error(path, "backend_error");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        "Backend ignored Accept-Encoding: identity for an observed response",
+                    )
+                        .into_response();
+                }
+                // OutcomeStream settles 2xx when the body ends. Conditional
+                // requests can return 304 without a worker failure.
+                let outcome = if status.is_success() {
+                    Some(outcome)
+                } else {
+                    outcome.record(status == StatusCode::NOT_MODIFIED || status.is_client_error());
+                    None
+                };
                 if status.is_success() {
                     if let Some(transfers) = transfers.as_mut() {
                         transfers.disarm();
@@ -702,7 +749,7 @@ impl Router {
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // observation stays on the forwarding stream with a bounded copy.
                 if program_completion.is_none() {
-                    let stream = response.bytes_stream();
+                    let stream = OutcomeStream::new(response.bytes_stream(), outcome);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
                             usage_stream::observe_sse_stream(stream, Some(attempt), status),
@@ -725,8 +772,17 @@ impl Router {
                             .into_response()
                     })
                 } else if !is_stream {
-                    match response.bytes().await {
-                        Ok(bytes) => {
+                    // Read through `OutcomeStream`, which also records an
+                    // outcome if this request is cancelled partway.
+                    let body = OutcomeStream::new(response.bytes_stream(), outcome)
+                        .try_fold(BytesMut::new(), |mut body, chunk| async move {
+                            body.extend_from_slice(&chunk);
+                            Ok(body)
+                        })
+                        .await;
+                    match body {
+                        Ok(body) => {
+                            let bytes = body.freeze();
                             if let Some(attempt) = &kv_attempt {
                                 observe_json_response(attempt, status, &bytes);
                             }
@@ -768,7 +824,7 @@ impl Router {
                     }
                 } else {
                     let stream = usage_stream::observe_sse_stream(
-                        response.bytes_stream(),
+                        OutcomeStream::new(response.bytes_stream(), outcome),
                         kv_attempt,
                         status,
                     );
@@ -830,7 +886,7 @@ impl Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                self.record_worker_outcome(worker.as_ref(), StatusCode::BAD_GATEWAY);
+                outcome.record(false);
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),
@@ -841,6 +897,8 @@ impl Router {
         if response.status().is_success() {
             RouterMetrics::record_request(path);
             RouterMetrics::record_generate_duration(start.elapsed());
+        } else if response.status() == StatusCode::NOT_MODIFIED {
+            RouterMetrics::record_request(path);
         } else {
             RouterMetrics::record_request_error(path, "backend_error");
         }

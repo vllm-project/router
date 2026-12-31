@@ -34,6 +34,13 @@ pub(crate) struct TokenEstimateCalibration {
     input_bytes: usize,
 }
 
+impl TokenEstimateCalibration {
+    /// Keep usage metrics without training the text estimator on a routing label.
+    pub(crate) fn skip_byte_feedback(&mut self) {
+        self.input_bytes = 0;
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MomentumTokenEstimator {
     momentum: f64,

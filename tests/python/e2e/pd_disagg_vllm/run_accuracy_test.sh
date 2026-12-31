@@ -5,6 +5,13 @@
 
 set -xe
 
+# Keep the Rust frontend off transparent huge pages. On CI hosts with
+# fragmented memory, faulting them in can stall the process for tens of
+# seconds (vllm-project/vllm#77484, vllm-project/router#847). These scripts
+# do not go through vLLM's RemoteOpenAIServer, so they do not inherit that
+# default. Override with MIMALLOC_ALLOW_THP=1 to compare.
+export MIMALLOC_ALLOW_THP="${MIMALLOC_ALLOW_THP:-0}"
+
 # =============================================================================
 # Configuration Variables
 # =============================================================================
@@ -66,6 +73,7 @@ BYPASS_HASH_ARGS=()
 BYPASS_DECODE_ARGS=()
 if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
   source "$SCRIPT_DIR/prefill_bypass.sh"
+  BYPASS_DECODE_ARGS+=(--enable-scale-out)
 fi
 
 # Detect number of GPUs

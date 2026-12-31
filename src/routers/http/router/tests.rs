@@ -1,11 +1,12 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
+mod recovery;
 mod replacement;
 
 use super::runtime::hold_request_load_with_output_frame;
 use super::*;
 use crate::backend::outcome::EngineUsage;
-use crate::backend::stream_output::output_frame_tracking;
+use crate::backend::sse::SSE_FORWARD_QUEUE_CHUNKS;
 use crate::kv_index::KvRoutePrediction;
 use crate::policies::{
     kv_aware_policy, regular::SelectedWorker, select_with_kv_observation_and_history, AffinityKey,
@@ -18,6 +19,8 @@ use crate::routers::test_support::start_admin_auth_mock_server;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use futures_util::StreamExt;
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[test]
@@ -38,118 +41,6 @@ fn discover_pinned_workers_once_per_origin() {
     let url = "grpc://host:9000@0".to_owned();
     let worker = BasicWorker::new(url.clone(), WorkerType::Regular);
     assert_eq!(super::kv_discovery_urls(&[url], 1), [worker.base_url()]);
-}
-
-/// A delayed upstream and a continuously reading client may outlive the
-/// per-hand-off budget. Only an individual wait for capacity may expire.
-#[tokio::test]
-async fn sse_forward_slow_reader_outlives_the_stall_budget() {
-    let budget = Duration::from_millis(500);
-    let (forward, mut body) = sse_forward_channel(budget, "worker", "/slow");
-    let start = tokio::time::Instant::now();
-    tokio::time::sleep(budget + Duration::from_millis(100)).await;
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"a")).await,
-            HandOff::Sent
-        );
-    }
-    let producer = async move {
-        for _ in 0..24 {
-            assert_eq!(
-                forward.send(bytes::Bytes::from_static(b"b")).await,
-                HandOff::Sent
-            );
-        }
-    };
-    let consumer = async move {
-        let mut received = Vec::new();
-        while let Some(chunk) = body.next().await {
-            received.extend_from_slice(&chunk.expect("a reading client was timed out"));
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        received
-    };
-    let (_, received) = tokio::join!(producer, consumer);
-    assert!(start.elapsed() > budget * 2);
-    assert_eq!(
-        received,
-        [vec![b'a'; SSE_FORWARD_QUEUE_CHUNKS], vec![b'b'; 24]].concat()
-    );
-}
-
-#[tokio::test]
-async fn sse_forward_distinguishes_disconnect_from_stall() {
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
-    let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/stall");
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"a")).await,
-            HandOff::Sent
-        );
-    }
-    assert_eq!(
-        forward.send(bytes::Bytes::from_static(b"b")).await,
-        HandOff::StallTimeout
-    );
-    drop(forward);
-    let frames: Vec<_> = body.collect().await;
-    assert_eq!(frames.len(), SSE_FORWARD_QUEUE_CHUNKS + 1);
-    assert!(frames[..SSE_FORWARD_QUEUE_CHUNKS].iter().all(Result::is_ok));
-    assert!(frames
-        .last()
-        .unwrap()
-        .as_ref()
-        .unwrap_err()
-        .contains("hand-off timeout"));
-
-    let (forward, body) = sse_forward_channel(Duration::from_secs(5), "worker", "/gone");
-    drop(body);
-    assert_eq!(
-        forward.send(bytes::Bytes::from_static(b"a")).await,
-        HandOff::ClientGone
-    );
-    assert!(forward.state.take_error().is_none());
-    let rendered = handle.render();
-    assert!(rendered.contains(
-        "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"
-    ));
-    assert!(rendered.contains(
-        "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"stall_timeout\"} 1\n"
-    ));
-}
-
-#[tokio::test]
-async fn sse_forward_timeout_does_not_publish_output_marker() {
-    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-    let handle = recorder.handle();
-    let _metrics = metrics::set_default_local_recorder(&recorder);
-    let (forward, body) = sse_forward_channel(Duration::from_millis(50), "worker", "/output");
-    for _ in 0..SSE_FORWARD_QUEUE_CHUNKS {
-        assert_eq!(
-            forward.send(bytes::Bytes::from_static(b"metadata")).await,
-            HandOff::Sent
-        );
-    }
-    let (mut producer, _consumer) = output_frame_tracking();
-    assert_eq!(
-        forward
-            .send_with_output(
-                bytes::Bytes::from_static(b"output"),
-                Some(&mut producer),
-                true
-            )
-            .await,
-        HandOff::StallTimeout
-    );
-    assert_eq!(producer.first_output_frame_index(), 0);
-    // The queue is still full when the response is dropped after a stall.
-    drop(Response::new(Body::from_stream(body)).into_body());
-    let rendered = handle.render();
-    assert!(rendered.contains("reason=\"stall_timeout\"} 1\n"));
-    assert!(!rendered.contains("reason=\"client_gone\""));
 }
 
 const NO_KV_INPUT: QualifiedKvInput<'static> = QualifiedKvInput {
@@ -306,6 +197,10 @@ async fn spawn_mock_http_worker(app: axum::Router) -> (String, tokio::task::Join
 }
 
 async fn completion_response_fixture() -> CompletionResponseFixture {
+    completion_response_fixture_for_model(None).await
+}
+
+async fn completion_response_fixture_for_model(model: Option<&str>) -> CompletionResponseFixture {
     let (captured, requests) = tokio::sync::mpsc::unbounded_channel();
     let (responses, pending) = tokio::sync::mpsc::unbounded_channel::<Response>();
     let pending = Arc::new(tokio::sync::Mutex::new(pending));
@@ -325,7 +220,11 @@ async fn completion_response_fixture() -> CompletionResponseFixture {
             }),
         );
     let (url, server) = spawn_mock_http_worker(app).await;
-    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+    let mut worker = BasicWorker::new(url, WorkerType::Regular);
+    if let Some(model) = model {
+        worker = worker.with_labels(HashMap::from([("model_id".into(), model.into())]));
+    }
+    let worker: Arc<dyn Worker> = Arc::new(worker);
     let mut router = create_test_kv_router();
     router.worker_registry.register(worker.clone());
     router.retry_config.max_retries = 0;
@@ -599,6 +498,12 @@ impl NativePublisher {
     }
 
     async fn replay_request(&self, start: u64) -> Vec<Vec<u8>> {
+        let (cursor, request) = self.recv_replay_request().await;
+        assert_eq!(cursor, start);
+        request
+    }
+
+    async fn recv_replay_request(&self) -> (u64, Vec<Vec<u8>>) {
         let request = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match self.replay.recv_multipart(zmq::DONTWAIT) {
@@ -612,8 +517,10 @@ impl NativePublisher {
         })
         .await
         .unwrap();
-        assert_eq!(request.last().unwrap(), &start.to_be_bytes());
-        request
+        assert_eq!(request.len(), 3);
+        assert!(request[1].is_empty());
+        let cursor = u64::from_be_bytes(request[2].as_slice().try_into().unwrap());
+        (cursor, request)
     }
 
     fn reply(&self, request: &[Vec<u8>], topic: &str, frames: &[(i64, &[u8])]) {
@@ -633,17 +540,23 @@ impl NativePublisher {
         }
     }
 
-    async fn bootstrap(&self, topic: &str) {
-        let mut subscription = None;
-        wait_for_kv(|| {
-            subscription = self.live.recv_bytes(zmq::DONTWAIT).ok();
-            subscription.is_some()
+    async fn subscribed(&self, topic: &str) {
+        let expected = [b"\x01".as_slice(), topic.as_bytes()].concat();
+        wait_for_kv(|| match self.live.recv_bytes(zmq::DONTWAIT) {
+            // Replacing a SUB can emit an unsubscribe before its successor.
+            Ok(frame) if frame.first() == Some(&0) => false,
+            Ok(frame) => {
+                assert_eq!(frame, expected);
+                true
+            }
+            Err(zmq::Error::EAGAIN) => false,
+            Err(error) => panic!("KV subscription: {error}"),
         })
         .await;
-        assert_eq!(
-            subscription.unwrap(),
-            [b"\x01".as_slice(), topic.as_bytes()].concat()
-        );
+    }
+
+    async fn bootstrap(&self, topic: &str) {
+        self.subscribed(topic).await;
         let request = self.replay_request(0).await;
         self.reply(&request, topic, &[]);
     }
@@ -1274,6 +1187,25 @@ fn inferred_adapter_requires_a_complete_pool_of_base_model_names() {
         None
     );
     assert_eq!(inferred_lora_name(&[base], "adapter"), Some("adapter"));
+    let unlabeled_with_alias = [worker("http://aliased", UNLABELED_WORKER_MODEL_ID, "alias")];
+    assert!(!crate::kv_index::discovery::worker_serves_base_model(
+        unlabeled_with_alias[0].as_ref(),
+        UNLABELED_WORKER_MODEL_ID,
+    ));
+    assert_eq!(
+        inferred_lora_name(&unlabeled_with_alias, UNLABELED_WORKER_MODEL_ID),
+        None
+    );
+    assert_eq!(
+        inferred_lora_name(&unlabeled_with_alias, "adapter"),
+        Some("adapter")
+    );
+    let unlabeled_only = [worker(
+        "http://unclassified",
+        UNLABELED_WORKER_MODEL_ID,
+        UNLABELED_WORKER_MODEL_ID,
+    )];
+    assert_eq!(inferred_lora_name(&unlabeled_only, "adapter"), None);
     let mut router = create_test_kv_router();
     let (supervisor, _) =
         crate::kv_index::KvIndexSupervisor::new_http_full_attention(Client::new());
@@ -1890,7 +1822,19 @@ async fn completion_worker_errors_preserve_raw_and_release_only_current_load() {
 
 #[tokio::test]
 async fn program_retry_settles_before_readmission_and_cancellation_frees_worker() {
-    let mut fixture = completion_response_fixture().await;
+    for remove_named_worker in [false, true] {
+        check_program_retry(remove_named_worker).await;
+    }
+}
+
+async fn check_program_retry(remove_named_worker: bool) {
+    let mut fixture =
+        completion_response_fixture_for_model(remove_named_worker.then_some("m")).await;
+    let mut fallback = if remove_named_worker {
+        Some(completion_response_fixture().await)
+    } else {
+        None
+    };
     let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
     let router = Arc::get_mut(&mut fixture.router).unwrap();
     router.program_scheduler = Some(scheduler.clone());
@@ -1901,12 +1845,15 @@ async fn program_retry_settles_before_readmission_and_cancellation_frees_worker(
         jitter_factor: 0.0,
         ..Default::default()
     };
+    if let Some(fallback) = &fallback {
+        router.worker_registry.register(fallback.worker.clone());
+    }
     let policy = router.policy_registry.get_default_policy();
     let kv = kv_aware_policy(policy.as_ref()).unwrap();
     let slots = kv.slot_manager().unwrap();
-    let target = kv.target_for_worker(fixture.worker.as_ref());
+    let registry = router.worker_registry.clone();
     let router = fixture.router.clone();
-    let task = tokio::spawn(async move {
+    let mut task = tokio::spawn(async move {
         let request: CompletionRequest = serde_json::from_value(serde_json::json!({
             "model":"m", "prompt":[1,2,3],
             "vllm_xargs":{"agentic_context":{"program_id":"retry","expected_resume":false}}
@@ -1920,33 +1867,73 @@ async fn program_retry_settles_before_readmission_and_cancellation_frees_worker(
     // A single active generation and one slot must be visible on each dispatch.
     let mut generations = vec![];
     for attempt in 0..2 {
-        tokio::time::timeout(Duration::from_secs(5), fixture.requests.recv())
-            .await
-            .expect("worker dispatch timed out")
-            .unwrap();
-        assert_eq!(fixture.worker.load(), 1);
-        assert_eq!(slots.sample(&target).active_requests, 1);
+        let active = if attempt == 1 {
+            fallback.as_mut().unwrap_or(&mut fixture)
+        } else {
+            &mut fixture
+        };
+        tokio::select! {
+            request = tokio::time::timeout(Duration::from_secs(5), active.requests.recv()) => {
+                request.expect("worker dispatch timed out").expect("worker stopped");
+            }
+            response = &mut task => {
+                panic!("attempt {attempt} ended without dispatch: {}", response.unwrap().status());
+            }
+        }
+        assert_eq!(active.worker.load(), 1);
+        assert_eq!(
+            slots
+                .sample(&kv.target_for_worker(active.worker.as_ref()))
+                .active_requests,
+            1
+        );
         let snapshot = scheduler.diagnostics();
-        assert_eq!(snapshot.ranks.len(), 1);
-        let rank = &snapshot.ranks[0];
+        assert_eq!(
+            snapshot
+                .ranks
+                .iter()
+                .map(|r| r.router_in_flight_requests)
+                .sum::<usize>(),
+            1
+        );
+        let rank = snapshot
+            .ranks
+            .iter()
+            .find(|r| r.target_id == active.worker.url())
+            .unwrap();
         assert_eq!(rank.router_in_flight_requests, 1);
         assert_eq!(rank.programs.len(), 1);
         generations.push(rank.programs[0].generation);
         if attempt == 0 {
-            fixture
+            if remove_named_worker {
+                registry.remove_by_url(active.worker.url()).unwrap();
+            }
+            active
                 .responses
                 .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
                 .unwrap();
         }
     }
-    assert!(generations[1] > generations[0], "{generations:?}");
+    if remove_named_worker {
+        assert_eq!(fixture.worker.load(), 0);
+        assert_eq!(
+            slots
+                .sample(&kv.target_for_worker(fixture.worker.as_ref()))
+                .active_requests,
+            0
+        );
+    } else {
+        assert!(generations[1] > generations[0], "{generations:?}");
+    }
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(fixture.worker.load(), 0);
-    assert_eq!(
-        slots.sample(&target),
-        crate::policies::LoadSample::default()
-    );
+    for worker in std::iter::once(&fixture.worker).chain(fallback.iter().map(|f| &f.worker)) {
+        assert_eq!(worker.load(), 0);
+        assert_eq!(
+            slots.sample(&kv.target_for_worker(worker.as_ref())),
+            crate::policies::LoadSample::default()
+        );
+    }
     let snapshot = scheduler.diagnostics();
     assert_eq!(snapshot.retained_requests, 0);
     assert!(snapshot
@@ -2583,6 +2570,7 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
                 history: None,
                 request_body: None,
                 traffic: None,
+                outcome: &mut None,
             },
             None,
         )
@@ -2608,6 +2596,436 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
         assert_eq!(echoed["authorization"], "Bearer token");
     }
     server.abort();
+}
+
+async fn header_echo_router(
+    router_key: Option<&str>,
+    epd: bool,
+    dp_rank: Option<usize>,
+) -> (Router, tokio::task::JoinHandle<()>) {
+    let (address, server) = spawn_header_echo_backend().await;
+    let mut router = match dp_rank {
+        Some(rank) => dp_router_pointing_at(address, rank),
+        None => router_pointing_at(address),
+    };
+    router.api_key = router_key.map(str::to_string);
+    if epd {
+        router.epd = Some(super::super::epd::EncoderStage::new(
+            crate::config::EpdConfig {
+                encoder_urls: vec!["http://unused".into()],
+                consumer_zmq_addrs: Default::default(),
+            },
+        ));
+    }
+    (router, server)
+}
+
+fn client_request_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer client-key".parse().unwrap());
+    headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
+    headers.insert("x-custom-tenant", "tenant-a".parse().unwrap());
+    headers.insert("x-data-parallel-rank", "0".parse().unwrap());
+    headers.insert("host", "client.example".parse().unwrap());
+    headers.insert("content-length", "999".parse().unwrap());
+    headers.insert("content-type", "text/plain".parse().unwrap());
+    headers.insert(
+        "traceparent",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+            .parse()
+            .unwrap(),
+    );
+    headers
+}
+
+async fn transparent_echoed_headers(router: &Router, path: &str) -> HashMap<String, Vec<String>> {
+    transparent_echoed_headers_for(router, path, &client_request_headers()).await
+}
+
+async fn transparent_echoed_headers_for(
+    router: &Router,
+    path: &str,
+    headers: &HeaderMap,
+) -> HashMap<String, Vec<String>> {
+    transparent_echoed_headers_for_body(
+        router,
+        path,
+        headers,
+        serde_json::json!({"model": "m", "messages": [], "input": "hi"}),
+    )
+    .await
+}
+
+async fn transparent_echoed_headers_for_body(
+    router: &Router,
+    path: &str,
+    headers: &HeaderMap,
+    body: serde_json::Value,
+) -> HashMap<String, Vec<String>> {
+    let response = router
+        .route_transparent(Some(headers), path, &Method::POST, body)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn header_values<'a>(echoed: &'a HashMap<String, Vec<String>>, name: &str) -> Vec<&'a str> {
+    echoed
+        .get(name)
+        .map(|values| values.iter().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn test_route_transparent_forwards_client_headers_in_all_modes() {
+    let mut headers = client_request_headers();
+    let digests = ["content-digest", "repr-digest", "digest", "content-md5"];
+    for name in digests {
+        headers.insert(name, HeaderValue::from_static("original-body-digest"));
+    }
+    headers.insert("content-encoding", HeaderValue::from_static("gzip"));
+    headers.insert("want-content-digest", HeaderValue::from_static("sha-256=1"));
+    for epd in [false, true] {
+        let (router, server) = header_echo_router(None, epd, None).await;
+        let paths: &[&str] = if epd {
+            &["/v1/chat/completions"]
+        } else {
+            &["/v1/responses", "/v1/messages/count_tokens", "/custom"]
+        };
+        for path in paths {
+            let echoed = transparent_echoed_headers_for(&router, path, &headers).await;
+            let context = format!("epd={epd} {path}: {echoed:?}");
+            for name in digests {
+                assert!(!echoed.contains_key(name), "{name} forwarded; {context}");
+            }
+            assert!(
+                !echoed.contains_key("content-encoding"),
+                "stale content-encoding forwarded; {context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "want-content-digest"),
+                ["sha-256=1"],
+                "{context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "authorization"),
+                ["Bearer client-key"],
+                "{context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "anthropic-version"),
+                ["2023-06-01"],
+                "{context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "x-custom-tenant"),
+                ["tenant-a"],
+                "{context}"
+            );
+            assert_ne!(
+                header_values(&echoed, "host"),
+                ["client.example"],
+                "{context}"
+            );
+            assert_eq!(
+                header_values(&echoed, "content-type"),
+                ["application/json"],
+                "{context}"
+            );
+            assert_ne!(
+                header_values(&echoed, "content-length"),
+                ["999"],
+                "{context}"
+            );
+            assert_eq!(header_values(&echoed, "traceparent").len(), 1, "{context}");
+        }
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_router_api_key_overrides_client_authorization() {
+    for epd in [false, true] {
+        let (router, server) = header_echo_router(Some("router-key"), epd, None).await;
+        let path = if epd {
+            "/v1/chat/completions"
+        } else {
+            "/v1/responses"
+        };
+        let echoed = transparent_echoed_headers(&router, path).await;
+        let context = format!("epd={epd} {path}: {echoed:?}");
+        assert_eq!(
+            header_values(&echoed, "authorization"),
+            ["Bearer router-key"],
+            "{context}"
+        );
+        assert_eq!(
+            header_values(&echoed, "anthropic-version"),
+            ["2023-06-01"],
+            "{context}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_drops_hop_by_hop_request_headers() {
+    let mut headers = client_request_headers();
+    headers.insert(
+        "proxy-authorization",
+        "Basic cHJveHk6c2VjcmV0".parse().unwrap(),
+    );
+    headers.insert("keep-alive", "timeout=5".parse().unwrap());
+    headers.insert("te", "trailers".parse().unwrap());
+    headers.insert("trailer", "x-checksum".parse().unwrap());
+    headers.insert("upgrade", "h2c".parse().unwrap());
+    headers.append("connection", "keep-alive, X-Private-Hop".parse().unwrap());
+    headers.append("connection", " Upgrade ,x-other-hop".parse().unwrap());
+    headers.insert("x-private-hop", "private".parse().unwrap());
+    headers.insert("x-other-hop", "other".parse().unwrap());
+    for router_configured in [false, true] {
+        for epd in [false, true] {
+            let (router, server) =
+                header_echo_router(router_configured.then_some("router-key"), epd, None).await;
+            let paths: &[&str] = if epd {
+                &["/v1/chat/completions"]
+            } else {
+                &["/v1/messages/count_tokens", "/custom"]
+            };
+            for path in paths {
+                let echoed = transparent_echoed_headers_for(&router, path, &headers).await;
+                let context =
+                    format!("router_configured={router_configured} epd={epd} {path}: {echoed:?}");
+                for dropped in [
+                    "proxy-authorization",
+                    "connection",
+                    "keep-alive",
+                    "te",
+                    "trailer",
+                    "upgrade",
+                    "x-private-hop",
+                    "x-other-hop",
+                ] {
+                    assert!(
+                        header_values(&echoed, dropped).is_empty(),
+                        "{dropped} forwarded; {context}"
+                    );
+                }
+                let expected_bearer = if router_configured {
+                    "Bearer router-key"
+                } else {
+                    "Bearer client-key"
+                };
+                assert_eq!(
+                    header_values(&echoed, "authorization"),
+                    [expected_bearer],
+                    "{context}"
+                );
+                assert_eq!(
+                    header_values(&echoed, "anthropic-version"),
+                    ["2023-06-01"],
+                    "{context}"
+                );
+                assert_eq!(
+                    header_values(&echoed, "x-custom-tenant"),
+                    ["tenant-a"],
+                    "{context}"
+                );
+            }
+            server.abort();
+            let _ = server.await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_router_dp_rank_overrides_client_dp_rank() {
+    for epd in [false, true] {
+        let (router, server) = header_echo_router(None, epd, Some(1)).await;
+        let path = if epd {
+            "/v1/chat/completions"
+        } else {
+            "/v1/responses"
+        };
+        let echoed = transparent_echoed_headers(&router, path).await;
+        let context = format!("epd={epd} {path}: {echoed:?}");
+        assert_eq!(
+            header_values(&echoed, "x-data-parallel-rank"),
+            ["1"],
+            "{context}"
+        );
+        assert_eq!(
+            header_values(&echoed, "authorization"),
+            ["Bearer client-key"],
+            "{context}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+}
+
+#[tokio::test]
+async fn test_route_transparent_not_modified_keeps_worker_available() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let app = axum::Router::new().fallback(|headers: HeaderMap| async move {
+        if headers.contains_key("if-none-match") {
+            StatusCode::NOT_MODIFIED.into_response()
+        } else {
+            StatusCode::OK.into_response()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+    router.worker_registry.register(worker.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert("if-none-match", "\"v1\"".parse().unwrap());
+    for _ in 0..10 {
+        let response = router
+            .route_transparent(
+                Some(&headers),
+                "/static/app.js",
+                &Method::GET,
+                serde_json::Value::Null,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    }
+    assert!(worker.is_available());
+    let exported = recorder.handle().render();
+    assert!(exported.contains("vllm_router_requests_total{route=\"unmatched\"} 10"));
+    assert!(!exported.contains("error_type=\"backend_error\""));
+    assert!(!exported.contains("vllm_router_generate_duration_seconds_count"));
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_unfollowed_3xx_counts_as_worker_failure() {
+    let app = axum::Router::new().fallback(|| async { StatusCode::MULTIPLE_CHOICES });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+    router.worker_registry.register(worker.clone());
+
+    let mut saw_worker_response = false;
+    for _ in 0..10 {
+        let response = router
+            .route_transparent(
+                None,
+                "/static/app.js",
+                &Method::GET,
+                serde_json::Value::Null,
+            )
+            .await;
+        if response.status() == StatusCode::MULTIPLE_CHOICES {
+            saw_worker_response = true;
+        } else {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    assert!(saw_worker_response);
+    assert!(!worker.is_available());
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_rejects_compressed_observed_response() {
+    let received_encodings = Arc::new(Mutex::new(Vec::new()));
+    let encodings = received_encodings.clone();
+    let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+        let encodings = encodings.clone();
+        async move {
+            let received = headers
+                .get_all(http::header::ACCEPT_ENCODING)
+                .iter()
+                .map(|value| value.to_str().unwrap())
+                .collect::<Vec<_>>()
+                .join(",");
+            encodings.lock().push(received);
+            Response::builder()
+                .header(http::header::CONTENT_ENCODING, "gzip")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(vec![0x1f, 0x8b, 0x08, 0x00]))
+                .unwrap()
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for stream in [false, true] {
+        let mut router = router_pointing_at(address);
+        let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
+        router.program_scheduler = Some(scheduler);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip, br"),
+        );
+        let body = serde_json::json!({
+            "model": "m",
+            "input": "hello",
+            "stream": stream,
+            "vllm_xargs": {
+                "agentic_context": {"program_id": "p", "expected_resume": true}
+            }
+        });
+        let response = router
+            .route_transparent(Some(&headers), "/v1/responses", &Method::POST, body)
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "stream={stream}"
+        );
+    }
+    {
+        let received = received_encodings.lock();
+        assert_eq!(
+            received.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["identity", "identity"]
+        );
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_drops_stale_body_headers_without_a_body() {
+    let (router, server) = header_echo_router(None, false, None).await;
+    let mut headers = client_request_headers();
+    headers.insert("content-encoding", HeaderValue::from_static("gzip"));
+    headers.insert("content-digest", HeaderValue::from_static("sha-256=stale"));
+    headers.insert("content-md5", HeaderValue::from_static("stale-md5"));
+    for body in [serde_json::Value::Null, serde_json::json!({})] {
+        let echoed = transparent_echoed_headers_for_body(&router, "/custom", &headers, body).await;
+        let context = format!("{echoed:?}");
+        for dropped in ["content-encoding", "content-digest", "content-md5"] {
+            assert!(
+                !echoed.contains_key(dropped),
+                "{dropped} forwarded; {context}"
+            );
+        }
+        assert_eq!(
+            header_values(&echoed, "authorization"),
+            ["Bearer client-key"],
+            "{context}"
+        );
+    }
+    server.abort();
+    let _ = server.await;
 }
 
 struct HttpKvFixture {
@@ -2642,6 +3060,16 @@ async fn http_kv_fixture_with_media(
     render_available: bool,
     with_image: bool,
 ) -> HttpKvFixture {
+    http_kv_fixture_with_options(inputs, warm, render_available, with_image, false).await
+}
+
+async fn http_kv_fixture_with_options(
+    inputs: [Vec<Vec<u32>>; 2],
+    warm: usize,
+    render_available: bool,
+    with_image: bool,
+    compress: bool,
+) -> HttpKvFixture {
     use crate::kv_index::source::test_support::{warm_full, warm_test_image, TEST_IMAGE_HASH};
     use crate::kv_index::RoutableTarget;
     use axum::{extract::OriginalUri, routing::post};
@@ -2667,6 +3095,8 @@ async fn http_kv_fixture_with_media(
             async move {
                 let path = uri.path().to_string();
                 let stream = body["stream"] == true;
+                let kv_responses =
+                    path == "/v1/responses" && body["model"] == "kv-observation-test";
                 let usage_response = body["model"] == "kv-observation-test"
                     || hold_json_open.load(Ordering::SeqCst);
                 captured.lock().push((worker_index, path.clone(), body));
@@ -2696,9 +3126,30 @@ async fn http_kv_fixture_with_media(
                     return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
                 if usage_response {
-                    let response = serde_json::json!({"worker": worker_index, "choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 4}}});
+                    let response = if kv_responses {
+                        serde_json::json!({
+                            "worker": worker_index,
+                            "object": "response",
+                            "status": "completed",
+                            "usage": {
+                                "input_tokens": 6,
+                                "input_tokens_details": {"cached_tokens": 4},
+                                "output_tokens": 1
+                            }
+                        })
+                    } else {
+                        serde_json::json!({"worker": worker_index, "choices": [], "usage": {"prompt_tokens_details": {"cached_tokens": 4}}})
+                    };
                     if stream {
-                        return ([(CONTENT_TYPE, "text/event-stream")], format!("data: {response}\n\ndata: [DONE]\n\n")).into_response();
+                        let body = if kv_responses {
+                            format!(
+                                "event: response.completed\ndata: {}\n\n",
+                                serde_json::json!({"type": "response.completed", "response": response})
+                            )
+                        } else {
+                            format!("data: {response}\n\ndata: [DONE]\n\n")
+                        };
+                        return ([(CONTENT_TYPE, "text/event-stream")], body).into_response();
                     }
                     if hold_json_open.load(Ordering::SeqCst) {
                         let source = futures_util::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(serde_json::to_vec(&response).unwrap()))])
@@ -2720,6 +3171,16 @@ async fn http_kv_fixture_with_media(
                 Json(serde_json::json!({"worker": worker_index, "choices": [choice]})).into_response()
             }
         }));
+        let app = if compress {
+            use tower_http::compression::{predicate::SizeAbove, CompressionLayer};
+            app.layer(
+                CompressionLayer::new()
+                    .gzip(true)
+                    .compress_when(SizeAbove::new(0)),
+            )
+        } else {
+            app
+        };
         let (url, server) = spawn_mock_http_worker(app).await;
         servers.push(server);
         let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
@@ -4065,12 +4526,8 @@ async fn failed_or_slow_render_keeps_other_workers_placement() {
     }
 }
 
-#[tokio::test]
-async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget() {
-    use axum::{extract::OriginalUri, routing::post};
-    let mut router = create_test_regular_router();
-    router.worker_registry = Arc::new(WorkerRegistry::new());
-    router.policy_registry = Arc::new(PolicyRegistry::new(
+fn test_cache_aware_registry() -> Arc<PolicyRegistry> {
+    Arc::new(PolicyRegistry::new(
         crate::config::PolicyConfig::CacheAware {
             cache_threshold: 0.5,
             balance_abs_threshold: 64,
@@ -4078,7 +4535,327 @@ async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget()
             eviction_interval_secs: 0,
             max_tree_size: 1 << 20,
         },
-    ));
+    ))
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_only_learns_generation_on_confirmed_missing_render() {
+    assert_tool_chat_retry_affinity(StatusCode::TOO_MANY_REQUESTS, &[true, false]).await;
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_learns_after_503_opens_the_breaker() {
+    assert_tool_chat_retry_affinity(StatusCode::SERVICE_UNAVAILABLE, &[true]).await;
+}
+
+async fn assert_tool_chat_retry_affinity(retry_status: StatusCode, confirmed_cases: &[bool]) {
+    use axum::routing::post;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    for &confirmed in confirmed_cases {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = test_cache_aware_registry();
+        let mut workers = Vec::new();
+        let mut servers = Vec::new();
+        let reject = Arc::new(AtomicBool::new(false));
+        let render_calls = Arc::new(AtomicUsize::new(0));
+        for index in 0..2 {
+            let reject = reject.clone();
+            let render_calls = render_calls.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/chat/completions/render",
+                    post(move || {
+                        let render_calls = render_calls.clone();
+                        async move {
+                            render_calls.fetch_add(1, Ordering::SeqCst);
+                            if confirmed || index == 0 {
+                                (StatusCode::NOT_FOUND, Json(json!({"detail":"Not Found"})))
+                                    .into_response()
+                            } else {
+                                StatusCode::NOT_FOUND.into_response()
+                            }
+                        }
+                    }),
+                )
+                .fallback(post(move || {
+                    let reject = reject.clone();
+                    async move {
+                        if index == 1 && reject.swap(false, Ordering::SeqCst) {
+                            return retry_status.into_response();
+                        }
+                        Json(json!({"worker":index, "choices":[]})).into_response()
+                    }
+                }));
+            let (url, server) = spawn_mock_http_worker(app).await;
+            servers.push(server);
+            let worker = Arc::new(
+                BasicWorker::new(url, WorkerType::Regular).with_circuit_breaker_config(
+                    CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        timeout_duration: Duration::from_secs(60),
+                        ..Default::default()
+                    },
+                ),
+            );
+            router.worker_registry.register(worker.clone());
+            workers.push(worker);
+        }
+        let mut body = json!({
+            "messages": [{"role":"user","content":"review the router code. ".repeat(20)}],
+            "tools": [{"type":"function","function":{"name":"read_file"}}]
+        });
+        // Tokenization on worker 0 must not pin the first generation to it.
+        workers[1].increment_load();
+        let response = router
+            .route_transparent(None, "/tokenize", &Method::POST, body.clone())
+            .await;
+        assert_eq!(selected_http_worker(response).await, 0);
+        workers[1].decrement_load();
+        workers[0].increment_load();
+        let route = async |request: ChatCompletionRequest| {
+            selected_http_worker(
+                router
+                    .route_typed_request(None, &request, "/v1/chat/completions", None)
+                    .await,
+            )
+            .await
+        };
+        assert_eq!(
+            route(serde_json::from_value(body.clone()).unwrap()).await,
+            1
+        );
+
+        workers[0].decrement_load();
+        workers[1].increment_load();
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","tool_calls":[{"type":"function","id":"c","function":{"name":"read_file","arguments":"{}"}}]}),
+            json!({"role":"tool","tool_call_id":"c","content":"file contents"}),
+        ]);
+        let followup: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(route(followup.clone()).await, usize::from(confirmed));
+        if confirmed {
+            let mut retry_input = followup;
+            let next_message = json!({
+                "role": "user", "content": "Review the next file. ".repeat(8)
+            });
+            retry_input
+                .messages
+                .push(serde_json::from_value(next_message).unwrap());
+            // The warm worker rejects a new turn, and the idle worker serves it.
+            let probes_before_retry = render_calls.load(Ordering::SeqCst);
+            let revision = router.worker_registry.revision();
+            reject.store(true, Ordering::SeqCst);
+            assert_eq!(route(retry_input.clone()).await, 0);
+            assert!(!reject.load(Ordering::SeqCst));
+            assert_eq!(render_calls.load(Ordering::SeqCst), probes_before_retry);
+            let opened = retry_status == StatusCode::SERVICE_UNAVAILABLE;
+            assert_eq!(workers[1].is_available(), !opened);
+            assert_eq!(router.worker_registry.revision() != revision, opened);
+            let key = retry_input.tool_chat_fallback_key().unwrap();
+            let policy = router.policy_registry.get_default_policy();
+            let cache = crate::policies::cache_aware_policy(policy.as_ref()).unwrap();
+            assert_eq!(
+                cache.tenant_prefix_credit(&key, workers[0].url()),
+                key.chars().count()
+            );
+            assert!(cache.tenant_prefix_credit(&key, workers[1].url()) < key.chars().count());
+
+            // The worker that served the retry should have the longer prefix,
+            // even when the original worker is now the least loaded.
+            workers[1].decrement_load();
+            workers[0].increment_load();
+            let final_message = json!({
+                "role": "user", "content": "Check the tests too."
+            });
+            retry_input
+                .messages
+                .push(serde_json::from_value(final_message).unwrap());
+            assert_eq!(route(retry_input).await, 0);
+        }
+        for server in servers {
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_buffered_response_rejects_aborted_completion() {
+    use axum::routing::post;
+    use serde_json::json;
+
+    for (finish_reason, learns) in [("abort", false), ("stop", true)] {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = test_cache_aware_registry();
+        let body = json!({"choices":[{
+            "message": {"role":"assistant","content":"answer"},
+            "finish_reason": finish_reason
+        }]})
+        .to_string();
+        let expected_body = body.clone();
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions/render",
+                post(|| async { (StatusCode::NOT_FOUND, Json(json!({"detail":"Not Found"}))) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || async move { ([(CONTENT_TYPE, "application/json")], body) }),
+            );
+        let (url, server) = spawn_mock_http_worker(app).await;
+        let worker = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        router.worker_registry.register(worker.clone());
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role":"user","content":"Review the code."}],
+            "tools": [{"type":"function","function":{"name":"read_file"}}]
+        }))
+        .unwrap();
+
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected_body.as_bytes());
+        server.abort();
+
+        let policy = router.policy_registry.get_default_policy();
+        let cache = crate::policies::cache_aware_policy(policy.as_ref()).unwrap();
+        let key = request.tool_chat_fallback_key().unwrap();
+        assert_eq!(
+            cache.tenant_prefix_credit(&key, worker.url()),
+            if learns { key.chars().count() } else { 0 },
+            "{finish_reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_sse_requires_a_clean_done_event() {
+    use axum::routing::post;
+    use serde_json::json;
+
+    let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"}}]}\r\n\r\n";
+    for (frames, learns) in [
+        (vec![delta, "data: [DO", "NE]\r\n", "\r", "\n"], true),
+        (vec![delta], false),
+        (vec![delta, "data: [DONE]\n"], false),
+        (
+            vec![
+                delta,
+                "data: {\"error\":{\"message\":\"failed\"}}\n\ndata: [DONE]\n\n",
+            ],
+            false,
+        ),
+        (
+            vec![delta, "event: error\ndata: {}\n\ndata: [DONE]\n\n"],
+            false,
+        ),
+        (
+            vec![
+                delta,
+                "data: {\"choices\":[{\"finish_reason\":\"error\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            false,
+        ),
+        (
+            vec![delta, "data: [DONE]\n\nevent: error\ndata: {}\n\n"],
+            false,
+        ),
+    ] {
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        router.policy_registry = test_cache_aware_registry();
+        let expected_body = frames.concat();
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions/render",
+                post(|| async { (StatusCode::NOT_FOUND, Json(json!({"detail":"Not Found"}))) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let frames = frames.clone();
+                    async move {
+                        let chunks = futures_util::stream::iter(frames.into_iter().map(|frame| {
+                            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(
+                                frame.as_bytes(),
+                            ))
+                        }));
+                        (
+                            [(CONTENT_TYPE, "text/event-stream")],
+                            Body::from_stream(chunks),
+                        )
+                    }
+                }),
+            );
+        let (url, server) = spawn_mock_http_worker(app).await;
+        let worker = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        router.worker_registry.register(worker.clone());
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "stream": true,
+            "messages": [{"role":"user","content":"Review the code."}],
+            "tools": [{"type":"function","function":{"name":"read_file"}}]
+        }))
+        .unwrap();
+        let response = router.route_chat(None, &request, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(without_router_stages(&body), expected_body.as_bytes());
+        server.abort();
+        let policy = router.policy_registry.get_default_policy();
+        let cache = crate::policies::cache_aware_policy(policy.as_ref()).unwrap();
+        let key = request.tool_chat_fallback_key().unwrap();
+        assert_eq!(
+            cache.tenant_prefix_credit(&key, worker.url()),
+            if learns { key.chars().count() } else { 0 },
+            "{expected_body:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_chat_fallback_never_learns_stateful_or_multimodal_responses() {
+    use serde_json::json;
+
+    let image = json!({"input":[{"role":"user","content":[
+        {"type":"input_image","image_url":"data:image/png;base64,abc"}
+    ]}]});
+    for (first, next) in [
+        (image.clone(), image),
+        (
+            json!({"previous_response_id":"a","input":"continue"}),
+            json!({"previous_response_id":"b","input":"continue"}),
+        ),
+    ] {
+        let ids = vec![1; 128];
+        let mut fixture =
+            http_kv_fixture_with_media([vec![ids.clone()], vec![ids]], 0, true, true).await;
+        fixture.router.policy_registry = test_cache_aware_registry();
+        let route = |body| {
+            fixture
+                .router
+                .route_transparent(None, "/v1/responses", &Method::POST, body)
+        };
+        assert_eq!(selected_http_worker(route(first).await).await, 1);
+        fixture.workers[0].decrement_load();
+        fixture.workers[1].increment_load();
+        assert_eq!(selected_http_worker(route(next).await).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn cache_aware_keeps_prefix_placement_when_a_slow_render_fits_the_budget() {
+    use axum::{extract::OriginalUri, routing::post};
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.policy_registry = test_cache_aware_registry();
     // Worker 0 renders slowly, as a busy vLLM server does; worker 1 is fast.
     let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
     let mut servers = Vec::new();
@@ -4504,7 +5281,7 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
             "/get_server_info",
             get(|| async {
                 Json(serde_json::json!({
-                    "kv_block_size": 16, "served_model_aliases": ["metadata-alias"]
+                    "kv_block_size": 16, "served_model_aliases": ["metadata-alias,variant"]
                 }))
             }),
         );
@@ -4529,10 +5306,6 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
         &worker,
         "served-alias"
     ));
-    assert!(crate::kv_index::discovery::worker_serves_base_model(
-        &worker,
-        "metadata-alias"
-    ));
     assert!(!crate::kv_index::discovery::worker_serves_base_model(
         &worker, "adapter"
     ));
@@ -4553,13 +5326,19 @@ async fn discovered_served_names_keep_transparent_program_fallback() {
         None,
     )
     .await;
-    let worker = BasicWorker::new(url, WorkerType::Regular).with_labels(labels);
-    assert!(crate::kv_index::discovery::worker_serves_base_model(
-        &worker,
-        "metadata-alias"
-    ));
+    let worker: Arc<dyn Worker> =
+        Arc::new(BasicWorker::new(url, WorkerType::Regular).with_labels(labels));
+    assert_eq!(
+        inferred_lora_name(std::slice::from_ref(&worker), "adapter"),
+        Some("adapter")
+    );
+    assert_eq!(
+        worker.metadata().labels["served_model_aliases"],
+        "metadata-alias,variant"
+    );
     assert!(!crate::kv_index::discovery::worker_serves_base_model(
-        &worker, "adapter"
+        worker.as_ref(),
+        "adapter"
     ));
     server.abort();
 }
@@ -4819,12 +5598,21 @@ async fn test_grpc_health_generate_is_explicitly_not_implemented() {
 
 #[tokio::test]
 async fn test_add_worker_rejects_mixed_scheme() {
-    let router = create_test_regular_router();
+    let mut router = create_test_regular_router();
     let err = router
         .add_worker("grpc://127.0.0.1:50051")
         .await
         .unwrap_err();
     assert!(err.contains("mixed"), "{err}");
+
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+        ..Default::default()
+    })));
+    let err = router.add_worker("https://worker:8000").await.unwrap_err();
+    assert!(err.contains("gRPC workers"), "{err}");
 }
 
 /// An axum backend that echoes the header names and values it received, so a
@@ -5428,6 +6216,7 @@ async fn http_completion_stream_requires_complete_model_output() {
                 history: None,
                 request_body: None,
                 traffic: None,
+                outcome: &mut None,
             },
             None,
         )
@@ -5529,14 +6318,15 @@ async fn http_completion_output_frame_marker_prevents_first_byte_decode() {
         emit_http_first_sse(&forward, &serde_json::json!({}), Some(&mut producer)).await,
         HandOff::Sent
     );
-    assert!(
-        producer
-            .send_bounded(
-                &forward.tx,
+    assert_eq!(
+        forward
+            .send_with_output(
                 bytes::Bytes::from_static(b"data: {\"choices\":[{\"text\":\"output\"}]}\n\n"),
+                Some(&mut producer),
                 true
             )
-            .await
+            .await,
+        HandOff::Sent
     );
     let response = hold_request_load_with_output_frame(
         Response::new(Body::from_stream(body_stream)),
@@ -5691,6 +6481,7 @@ async fn http_completion_nonoutput_cancel_and_error_isolate_admitted_load() {
                     history: None,
                     request_body: None,
                     traffic: None,
+                    outcome: &mut None,
                 },
                 None,
             )
@@ -6500,6 +7291,42 @@ fn select_for_test(
 }
 
 #[test]
+fn program_rank_must_match_the_registered_model_and_role() {
+    let router = create_test_regular_router();
+    let url = "grpc://rank:50051";
+    for role in [WorkerType::Regular, WorkerType::Decode] {
+        let regular = role == WorkerType::Regular;
+        router
+            .worker_registry
+            .register(Arc::new(BasicWorker::new(url.into(), role).with_labels(
+                HashMap::from([
+                    ("model_id".into(), "base".into()),
+                    ("served_model_aliases".into(), "alias".into()),
+                ]),
+            )));
+        let exact = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}base");
+        let alias = format!("{PROGRAM_MODEL_POOL_NAMED_PREFIX}alias");
+        for kv_program in [false, true] {
+            let workers =
+                Router::workers_for_program_model_pool(&router.worker_registry, &exact, kv_program);
+            assert_eq!(workers.len(), usize::from(regular || !kv_program));
+            assert!(Router::workers_for_program_model_pool(
+                &router.worker_registry,
+                &alias,
+                kv_program
+            )
+            .is_empty());
+        }
+        for model in ["base", "alias", "other"] {
+            assert_eq!(
+                router.program_worker(url, Some(model)).is_some(),
+                regular && model == "base"
+            );
+        }
+    }
+}
+
+#[test]
 fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
     let router = create_test_consistent_hash_router();
     let policy = router.policy_for_model(None);
@@ -7072,6 +7899,9 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
         == format!(
             r#"vllm_router_policy_decisions_total{{policy="cache_aware",worker="{slot}"}} 2"#
         )));
+    assert!(scrape.lines().any(|line| {
+        line == r#"vllm_router_prefix_routing_decisions_total{policy="cache_aware",stage="regular",outcome="sticky_hit"} 1"#
+    }));
     assert!(!scrape.lines().any(|line| {
         line.starts_with("vllm_router_policy_decisions_total{")
             && line.contains(r#"worker="unregistered""#)
@@ -7455,6 +8285,7 @@ async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
                 history: None,
                 request_body: None,
                 traffic: None,
+                outcome: &mut None,
             },
             None,
         )
@@ -7610,6 +8441,7 @@ async fn assert_stalled_client_is_cut_off(transparent: bool) {
                     history: None,
                     request_body: None,
                     traffic: None,
+                    outcome: &mut None,
                 },
                 None,
             )
@@ -8013,7 +8845,7 @@ async fn test_get_load_normalizes_trailing_slash() {
         requests
             .borrow()
             .iter()
-            .filter(|(path, _)| path.ends_with("get_load"))
+            .filter(|(path, _)| path == "/load")
             .cloned()
             .collect::<Vec<_>>()
     };
@@ -8033,8 +8865,8 @@ async fn test_get_load_normalizes_trailing_slash() {
     assert_eq!(
         load_probes(),
         [
-            ("/get_load".to_string(), StatusCode::OK),
-            ("/get_load".to_string(), StatusCode::OK)
+            ("/load".to_string(), StatusCode::OK),
+            ("/load".to_string(), StatusCode::OK)
         ]
     );
 
@@ -8072,16 +8904,186 @@ async fn test_flush_cache_and_get_load_fail_without_matching_api_key() {
 }
 
 #[tokio::test]
+async fn load_monitor_publishes_server_load_and_clears_it_when_probes_fail() {
+    use crate::core::{BasicWorker, Worker, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{extract::State, routing::get, Router as AxumRouter};
+    use std::sync::RwLock;
+
+    type Body = Arc<RwLock<Option<&'static str>>>;
+    let body: Body = Arc::new(RwLock::new(Some(r#"{"server_load":7}"#)));
+    let app = AxumRouter::new()
+        .route(
+            "/load",
+            get(|State(body): State<Body>| async move {
+                match *body.read().unwrap() {
+                    Some(json) => (StatusCode::OK, json),
+                    None => (StatusCode::NOT_FOUND, ""),
+                }
+            }),
+        )
+        .with_state(body.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let ready = client.get(format!("{url}/load")).send().await.unwrap();
+    assert!(ready.status().is_success());
+
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![url.clone()],
+        tx,
+        1,
+        policy.clone(),
+        client,
+        None,
+        Arc::new(crate::core::WorkerRegistry::new()),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rx.borrow_and_update().clone(),
+        HashMap::from([(url.clone(), 7)])
+    );
+    let workers: Vec<Arc<dyn Worker>> = vec![
+        Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular)),
+        Arc::new(BasicWorker::new(
+            "http://other:9".to_string(),
+            WorkerType::Regular,
+        )),
+    ];
+    // Cached 7 against a local 0. The other worker wins only if update_loads ran.
+    assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+    *body.write().unwrap() = None;
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .expect("an all-error poll still publishes")
+        .unwrap();
+    assert!(rx.borrow_and_update().is_empty());
+    for _ in 0..3 {
+        workers[1].increment_load();
+    }
+    // Stale cached 7 would outrank a local 3. The cleared cache does not.
+    assert_eq!(policy.select_worker(&workers, None), Some(0));
+    monitor.abort();
+}
+
+#[tokio::test]
+async fn load_monitor_omits_a_negative_server_load_beside_a_positive_one() {
+    use crate::core::{BasicWorker, Worker, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{routing::get, Router as AxumRouter};
+
+    async fn serve(json: &'static str) -> String {
+        let app = AxumRouter::new().route("/load", get(move || async move { json }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    let negative = serve(r#"{"server_load":-3}"#).await;
+    let positive = serve(r#"{"server_load":4}"#).await;
+    let client = reqwest::Client::new();
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![negative.clone(), positive.clone()],
+        tx,
+        1,
+        policy.clone(),
+        client,
+        None,
+        Arc::new(crate::core::WorkerRegistry::new()),
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let published = rx.borrow_and_update().clone();
+    assert_eq!(published.get(&positive), Some(&4));
+    assert!(!published.contains_key(&negative));
+    let workers: Vec<Arc<dyn Worker>> = vec![
+        Arc::new(BasicWorker::new(negative, WorkerType::Regular)),
+        Arc::new(BasicWorker::new(positive, WorkerType::Regular)),
+    ];
+    workers[1].increment_load();
+    // Cached -3 would make the first worker look idle. Omitting it keeps
+    // the local counter, so the loaded positive reporter loses.
+    assert_eq!(policy.select_worker(&workers, None), Some(0));
+    monitor.abort();
+}
+
+#[tokio::test]
+async fn load_monitor_does_not_double_count_router_in_flight() {
+    use crate::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
+    use crate::policies::PowerOfTwoPolicy;
+    use axum::{routing::get, Router as AxumRouter};
+
+    async fn serve(json: &'static str) -> String {
+        let app = AxumRouter::new().route("/load", get(move || async move { json }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    let a_url = serve(r#"{"server_load":10}"#).await;
+    let b_url = serve(r#"{"server_load":0}"#).await;
+    let a = Arc::new(BasicWorker::new(a_url.clone(), WorkerType::Regular));
+    for _ in 0..10 {
+        a.increment_load();
+    }
+    let b = Arc::new(BasicWorker::new(b_url.clone(), WorkerType::Regular));
+    for _ in 0..12 {
+        b.increment_load();
+    }
+    let registry = Arc::new(WorkerRegistry::new());
+    registry.register(a.clone());
+    registry.register(b.clone());
+    let workers: Vec<Arc<dyn Worker>> = vec![a, b];
+    let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+    let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+    let monitor = tokio::spawn(Router::monitor_worker_loads(
+        vec![a_url, b_url],
+        tx,
+        1,
+        policy.clone(),
+        reqwest::Client::new(),
+        None,
+        registry,
+    ));
+
+    tokio::time::timeout(Duration::from_secs(5), rx.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    // A=10 already in server_load. Cached+local would score 20 vs 12 and pick B.
+    for _ in 0..20 {
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+    }
+    monitor.abort();
+}
+
+#[tokio::test]
 async fn test_load_poll_clears_stale_samples_after_rejected_key() {
     let (expected_key, key) = tokio::sync::watch::channel("Bearer worker-key");
     let app = axum::Router::new().route(
-        "/get_load",
+        "/load",
         axum::routing::get(move |headers: HeaderMap| {
             let authorized =
                 headers.get("authorization").and_then(|v| v.to_str().ok()) == Some(*key.borrow());
             async move {
                 if authorized {
-                    Ok(Json(serde_json::json!({"load": 4})))
+                    Ok(Json(serde_json::json!({"server_load": 4})))
                 } else {
                     Err(StatusCode::UNAUTHORIZED)
                 }
@@ -8109,6 +9111,7 @@ async fn test_load_poll_clears_stale_samples_after_rejected_key() {
         policy.clone(),
         Client::new(),
         Some("worker-key".into()),
+        Arc::new(crate::core::WorkerRegistry::new()),
     ));
 
     tokio::time::timeout(Duration::from_secs(3), monitored.changed())
@@ -8224,6 +9227,102 @@ async fn usage_filter_preserves_stream_framing_across_token_modes() {
             server.abort();
         }
     }
+}
+
+#[tokio::test]
+async fn cold_program_admission_counts_http_token_ids_without_training_on_the_label() {
+    use crate::program_core::{TokenFactFallback, TokenFactSource};
+
+    let mut router = router_pointing_at("127.0.0.1:15002".parse().unwrap());
+    let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        token_count_verification_settlements: 1,
+        ..Default::default()
+    }));
+    router.program_scheduler = Some(scheduler.clone());
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "prompt": vec![1; 48_640],
+        "add_special_tokens": false,
+        "truncate_prompt_tokens": 42_000,
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}}
+    }))
+    .unwrap();
+    let endpoint = "/v1/completions";
+    let pool = router.resolved_program_model_pool(None);
+    let prepared = router.prepared_token_facts(
+        request.exact_input_token_count(),
+        None,
+        None,
+        &pool.scheduler_key,
+        endpoint,
+    );
+    let arrival = ProgramArrival {
+        model_pool: &pool,
+        grpc_tokens: None,
+        identity: ProgramIdentityLookup::ResolveOnAdmission,
+        tokens: ProgramTokenEvidence {
+            prepared,
+            observable: true,
+        },
+    };
+    let completion = router
+        .acquire_program_completion(None, &request, None, endpoint, &arrival)
+        .await
+        .unwrap()
+        .unwrap();
+    let context = completion.dispatch().context_facts();
+    assert_eq!(context.tokens(), 42_000);
+    assert_eq!(context.source(), TokenFactSource::Estimated);
+    assert_eq!(context.shadow_tokens(), Some(42_000));
+    assert_eq!(
+        context.fallback(),
+        Some(TokenFactFallback::FingerprintUnverified)
+    );
+    assert_eq!(scheduler.diagnostics().verified_token_fingerprints, 0);
+    completion.observe_json(br#"{"usage":{"prompt_tokens":42000,"completion_tokens":1}}"#);
+    completion.finish(true);
+    assert_eq!(scheduler.diagnostics().verified_token_fingerprints, 1);
+    assert!(router.program_token_estimator.diagnostics().is_empty());
+}
+
+#[tokio::test]
+async fn cold_program_admission_counts_grpc_token_ids_after_truncation() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut router = create_test_grpc_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.worker_registry.register(Arc::new(BasicWorker::new(
+        format!("grpc://{}", listener.local_addr().unwrap()),
+        WorkerType::Regular,
+    )));
+    router.pin_test_token_ids(vec![9]);
+    let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        ..Default::default()
+    }));
+    router.program_scheduler = Some(scheduler.clone());
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "qwen3",
+        "prompt": vec![1; 48_640],
+        "truncate_prompt_tokens": 42_000,
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}}
+    }))
+    .unwrap();
+    // Hold the Engine response so we inspect the first admission before usage.
+    let dispatch = router.route_typed_request(None, &request, "/v1/completions", None);
+    tokio::pin!(dispatch);
+    let _connection = tokio::select! {
+        result = listener.accept() => result.unwrap(),
+        response = &mut dispatch => {
+            panic!("unexpected response before dispatch: {:?}", response.status())
+        }
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("dispatch timed out"),
+    };
+    let diagnostic = scheduler.diagnostics();
+    assert_eq!(diagnostic.verified_token_fingerprints, 0);
+    let program = &diagnostic.ranks[0].programs[0];
+    assert_eq!(program.context_tokens, 42_000);
+    assert_eq!(program.context_token_source, "estimated");
+    assert_eq!(program.shadow_context_tokens, Some(42_000));
 }
 
 #[tokio::test]
@@ -8573,8 +9672,8 @@ async fn injected_usage_preserves_content_deltas_and_client_usage_opt_in() {
     for exact in [false, true] {
         for client_usage in [false, true] {
             let mut router = router_pointing_at(address);
-            // Raw completion forwarding is the KV-aware path; ordinary
-            // typed forwarding intentionally drops unknown stream options.
+            // The KV-aware policy selects raw completion forwarding, the path
+            // this test covers.
             router.policy_registry = create_test_kv_router().policy_registry.clone();
             if exact {
                 router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
@@ -8848,6 +9947,183 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
 }
 
 #[tokio::test]
+async fn test_route_transparent_observes_program_usage_with_gzip() {
+    use tower_http::compression::{predicate::SizeAbove, CompressionLayer};
+    let app = axum::Router::new()
+        .fallback(
+            |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                let response = serde_json::json!({
+                    "object": "response",
+                    "status": "completed",
+                    "usage": {"input_tokens": 177, "output_tokens": 3}
+                });
+                let (kind, payload) = if body["stream"] == true {
+                    (
+                        "text/event-stream",
+                        format!(
+                            "event: response.completed\ndata: {}\n\n",
+                            serde_json::json!({"type": "response.completed", "response": response})
+                        ),
+                    )
+                } else {
+                    ("application/json", response.to_string())
+                };
+                let encodings = headers
+                    .get_all(http::header::ACCEPT_ENCODING)
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (
+                    [
+                        (CONTENT_TYPE, kind),
+                        (http::HeaderName::from_static("x-received"), &encodings),
+                    ],
+                    payload,
+                )
+                    .into_response()
+            },
+        )
+        .layer(
+            CompressionLayer::new()
+                .gzip(true)
+                .compress_when(SizeAbove::new(0)),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for stream in [false, true] {
+        for (scheduled, duplicate) in [(false, false), (true, false), (true, true)] {
+            let mut router = router_pointing_at(address);
+            let scheduler = Arc::new(ProgramScheduler::new(ProgramSchedulerConfig::default()));
+            router.program_scheduler = Some(scheduler.clone());
+            let mut body = serde_json::json!({"model": "m", "input": "hello", "stream": stream});
+            if scheduled {
+                body["vllm_xargs"] = serde_json::json!({
+                    "agentic_context": {"program_id": "p", "expected_resume": true}
+                });
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                http::header::ACCEPT_ENCODING,
+                HeaderValue::from_static("gzip"),
+            );
+            if duplicate {
+                headers.append(
+                    http::header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("br"),
+                );
+            }
+            let response = router
+                .route_transparent(Some(&headers), "/v1/responses", &Method::POST, body)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let received = response.headers()["x-received"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let gzip = response
+                .headers()
+                .contains_key(http::header::CONTENT_ENCODING);
+            let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(bytes.starts_with(&[0x1f, 0x8b]), gzip);
+            let tokens = scheduler
+                .diagnostics()
+                .ranks
+                .iter()
+                .flat_map(|r| &r.programs)
+                .map(|p| p.context_tokens)
+                .next();
+            if scheduled {
+                assert_eq!(tokens, Some(177), "stream={stream}");
+                assert_eq!(received, "identity");
+                assert!(!gzip);
+            } else {
+                assert_eq!(received, "gzip");
+                assert!(gzip);
+                assert_eq!(tokens, None);
+            }
+        }
+    }
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn test_route_transparent_observes_kv_usage_with_gzip() {
+    use crate::kv_index::observation::test_helpers::has_outcome;
+
+    for stream in [false, true] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let fixture =
+            http_kv_fixture_with_options([vec![ids.clone()], vec![ids]], 0, true, false, true)
+                .await;
+        assert!(fixture.router.program_scheduler.is_none());
+        let baseline: Vec<_> = fixture.workers.iter().map(|worker| worker.load()).collect();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        let mut input =
+            serde_json::json!({"model": "kv-observation-test", "input": "hello", "stream": stream});
+        if stream {
+            input["stream_options"] = serde_json::json!({"include_usage": true});
+        }
+
+        let response = fixture
+            .router
+            .route_transparent(Some(&headers), "/v1/responses", &Method::POST, input)
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response
+            .headers()
+            .contains_key(http::header::CONTENT_ENCODING));
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(!body.starts_with(&[0x1f, 0x8b]));
+        if stream {
+            assert!(String::from_utf8_lossy(&body).contains("response.completed"));
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["usage"]
+                    ["input_tokens_details"]["cached_tokens"],
+                4
+            );
+        }
+        {
+            let calls = fixture.calls.lock();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, path, _)| path == "/v1/responses")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            baseline,
+            fixture
+                .workers
+                .iter()
+                .map(|worker| worker.load())
+                .collect::<Vec<_>>()
+        );
+        let metrics = handle.render();
+        assert!(
+            has_outcome(&metrics, "observed", "none"),
+            "stream={stream}: {metrics}"
+        );
+        assert!(
+            metrics.contains("vllm_router_kv_actual_cached_tokens_sum 4"),
+            "stream={stream}: {metrics}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_add_worker_probes_at_health_check_timeout() {
     use crate::config::{HealthCheckConfig, RouterConfig};
     use std::sync::atomic::Ordering;
@@ -8916,4 +10192,307 @@ async fn test_health_waits_stop_at_startup_timeout() {
         .unwrap_err();
 
     silent_server.abort();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BodyEnd {
+    Complete,
+    Broken,
+    /// Stays open until the client leaves.
+    Open,
+}
+
+/// Sends two requests to a worker whose 200 responses end as `end`, and returns
+/// the worker with a breaker that opens after two failures in a row.
+async fn breaker_after_two_bodies(
+    end: BodyEnd,
+    path: &'static str,
+    stream: bool,
+    transparent: bool,
+) -> Arc<dyn Worker> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            WorkerType::Regular,
+        )
+        .with_circuit_breaker_config(CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..Default::default()
+        }),
+    );
+    let app = axum::Router::new().fallback(move || async move {
+        let first = futures_util::stream::iter([Ok(bytes::Bytes::from_static(b"data: {}\n\n"))]);
+        let last = futures_util::stream::once(async move {
+            match end {
+                BodyEnd::Complete => Ok(bytes::Bytes::from_static(b"data: [DONE]\n\n")),
+                BodyEnd::Broken => {
+                    // Let the first frame reach the router on its own.
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(std::io::Error::other("worker died"))
+                }
+                BodyEnd::Open => std::future::pending().await,
+            }
+        });
+        Response::new(Body::from_stream(first.chain(last)))
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.worker_registry.register(worker.clone());
+    router.retry_config.max_retries = 0;
+
+    let payload = serde_json::json!({
+        "model": "test", "stream": stream, "messages": [{"role": "user", "content": "hi"}],
+    });
+    for _ in 0..2 {
+        let response = if transparent {
+            router
+                .route_transparent(None, path, &Method::POST, payload.clone())
+                .await
+        } else {
+            let request: ChatCompletionRequest = serde_json::from_value(payload.clone()).unwrap();
+            router.route_typed_request(None, &request, path, None).await
+        };
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        if end == BodyEnd::Open {
+            assert!(body.next().await.unwrap().is_ok());
+        } else {
+            while body.next().await.is_some() {}
+        }
+    }
+    let breaker = worker.circuit_breaker();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while breaker.total_successes() + breaker.total_failures() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("an outcome was never recorded");
+    server.abort();
+    worker
+}
+
+#[tokio::test]
+async fn circuit_breaker_counts_a_2xx_when_its_body_ends() {
+    for (path, stream, transparent) in [
+        ("/v1/chat/completions", true, false),
+        ("/v1/responses", true, true),
+        ("/v1/responses", false, true),
+    ] {
+        for (end, successes, failures) in [
+            (BodyEnd::Complete, 2, 0),
+            (BodyEnd::Broken, 0, 2),
+            // The client left first, which says nothing bad about the worker.
+            (BodyEnd::Open, 2, 0),
+        ] {
+            let worker = breaker_after_two_bodies(end, path, stream, transparent).await;
+            let breaker = worker.circuit_breaker();
+            let case = format!("{path} stream={stream} transparent={transparent} {end:?}");
+            assert_eq!(breaker.total_successes(), successes, "{case}");
+            assert_eq!(breaker.total_failures(), failures, "{case}");
+            assert_eq!(worker.is_available(), failures == 0, "{case}");
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RestOfBody {
+    /// More data than the client will ever read.
+    Flood,
+    /// Small frames that end well within the request timeout.
+    Steady,
+    /// As `Steady`, but too much data for the socket buffers to hold.
+    SteadyLarge,
+    /// Nothing, and the body stays open.
+    Silent,
+}
+
+/// Starts a worker that answers 200 with one chunk and then `rest`, and a router
+/// that gives requests one second.
+async fn router_with_body(rest: RestOfBody) -> (Router, Arc<dyn Worker>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        WorkerType::Regular,
+    ));
+    let app = axum::Router::new().fallback(move || async move {
+        let frame = bytes::Bytes::from_static(b"data: {}\n\n");
+        let first = futures_util::stream::iter([Ok::<_, std::io::Error>(frame.clone())]);
+        Response::new(match rest {
+            RestOfBody::Flood => {
+                let chunk = bytes::Bytes::from(vec![b'x'; 64 * 1024]);
+                Body::from_stream(
+                    first.chain(futures_util::stream::repeat_with(move || Ok(chunk.clone()))),
+                )
+            }
+            RestOfBody::Steady => Body::from_stream(first.chain(
+                futures_util::stream::iter(0..12).then(move |_| {
+                    let frame = frame.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                        Ok(frame)
+                    }
+                }),
+            )),
+            RestOfBody::SteadyLarge => {
+                let chunk = bytes::Bytes::from(vec![b'x'; 1024 * 1024]);
+                Body::from_stream(
+                    first.chain(futures_util::stream::iter(0..40).then(move |_| {
+                        let chunk = chunk.clone();
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            Ok(chunk)
+                        }
+                    })),
+                )
+            }
+            RestOfBody::Silent => Body::from_stream(first.chain(futures_util::stream::pending())),
+        })
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut router = create_test_regular_router();
+    router.client = Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.worker_registry.register(worker.clone());
+    router.retry_config.max_retries = 0;
+    (router, worker)
+}
+
+/// The request timeout keeps running while a slow client holds up the reads, so
+/// it can expire on a healthy worker.
+#[tokio::test]
+async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
+    for transparent in [false, true] {
+        for (rest, client_pause_ms, worker_failed) in [
+            (RestOfBody::Flood, 1500, false),
+            // Most of the time went into waiting for frames, but the timeout
+            // expired during the pause.
+            (RestOfBody::Steady, 1100, false),
+            (RestOfBody::Silent, 0, true),
+            // The client paused for longer, but was back before the timeout.
+            (RestOfBody::Silent, 600, true),
+        ] {
+            let case = format!("transparent={transparent} {rest:?} pause={client_pause_ms}");
+            let (router, worker) = router_with_body(rest).await;
+            let payload = serde_json::json!({
+                "model": "test", "stream": true, "messages": [{"role": "user", "content": "hi"}],
+            });
+            let path = "/v1/chat/completions";
+            let response = if transparent {
+                router
+                    .route_transparent(None, path, &Method::POST, payload)
+                    .await
+            } else {
+                let request: ChatCompletionRequest = serde_json::from_value(payload).unwrap();
+                router.route_typed_request(None, &request, path, None).await
+            };
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            assert!(body.next().await.unwrap().is_ok());
+            tokio::time::sleep(Duration::from_millis(client_pause_ms)).await;
+            // The timed-out body repeats its error, so stop at the first one.
+            let ended = async { while body.next().await.is_some_and(|item| item.is_ok()) {} };
+            tokio::time::timeout(Duration::from_secs(10), ended)
+                .await
+                .unwrap_or_else(|_| panic!("the request timeout never ended the body: {case}"));
+            let breaker = worker.circuit_breaker();
+            assert_eq!(
+                (breaker.total_successes(), breaker.total_failures()),
+                if worker_failed { (0, 1) } else { (1, 0) },
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Here the server decides when to read the body. It must stop only after a
+/// chunk it can't send, never while the worker is being waited for.
+#[tokio::test]
+async fn circuit_breaker_ignores_a_body_timeout_during_connection_backpressure() {
+    for http2 in [false, true] {
+        for (rest, client_pause_ms, worker_failed) in [
+            (RestOfBody::SteadyLarge, 1500, false),
+            (RestOfBody::Silent, 600, true),
+        ] {
+            let case = format!("http2={http2} {rest:?}");
+            let (router, worker) = router_with_body(rest).await;
+            let router = Arc::new(router);
+            let app = axum::Router::new().fallback(move || {
+                let router = router.clone();
+                async move {
+                    let payload =
+                        serde_json::json!({"model": "test", "stream": true, "input": "hi"});
+                    router
+                        .route_transparent(None, "/v1/responses", &Method::POST, payload)
+                        .await
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let client = Client::builder();
+            let client = if http2 {
+                client.http2_prior_knowledge()
+            } else {
+                client.http1_only()
+            };
+            let response = client.build().unwrap().post(url).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.bytes_stream();
+            assert!(body.next().await.unwrap().is_ok());
+            tokio::time::sleep(Duration::from_millis(client_pause_ms)).await;
+            let cut_off = async {
+                while let Some(item) = body.next().await {
+                    if item.is_err() {
+                        return true;
+                    }
+                }
+                false
+            };
+            let cut_off = tokio::time::timeout(Duration::from_secs(10), cut_off).await;
+            assert_eq!(
+                cut_off,
+                Ok(true),
+                "the request timeout did not expire: {case}"
+            );
+            let breaker = worker.circuit_breaker();
+            assert_eq!(
+                (breaker.total_successes(), breaker.total_failures()),
+                if worker_failed { (0, 1) } else { (1, 0) },
+                "{case}"
+            );
+            server.abort();
+        }
+    }
+}
+
+/// Program scheduling reads a whole JSON body before answering. A client that
+/// leaves during the read must not make the outcome disappear.
+#[tokio::test]
+async fn circuit_breaker_counts_a_cancelled_buffered_read() {
+    let (mut router, worker) = router_with_body(RestOfBody::Silent).await;
+    router.client = Client::new();
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+        ProgramSchedulerConfig::default(),
+    )));
+    let payload = serde_json::json!({
+        "model": "test", "messages": [{"role": "user", "content": "hi"}],
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}},
+    });
+    let request = router.route_transparent(None, "/v1/chat/completions", &Method::POST, payload);
+    let cancelled = tokio::time::timeout(Duration::from_secs(1), request).await;
+    assert!(cancelled.is_err(), "the body was not buffered");
+    let breaker = worker.circuit_breaker();
+    assert_eq!(
+        (breaker.total_successes(), breaker.total_failures()),
+        (1, 0)
+    );
 }

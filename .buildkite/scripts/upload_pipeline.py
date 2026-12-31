@@ -10,8 +10,9 @@ env entry of the same name, so the secret stays under the alias until the job
 shell runs.
 
 With ``--filter-pr-changes``, omit steps whose ``source_file_dependencies``
-match no changed files. A dependency is a file path or a directory ending in
-``/``. Steps without dependencies and builds without a verified diff run.
+match no changed files. Use exact paths, directories ending in ``/``, or a
+filename glob within one directory. Steps without dependencies and builds
+without a verified diff run.
 
 Usage:
   python3 .buildkite/scripts/upload_pipeline.py .buildkite/test-ready.yml
@@ -25,6 +26,7 @@ import copy
 import os
 import subprocess
 import sys
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -111,6 +113,49 @@ def _prepend_hf_token_export(merged: dict[str, Any]) -> None:
         merged[key] = [CUDA_HF_TOKEN_EXPORT, existing]
 
 
+def _matches_dependency(path: str, dependency: str) -> bool:
+    if dependency.endswith("/"):
+        return path.startswith(dependency)
+    if "*" not in dependency:
+        return path == dependency
+    # Keep shared helpers such as perf/*.py separate from individual suites.
+    directory, _, name = path.rpartition("/")
+    parent, _, pattern = dependency.rpartition("/")
+    return directory == parent and fnmatchcase(name, pattern)
+
+
+def _matches_step(step: dict[str, Any], changed_files: list[str] | None) -> bool:
+    dependencies = step["source_file_dependencies"]
+    if (
+        not isinstance(dependencies, list)
+        or not dependencies
+        or any(not isinstance(path, str) or not path.strip() for path in dependencies)
+    ):
+        raise SystemExit(
+            f"source_file_dependencies must be a non-empty list of paths "
+            f"in step {_step_label(step)!r}"
+        )
+    return changed_files is None or any(
+        _matches_dependency(path, dependency)
+        for path in changed_files
+        for dependency in dependencies
+    )
+
+
+def _any_dependency_match(steps: list[Any], changed_files: list[str]) -> bool:
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        if "source_file_dependencies" in step:
+            if _matches_step(step, changed_files):
+                return True
+            continue
+        nested = step.get("steps")
+        if isinstance(nested, list) and _any_dependency_match(nested, changed_files):
+            return True
+    return False
+
+
 def expand_steps(
     steps: list[Any],
     presets: dict[str, dict[str, Any]],
@@ -123,22 +168,9 @@ def expand_steps(
             continue
         step = dict(step)
         if "source_file_dependencies" in step:
-            dependencies = step.pop("source_file_dependencies")
-            if (
-                not isinstance(dependencies, list)
-                or not dependencies
-                or any(not isinstance(path, str) or not path.strip() for path in dependencies)
-            ):
-                raise SystemExit(
-                    f"source_file_dependencies must be a non-empty list of paths "
-                    f"in step {_step_label(step)!r}"
-                )
-            if changed_files is not None and not any(
-                path == dependency
-                or (dependency.endswith("/") and path.startswith(dependency))
-                for path in changed_files
-                for dependency in dependencies
-            ):
+            matches = _matches_step(step, changed_files)
+            del step["source_file_dependencies"]
+            if not matches:
                 print(
                     f"Skipping {_step_label(step)!r}: no matching changes", file=sys.stderr
                 )
@@ -180,6 +212,13 @@ def render(pipeline_path: Path, *, changed_files: list[str] | None = None) -> st
     doc = yaml.safe_load(pipeline_path.read_text(encoding="utf-8"))
     if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
         raise SystemExit(f"{pipeline_path} has no steps list")
+    nightly = ".buildkite/test-nightly.yml"
+    if pipeline_path.name == "test-nightly.yml" and changed_files and nightly in changed_files:
+        # A pipeline edit is a fallback only when no other file selects a gated step.
+        changed_files = [path for path in changed_files if path != nightly]
+        if not _any_dependency_match(doc["steps"], changed_files):
+            print("Nightly YAML changed without matching inputs, keeping all jobs.", file=sys.stderr)
+            changed_files = None
     doc = dict(doc)
     doc["steps"] = expand_steps(doc["steps"], load_presets(), changed_files)
     return yaml.dump(
@@ -209,10 +248,15 @@ def main(argv: list[str] | None = None) -> int:
     changed_files = None
     if args.filter_pr_changes:
         pull_request = os.environ.get("BUILDKITE_PULL_REQUEST", "")
-        if pull_request.isdecimal():
-            changed_files = resolve_changed_files(os.environ)
-        else:
+        if not pull_request.isdecimal():
             print("Skipping PR path filtering for a non-PR build.", file=sys.stderr)
+        elif args.pipeline.name == "test-nightly.yml" and any(
+            os.environ.get(flag) == "1"
+            for flag in ("ROCM_ONLY", "RUN_ROCM_XGMI", "RUN_ROCM_RDMA")
+        ):
+            print("Skipping PR path filtering for explicit ROCm runs.", file=sys.stderr)
+        else:
+            changed_files = resolve_changed_files(os.environ)
     content = render(args.pipeline, changed_files=changed_files)
     if not args.upload:
         sys.stdout.write(content)

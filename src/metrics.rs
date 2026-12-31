@@ -55,6 +55,14 @@ pub fn init_metrics() {
         "vllm_router_mooncake_last_gap_timestamp_seconds",
         "Unix time of the last Mooncake event sequence gap"
     );
+    describe_gauge!(
+        "vllm_router_mooncake_last_batch_timestamp_seconds",
+        "Publisher time of the last accepted Mooncake Store batch in Unix seconds"
+    );
+    describe_gauge!(
+        "vllm_router_mooncake_last_batch_sequence",
+        "Sequence number of the last accepted Mooncake Store batch"
+    );
     describe_counter!(
         "vllm_router_mooncake_events_total",
         "Mooncake Store event and stream errors by result"
@@ -155,9 +163,25 @@ pub fn init_metrics() {
         "vllm_router_kv_batch_rejections_total",
         "KV batches rejected before event admission by reason"
     );
+    describe_gauge!(
+        "vllm_router_kv_index_sources",
+        "Registered worker/rank KV event sources by observed index visibility"
+    );
+    describe_gauge!(
+        "vllm_router_kv_index_ranks",
+        "Registered KV index ranks by routing role"
+    );
     describe_counter!(
         "vllm_router_kv_index_requests_total",
         "Completed index lookups by result, counting a shared miss once"
+    );
+    describe_counter!(
+        "vllm_router_kv_index_errors_total",
+        "KV event admission failures by index error kind, including replay attempts"
+    );
+    describe_counter!(
+        "vllm_router_kv_index_miss_reason_total",
+        "Index misses by diagnostic reason, counting each eligible rank on a shared miss"
     );
     describe_histogram!(
         "vllm_router_kv_index_request_duration_seconds",
@@ -809,6 +833,21 @@ impl RouterMetrics {
     pub(crate) fn record_kv_index_duration(op: &'static str, duration: Duration) {
         histogram!("vllm_router_kv_index_request_duration_seconds", "op" => op)
             .record(duration.as_secs_f64());
+    }
+
+    pub(crate) fn record_kv_index_misses(hash_failed: bool, count: u64) {
+        if count > 0 {
+            let reason = if hash_failed {
+                "hash_mismatch"
+            } else {
+                "no_match"
+            };
+            counter!("vllm_router_kv_index_miss_reason_total", "reason" => reason).increment(count);
+        }
+    }
+
+    pub(crate) fn record_kv_hash_contract_error() {
+        counter!("vllm_router_kv_index_errors_total", "kind" => "hash_contract").increment(1);
     }
 
     pub(crate) fn record_kv_event_warning(kind: &'static str, count: u64) {
