@@ -44,6 +44,7 @@ pub(crate) struct RankAdmissionPlan {
 pub(crate) struct WaitingTurn<'a> {
     guard: AdmissionGuard<'a>,
     deadline: Instant,
+    checked_pool_revision: Option<u64>,
     expected_resume: bool,
     pending_output_prediction: Option<output_length::PendingOutputPrediction>,
     return_time_keys: Vec<super::prediction_profile::ReturnTimeKey>,
@@ -67,7 +68,16 @@ impl Admission {
         context: ContextTokens,
         routing_text: Option<String>,
     ) -> Arrival<'_> {
-        let arrived_at = Instant::now();
+        self.arrive_at(identity, context, routing_text, Instant::now())
+    }
+
+    pub(crate) fn arrive_at(
+        &self,
+        identity: ProgramIdentity,
+        context: ContextTokens,
+        routing_text: Option<String>,
+        arrived_at: Instant,
+    ) -> Arrival<'_> {
         let tx = self.transaction();
         // Settlement can revoke a fingerprint between resolution and registration.
         let context = self.revalidate_context(&tx.state, identity.model_pool(), context);
@@ -158,22 +168,25 @@ impl<'a> Arrival<'a> {
             let continuity = state
                 .runtime
                 .view(&reference)
-                .filter(|runtime| runtime.in_flight_requests == 0)
+                .filter(|runtime| runtime.in_flight_requests == 0 && runtime.waiting_requests == 1)
                 .and_then(|_| {
                     state.decisions.get(&reference).and_then(|decision| {
-                        decision.last_request_finished_at.map(|finished_at| {
-                            (
-                                decision.last_target.clone(),
-                                ContinuitySample {
-                                    interval_seconds: arrived_at
-                                        .saturating_duration_since(finished_at)
-                                        .as_secs_f64(),
-                                    cache_miss_impact_seconds: decision
-                                        .last_cache_miss_impact_seconds,
-                                },
-                                decision.pending_return_prediction.clone(),
-                            )
-                        })
+                        (!decision.continuity_sampled_since_completion)
+                            .then_some(decision.last_request_finished_at)
+                            .flatten()
+                            .map(|finished_at| {
+                                (
+                                    decision.last_target.clone(),
+                                    ContinuitySample {
+                                        interval_seconds: arrived_at
+                                            .saturating_duration_since(finished_at)
+                                            .as_secs_f64(),
+                                        cache_miss_impact_seconds: decision
+                                            .last_cache_miss_impact_seconds,
+                                    },
+                                    decision.pending_return_prediction.clone(),
+                                )
+                            })
                     })
                 });
             if let Some((target_id, sample, pending_prediction)) = continuity {
@@ -232,6 +245,7 @@ impl<'a> Arrival<'a> {
                         }
                     }
                     if let Some(decision) = state.decisions.get_mut(&reference) {
+                        decision.continuity_sampled_since_completion = true;
                         decision.pending_return_prediction = None;
                         decision.last_return_actual_seconds = Some(sample.interval_seconds);
                     }
@@ -367,6 +381,11 @@ impl<'a> Arrival<'a> {
             deadline: arrived_at
                 .checked_add(ledger.config.queue_timeout)
                 .unwrap_or(arrived_at),
+            checked_pool_revision: tx
+                .state
+                .target_pool_revisions
+                .get(identity.model_pool())
+                .copied(),
             expected_resume,
             pending_output_prediction,
             return_time_keys,
@@ -399,7 +418,7 @@ impl WaitingTurn<'_> {
         self.guard.disarm();
         dispatch
     }
-    pub(crate) async fn wait_for_change(&self) -> Result<(), ScheduleError> {
+    pub(crate) async fn wait_for_change(&mut self) -> Result<(), ScheduleError> {
         self.check_deadline()?;
         let ledger = self.guard.scheduler;
         let handle = self.handle();
@@ -418,8 +437,16 @@ impl WaitingTurn<'_> {
                     .get(handle.program())
                     .and_then(|decision| decision.force_resume_deadline)
                     .filter(|force| *force > now);
+                // Recheck restored capacity once after a topology change, even
+                // if the rebound head has a later force-resume deadline.
+                let pool_revision = state
+                    .target_pool_revisions
+                    .get(handle.program().model_pool());
+                let needs_topology_retry = pool_revision.copied() != self.checked_pool_revision;
                 match force {
-                    Some(at) if !ledger.config.pd_mode => at.min(self.deadline),
+                    Some(at) if !ledger.config.pd_mode && !needs_topology_retry => {
+                        at.min(self.deadline)
+                    }
                     Some(at) => at.min(refresh),
                     None => refresh,
                 }
@@ -435,6 +462,10 @@ impl WaitingTurn<'_> {
             let mut state = ledger.state.lock();
             if state.runtime.is_front(handle) {
                 ledger.run_request_arrival_decisions(&mut state, Instant::now());
+                self.checked_pool_revision = state
+                    .target_pool_revisions
+                    .get(handle.program().model_pool())
+                    .copied();
             }
         }
         self.check_deadline()
@@ -550,6 +581,10 @@ impl Admission {
     }
 
     pub(crate) fn cancel_retained_request(&self, handle: &ProgramRequestHandle) {
+        self.cancel_retained_request_at(handle, Instant::now());
+    }
+
+    pub(crate) fn cancel_retained_request_at(&self, handle: &ProgramRequestHandle, now: Instant) {
         let mut state = self.state.lock();
         let program = handle.program();
         let before = self.active_charge(&state, program);
@@ -588,7 +623,6 @@ impl Admission {
         if let Some((target, tokens)) = before {
             let decision = state.decisions.get_mut(program).unwrap();
             let remaining = if after.state == ProgramState::Paused {
-                let now = Instant::now();
                 decision.paused_at = Some(now);
                 decision.last_pause_reason = Some(ProgramPauseReason::RequestCancelled);
                 decision.rounds_since_activation = 0;
@@ -608,18 +642,42 @@ impl Admission {
         if after.waiting_requests == 0 {
             state.capacity_waiters.remove(program);
             state.dequeue_bound(program);
+            if let Some(decision) = state.decisions.get_mut(program) {
+                decision.clear_wait_state();
+            }
             if after.in_flight_requests == 0
                 && state
                     .decisions
                     .get(program)
                     .is_some_and(|d| d.completed_requests == 0)
             {
-                self.release_program(&mut state, program, Instant::now());
+                self.release_program(&mut state, program, now);
             }
-        } else if self.capacity_first() && was_front && after.placement.is_none() {
-            self.queue_head(&mut state, program, Instant::now());
+        } else if was_front && after.placement.is_none() {
+            if self.capacity_first() {
+                self.queue_head(&mut state, program, now);
+            } else {
+                if let Some(decision) = state.decisions.get_mut(program) {
+                    decision.clear_force_resume_state();
+                }
+                if let Some(target_id) = state
+                    .decisions
+                    .get(program)
+                    .and_then(|decision| decision.last_target.clone())
+                {
+                    let promoted_arrived_at =
+                        state.runtime.front_arrived_at(program).unwrap_or(now);
+                    self.set_force_resume_deadline_at(
+                        &mut state,
+                        &target_id,
+                        program,
+                        promoted_arrived_at,
+                        now,
+                    );
+                }
+            }
         }
-        self.reschedule_waiters(&mut state, Instant::now());
+        self.reschedule_waiters(&mut state, now);
     }
 
     /// Bound heads resume under this lock. Unbound heads must retry scoring outside it.
@@ -1194,12 +1252,7 @@ impl Admission {
         decision.paused_at = None;
         decision.last_pause_reason = None;
         decision.pause_when_idle = false;
-        decision.queued_at = None;
-        decision.force_resume_deadline = None;
-        decision.force_resume_timeout = None;
-        decision.force_resume_active_remaining_rounds = 0.0;
-        decision.force_resume_pool_remaining_rounds = 0.0;
-        decision.force_resume_request_throughput_per_second = 0.0;
+        decision.clear_wait_state();
         // Charge the front turn the plan checked, even when a legacy tail is larger.
         let tokens = if plan.required_tokens > 0.0 {
             plan.required_tokens
@@ -3272,5 +3325,767 @@ mod tests {
                 .state,
             ProgramState::Paused
         );
+    }
+
+    fn identity_with_deadline(program: &str, deadline_seconds: f64) -> ProgramIdentity {
+        ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{
+                "program_id":program,
+                "task_id":null,
+                "expected_resume":true,
+                "deadline_seconds":deadline_seconds
+            }}})),
+            Some("model"),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fifo_head_deadline_preserved_on_tail_arrival_and_refreshed_on_head_cancel() {
+        for global_queue in [false, true] {
+            let config = ProgramSchedulerConfig {
+                global_queue,
+                max_active_programs_per_target: 1,
+                queue_timeout: Duration::from_secs(600),
+                force_resume_timeout: Duration::from_secs(300),
+                ..Default::default()
+            };
+            let scheduler = ProgramScheduler::new(config);
+            let t = target();
+            let blocker = scheduler
+                .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+                .await
+                .unwrap();
+
+            let t0 = Instant::now();
+            let t1 = t0 + Duration::from_secs(5);
+            let t2 = t1 + Duration::from_secs(5);
+
+            let head_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_with_deadline("queued", 40.0),
+                    ContextTokens::estimated(100),
+                    None,
+                    t0,
+                )
+                .register(Some(t.id.clone()))
+                .unwrap();
+            let program = head_turn.handle().program().clone();
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&program];
+                assert_eq!(decision.queued_at, Some(t0));
+                assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(40)));
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t0 + Duration::from_secs(40))
+                );
+            }
+
+            let tail_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_with_deadline("queued", 15.0),
+                    ContextTokens::estimated(100),
+                    None,
+                    t1,
+                )
+                .register(Some(t.id.clone()))
+                .unwrap();
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&program];
+                assert_eq!(decision.queued_at, Some(t0));
+                assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(40)));
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t0 + Duration::from_secs(40))
+                );
+            }
+
+            scheduler
+                .test_ledger()
+                .cancel_retained_request_at(head_turn.handle(), t2);
+            drop(head_turn);
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&program];
+                assert_eq!(decision.queued_at, Some(t0));
+                assert_eq!(decision.force_resume_timeout, Some(Duration::from_secs(15)));
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t1 + Duration::from_secs(15))
+                );
+                assert_ne!(
+                    decision.force_resume_deadline,
+                    Some(t2 + Duration::from_secs(15))
+                );
+            }
+
+            drop(tail_turn);
+            scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_fifo_clears_wait_state_so_reentry_does_not_jump_fcfs_queue() {
+        let config = ProgramSchedulerConfig {
+            max_active_programs_per_target: 1,
+            resume_order: ProgramResumeOrder::Fcfs,
+            queue_timeout: Duration::from_secs(600),
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let t = target();
+
+        let first = scheduler
+            .acquire(identity("returning"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        let returning_ref = first.program().clone();
+        scheduler.complete(&first, true, false, Some(100), Some(0.1));
+
+        let blocker = scheduler
+            .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+
+        let cancelled_turn = scheduler
+            .test_ledger()
+            .arrive(
+                identity_with_deadline("returning", 30.0),
+                ContextTokens::estimated(100),
+                None,
+            )
+            .register(Some(t.id.clone()))
+            .unwrap();
+        {
+            let state = scheduler.test_ledger().state.lock();
+            let decision = &state.decisions[&returning_ref];
+            assert!(decision.queued_at.is_some());
+            assert!(decision.force_resume_deadline.is_some());
+        }
+        drop(cancelled_turn);
+        {
+            let state = scheduler.test_ledger().state.lock();
+            let decision = &state.decisions[&returning_ref];
+            assert_eq!(decision.queued_at, None);
+            assert_eq!(decision.force_resume_deadline, None);
+            assert_eq!(decision.force_resume_timeout, None);
+            assert_eq!(decision.force_resume_active_remaining_rounds, 0.0);
+            assert_eq!(decision.force_resume_pool_remaining_rounds, 0.0);
+            assert_eq!(decision.force_resume_request_throughput_per_second, 0.0);
+            assert!(state
+                .rank_queues
+                .get(&t.id)
+                .is_none_or(|q| !q.contains(&returning_ref)));
+        }
+
+        let earlier_turn = scheduler
+            .test_ledger()
+            .arrive(
+                identity("earlier-waiter"),
+                ContextTokens::estimated(100),
+                None,
+            )
+            .register(Some(t.id.clone()))
+            .unwrap();
+        let earlier_ref = earlier_turn.handle().program().clone();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let reentry_turn = scheduler
+            .test_ledger()
+            .arrive(identity("returning"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert!(
+                state.decisions[&returning_ref].queued_at > state.decisions[&earlier_ref].queued_at
+            );
+        }
+
+        scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert_eq!(
+                state.runtime.view(&earlier_ref).unwrap().state,
+                ProgramState::Active
+            );
+            assert_eq!(
+                state.runtime.view(&returning_ref).unwrap().state,
+                ProgramState::Paused
+            );
+        }
+        drop(reentry_turn);
+        drop(earlier_turn);
+    }
+
+    #[tokio::test]
+    async fn continuity_return_sampling_records_once_per_completion_with_retained_tail() {
+        let config = ProgramSchedulerConfig {
+            max_active_programs_per_target: 1,
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let t = target();
+
+        let first = scheduler
+            .acquire(identity("p"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        scheduler.complete(&first, true, false, Some(100), Some(0.1));
+
+        let blocker = scheduler
+            .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+
+        let head_turn = scheduler
+            .test_ledger()
+            .arrive(identity("p"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        assert_eq!(
+            scheduler.test_ledger().state.lock().rank_factors[&t.id].continuity_sample_count(),
+            1
+        );
+
+        let tail_turn = scheduler
+            .test_ledger()
+            .arrive(identity("p"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        assert_eq!(
+            scheduler.test_ledger().state.lock().rank_factors[&t.id].continuity_sample_count(),
+            1
+        );
+
+        drop(tail_turn);
+        drop(head_turn);
+        scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+    }
+
+    #[tokio::test]
+    async fn continuity_return_sampling_does_not_resample_after_returning_head_cancelled() {
+        let config = ProgramSchedulerConfig {
+            max_active_programs_per_target: 1,
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let t = target();
+
+        let first = scheduler
+            .acquire(identity("p"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        let program_ref = first.program().clone();
+        scheduler.complete(&first, true, false, Some(100), Some(0.1));
+        let first_finished_at =
+            scheduler.test_ledger().state.lock().decisions[&program_ref].last_request_finished_at;
+        assert!(first_finished_at.is_some());
+
+        let blocker = scheduler
+            .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+
+        let returning_head = scheduler
+            .test_ledger()
+            .arrive(identity("p"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        assert_eq!(
+            scheduler.test_ledger().state.lock().rank_factors[&t.id].continuity_sample_count(),
+            1
+        );
+
+        // Cancelling the returning head drops waiting_requests back to 0 without
+        // erasing last_request_finished_at (needed for MRU ordering).
+        drop(returning_head);
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert_eq!(state.rank_factors[&t.id].continuity_sample_count(), 1);
+            assert_eq!(
+                state.decisions[&program_ref].last_request_finished_at,
+                first_finished_at
+            );
+        }
+
+        // A later turn arriving before any new completion must not sample the same
+        // completion a second time.
+        let later_turn = scheduler
+            .test_ledger()
+            .arrive(identity("p"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert_eq!(state.rank_factors[&t.id].continuity_sample_count(), 1);
+            assert_eq!(
+                state.decisions[&program_ref].last_request_finished_at,
+                first_finished_at
+            );
+        }
+
+        // After blocker finishes, later_turn runs and completes; a subsequent
+        // returning head should now record sample #2.
+        scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+        let second = scheduler.wait_dispatch(later_turn, None).await.unwrap();
+        scheduler.complete(&second, true, false, Some(100), Some(0.1));
+
+        let blocker2 = scheduler
+            .acquire(identity("blocker-2"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        let next_return = scheduler
+            .test_ledger()
+            .arrive(identity("p"), ContextTokens::estimated(100), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        assert_eq!(
+            scheduler.test_ledger().state.lock().rank_factors[&t.id].continuity_sample_count(),
+            2
+        );
+
+        drop(next_return);
+        scheduler.complete(&blocker2, true, true, Some(100), Some(0.1));
+    }
+
+    #[tokio::test]
+    async fn head_cancel_during_backend_outage_refreshes_deadline_on_backend_recovery() {
+        for global_queue in [false, true] {
+            let config = ProgramSchedulerConfig {
+                global_queue,
+                max_active_programs_per_target: 1,
+                resume_order: ProgramResumeOrder::Fcfs,
+                queue_timeout: Duration::from_secs(600),
+                force_resume_timeout: Duration::from_secs(300),
+                ..Default::default()
+            };
+            let scheduler = ProgramScheduler::new(config);
+            let t = target();
+            let blocker = scheduler
+                .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+                .await
+                .unwrap();
+
+            let now = Instant::now();
+            let t_older = now - Duration::from_secs(20);
+            let t_head = now - Duration::from_secs(10);
+            let t_tail = now - Duration::from_secs(8);
+
+            let older_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_with_deadline("older", 300.0),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_older,
+                )
+                .register(Some(t.id.clone()))
+                .unwrap();
+            let older_ref = older_turn.handle().program().clone();
+
+            // Program "queued" has an already-expired head deadline (t_head + 5s < now)
+            // and a successor with a long deadline (t_tail + 120s > now).
+            let head_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_with_deadline("queued", 5.0),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_head,
+                )
+                .register(Some(t.id.clone()))
+                .unwrap();
+            let tail_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_with_deadline("queued", 120.0),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_tail,
+                )
+                .register(Some(t.id.clone()))
+                .unwrap();
+            let queued_ref = head_turn.handle().program().clone();
+
+            // Remove all backends -> last_target becomes None.
+            scheduler.sync_targets("model", &[]);
+            {
+                let state = scheduler.test_ledger().state.lock();
+                assert_eq!(state.decisions[&queued_ref].last_target, None);
+            }
+
+            // Cancel head while no backends exist: force_resume_deadline must be cleared
+            // while preserving queued_at.
+            scheduler
+                .test_ledger()
+                .cancel_retained_request_at(head_turn.handle(), now);
+            drop(head_turn);
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&queued_ref];
+                assert_eq!(decision.queued_at, Some(t_head));
+                assert_eq!(decision.force_resume_deadline, None);
+                assert_eq!(decision.force_resume_timeout, None);
+            }
+
+            // Backend returns -> rebind/requeue must preserve queued_at and initialize
+            // force_resume_deadline from the promoted successor's arrival & hint.
+            scheduler.sync_targets("model", std::slice::from_ref(&t));
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let decision = &state.decisions[&queued_ref];
+                assert_eq!(decision.last_target.as_deref(), Some(t.id.as_str()));
+                assert_eq!(decision.queued_at, Some(t_head));
+                assert_eq!(
+                    decision.force_resume_timeout,
+                    Some(Duration::from_secs(120))
+                );
+                assert_eq!(
+                    decision.force_resume_deadline,
+                    Some(t_tail + Duration::from_secs(120))
+                );
+            }
+
+            // On scheduling, older_ref must be admitted ahead of queued_ref (queued_ref
+            // must not inherit the cancelled head's expired deadline and jump ahead).
+            scheduler.tick();
+            {
+                let state = scheduler.test_ledger().state.lock();
+                assert_eq!(
+                    state.runtime.view(&older_ref).unwrap().state,
+                    ProgramState::Active
+                );
+                assert_eq!(
+                    state.runtime.view(&queued_ref).unwrap().state,
+                    ProgramState::Paused
+                );
+            }
+
+            drop(tail_turn);
+            drop(older_turn);
+            scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_retained_request_is_idempotent_on_repeated_and_drop_cancel() {
+        let config = ProgramSchedulerConfig {
+            max_active_programs_per_target: 1,
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let t = target();
+
+        let blocker = scheduler
+            .acquire(identity("blocker"), 100, std::slice::from_ref(&t), None)
+            .await
+            .unwrap();
+        let baseline_usage = scheduler.test_ledger().target_usage(
+            &scheduler.test_ledger().state.lock(),
+            &t.id,
+            Instant::now(),
+        );
+
+        let turn = scheduler
+            .test_ledger()
+            .arrive(identity("unstarted"), ContextTokens::estimated(200), None)
+            .register(Some(t.id.clone()))
+            .unwrap();
+        let handle = turn.handle().clone();
+        let program = handle.program().clone();
+
+        scheduler.test_ledger().cancel_retained_request(&handle);
+        scheduler.test_ledger().cancel_retained_request(&handle);
+        drop(turn);
+
+        {
+            let state = scheduler.test_ledger().state.lock();
+            assert!(state.runtime.view(&program).is_none());
+            assert!(!state.decisions.contains_key(&program));
+            assert_eq!(
+                scheduler
+                    .test_ledger()
+                    .target_usage(&state, &t.id, Instant::now()),
+                baseline_usage
+            );
+        }
+        scheduler.complete(&blocker, true, true, Some(100), Some(0.1));
+    }
+
+    #[tokio::test]
+    async fn sync_target_snapshots_preserves_wait_state_on_removed_shared_rank() {
+        use std::sync::Arc;
+
+        let config = ProgramSchedulerConfig {
+            global_queue: false,
+            max_active_programs_per_target: 1,
+            resume_order: ProgramResumeOrder::Fcfs,
+            queue_timeout: Duration::from_secs(600),
+            force_resume_timeout: Duration::from_secs(300),
+            ..Default::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let shared_rank = target();
+
+        let identity_in_pool = |pool: &str, program: &str| {
+            ProgramIdentity::from_request(
+                None,
+                Some(&json!({
+                    "vllm_xargs": {
+                        "agentic_context": {
+                            "program_id": program,
+                            "task_id": null,
+                            "expected_resume": true
+                        }
+                    }
+                })),
+                Some(pool),
+            )
+            .unwrap()
+            .unwrap()
+        };
+
+        scheduler.sync_target_snapshots([
+            ("pool-a".to_string(), Arc::from([shared_rank.clone()])),
+            ("pool-b".to_string(), Arc::from([shared_rank.clone()])),
+        ]);
+
+        // Pool A occupies the shared rank and also has a queued successor so updating
+        // pool-a detaches an active placement and requeues a waiter.
+        let a_active = scheduler
+            .acquire(
+                identity_in_pool("pool-a", "a-prog"),
+                100,
+                std::slice::from_ref(&shared_rank),
+                None,
+            )
+            .await
+            .unwrap();
+        let a_tail = scheduler
+            .test_ledger()
+            .arrive(
+                identity_in_pool("pool-a", "a-prog"),
+                ContextTokens::estimated(100),
+                None,
+            )
+            .register(Some(shared_rank.id.clone()))
+            .unwrap();
+
+        // Pool B has a paused waiter on the same shared rank with an established
+        // queue timestamp and pause reason.
+        let t_b_queued = Instant::now() - Duration::from_secs(15);
+        let b_waiter = scheduler
+            .test_ledger()
+            .arrive_at(
+                identity_in_pool("pool-b", "b-prog"),
+                ContextTokens::estimated(100),
+                None,
+                t_b_queued,
+            )
+            .register(Some(shared_rank.id.clone()))
+            .unwrap();
+        let b_ref = b_waiter.handle().program().clone();
+        {
+            let mut state = scheduler.test_ledger().state.lock();
+            state.decisions.get_mut(&b_ref).unwrap().last_pause_reason =
+                Some(ProgramPauseReason::TtlExpired);
+        }
+
+        // Detaching pool-a frees the shared seat while pool-b's removal is
+        // still pending. The batch must preserve pool-b's wait state.
+        scheduler.sync_target_snapshots([
+            ("pool-a".to_string(), Arc::from([])),
+            ("pool-b".to_string(), Arc::from([])),
+        ]);
+
+        {
+            let state = scheduler.test_ledger().state.lock();
+            let view = state.runtime.view(&b_ref).unwrap();
+            assert_eq!(view.state, ProgramState::Paused);
+            assert!(view.placement.is_none());
+            let decision = &state.decisions[&b_ref];
+            assert_eq!(decision.queued_at, Some(t_b_queued));
+            assert_eq!(
+                decision.last_pause_reason,
+                Some(ProgramPauseReason::TtlExpired)
+            );
+        }
+
+        drop(b_waiter);
+        drop(a_tail);
+        scheduler.complete(&a_active, true, true, Some(100), Some(0.1));
+    }
+
+    #[tokio::test]
+    async fn rank_local_recovery_requeues_all_waiters_before_estimating_deadlines() {
+        use crate::program_core::RequestSample;
+
+        for (older_name, promoted_name) in [
+            ("older-a", "promoted-z"),
+            ("older-z", "promoted-a"),
+            ("p-001", "p-002"),
+            ("p-999", "p-000"),
+        ] {
+            let mut config = ProgramSchedulerConfig {
+                global_queue: false,
+                max_active_programs_per_target: 1,
+                resume_order: ProgramResumeOrder::Fcfs,
+                queue_timeout: Duration::from_secs(600),
+                force_resume_timeout: Duration::from_secs(300),
+                ..Default::default()
+            };
+            config.progress_ttl.stats_window_size = 2;
+            config.progress_ttl.max_segment_rounds = 20;
+            let scheduler = ProgramScheduler::new(config);
+
+            let rank0 = ProgramTarget {
+                id: "rank-0".into(),
+                base_url: "http://rank-0".into(),
+                dp_rank: Some(0),
+            };
+            let rank1 = ProgramTarget {
+                id: "rank-1".into(),
+                base_url: "http://rank-1".into(),
+                dp_rank: Some(1),
+            };
+            let both = [rank0.clone(), rank1.clone()];
+            scheduler.sync_targets("model", &both);
+
+            // Occupy rank-1 with a blocker and seed mature throughput on rank-1 so
+            // recovery onto rank-1 computes pool_remaining_rounds from queued waiters.
+            let rank1_blocker_turn = scheduler
+                .test_ledger()
+                .arrive(identity("blocker-r1"), ContextTokens::estimated(100), None)
+                .register(Some(rank1.id.clone()))
+                .unwrap();
+            let rank1_blocker = scheduler
+                .wait_dispatch(rank1_blocker_turn, None)
+                .await
+                .unwrap();
+
+            let rank0_blocker_turn = scheduler
+                .test_ledger()
+                .arrive(identity("blocker-r0"), ContextTokens::estimated(100), None)
+                .register(Some(rank0.id.clone()))
+                .unwrap();
+            let rank0_blocker = scheduler
+                .wait_dispatch(rank0_blocker_turn, None)
+                .await
+                .unwrap();
+
+            let base = Instant::now();
+            {
+                let mut state = scheduler.test_ledger().state.lock();
+                let factors = state.rank_factors.entry(rank1.id.clone()).or_default();
+                for offset_secs in [0, 2] {
+                    factors.push_request(
+                        RequestSample {
+                            prompt_tokens: 100,
+                            completion_tokens: 10,
+                            cached_prompt_tokens: 0,
+                            context_growth_tokens: None,
+                            e2e_seconds: 1.0,
+                            decode_seconds: Some(0.5),
+                            queue_seconds: 0.0,
+                            rounds_since_ttl_pause: 5,
+                            finished_at: base + Duration::from_secs(offset_secs),
+                        },
+                        2,
+                    );
+                }
+            }
+
+            let t_older = base - Duration::from_secs(30);
+            let t_head = base - Duration::from_secs(20);
+            let t_tail = base - Duration::from_secs(10);
+
+            // Older ordinary waiter (no explicit deadline) and newer promoted program
+            // (head with explicit deadline + successor without explicit deadline) both
+            // wait on rank-0.
+            let older_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity(older_name),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_older,
+                )
+                .register(Some(rank0.id.clone()))
+                .unwrap();
+            let older_ref = older_turn.handle().program().clone();
+
+            let head_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity_with_deadline(promoted_name, 15.0),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_head,
+                )
+                .register(Some(rank0.id.clone()))
+                .unwrap();
+            let tail_turn = scheduler
+                .test_ledger()
+                .arrive_at(
+                    identity(promoted_name),
+                    ContextTokens::estimated(100),
+                    None,
+                    t_tail,
+                )
+                .register(Some(rank0.id.clone()))
+                .unwrap();
+            let promoted_ref = head_turn.handle().program().clone();
+
+            // Cancel promoted's head while rank-0 is removed, clearing its expired
+            // deadline before rebinding to rank-1.
+            scheduler
+                .test_ledger()
+                .cancel_retained_request_at(head_turn.handle(), base);
+            drop(head_turn);
+            {
+                let mut state = scheduler.test_ledger().state.lock();
+                state
+                    .decisions
+                    .get_mut(&promoted_ref)
+                    .unwrap()
+                    .clear_force_resume_state();
+            }
+
+            // Failover rank-0 -> rank-1: both older and promoted rebind to rank-1 in
+            // the same topology update. All waiters must be requeued onto rank-1
+            // before promoted's recovery deadline is estimated.
+            scheduler.sync_targets("model", std::slice::from_ref(&rank1));
+
+            {
+                let state = scheduler.test_ledger().state.lock();
+                let older_decision = &state.decisions[&older_ref];
+                let promoted_decision = &state.decisions[&promoted_ref];
+                assert_eq!(older_decision.last_target.as_deref(), Some("rank-1"));
+                assert_eq!(promoted_decision.last_target.as_deref(), Some("rank-1"));
+                assert_eq!(promoted_decision.queued_at, Some(t_head));
+                // Active blocker on rank-1 + older queued waiter must both be reflected
+                // in pool_remaining_rounds (> 0.0) so promoted does not omit older.
+                assert!(
+                    promoted_decision.force_resume_pool_remaining_rounds > 0.0,
+                    "expected older waiter to be included in pool_remaining_rounds for ({older_name}, {promoted_name}), got {}",
+                    promoted_decision.force_resume_pool_remaining_rounds
+                );
+                assert!(
+                    promoted_decision.force_resume_deadline.is_some(),
+                    "expected recovery deadline to be initialized for {promoted_name}"
+                );
+            }
+
+            drop(tail_turn);
+            drop(older_turn);
+            scheduler.complete(&rank0_blocker, true, true, Some(100), Some(0.1));
+            scheduler.complete(&rank1_blocker, true, true, Some(100), Some(0.1));
+        }
     }
 }

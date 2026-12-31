@@ -60,11 +60,13 @@ impl ProgramScheduler {
     }
 
     /// Atomically synchronize cached target snapshots for multiple model pools.
+    /// Admission runs separately because callers may retry a stale snapshot.
     pub fn sync_target_snapshots(
         &self,
         snapshots: impl IntoIterator<Item = (String, Arc<[ProgramTarget]>)>,
     ) {
         let mut tx = self.admission.transaction();
+        let mut requeued_waiting = Vec::new();
         for (pool, targets) in snapshots {
             let Some(change) = tx.update_targets(&pool, targets) else {
                 continue;
@@ -79,8 +81,13 @@ impl ProgramScheduler {
                 } else {
                     self.select_legacy(&item.identity, &tx.legacy_candidates(&item.identity), None)
                 };
-                tx.requeue(item, replacement);
+                if let Some(program) = tx.requeue(item, replacement) {
+                    requeued_waiting.push(program);
+                }
             }
+        }
+        if !requeued_waiting.is_empty() {
+            tx.refresh_recovery_deadlines(&requeued_waiting);
         }
     }
 
@@ -205,7 +212,7 @@ impl ProgramScheduler {
 
     pub(crate) async fn wait_dispatch(
         &self,
-        turn: WaitingTurn<'_>,
+        mut turn: WaitingTurn<'_>,
         scorer: Option<&dyn SessionRankScorer>,
     ) -> Result<ProgramDispatch, ScheduleError> {
         let capacity_first = self.admission.capacity_first();
