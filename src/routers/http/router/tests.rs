@@ -10100,6 +10100,1106 @@ async fn test_health_waits_stop_at_startup_timeout() {
     silent_server.abort();
 }
 
+/// A half-open worker gets one probe at a time through the dispatch path,
+/// and a cancelled probe frees the slot so the breaker cannot stay stuck.
+#[tokio::test]
+async fn test_transparent_half_open_probe_is_single_and_freed_on_cancel() {
+    use crate::core::CircuitState;
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let app = {
+        let calls = calls.clone();
+        axum::Router::new().fallback(move || {
+            let calls = calls.clone();
+            let started_tx = started_tx.clone();
+            async move {
+                // The first probe hangs until its client gives up.
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let _ = started_tx.send(());
+                    std::future::pending::<()>().await;
+                }
+                (StatusCode::OK, "ok")
+            }
+        })
+    };
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new(format!("http://{address}"), WorkerType::Regular)
+            .with_circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            }),
+    );
+    router.worker_registry.register(worker.clone());
+    worker.circuit_breaker().force_half_open_for_test();
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+    let router = Arc::new(router);
+
+    // The first request becomes the probe and hangs at the worker.
+    let probe = {
+        let router = router.clone();
+        tokio::spawn(async move {
+            router
+                .route_transparent(None, "/custom", &Method::GET, serde_json::Value::Null)
+                .await
+        })
+    };
+    started_rx.recv().await.unwrap();
+    assert!(!worker.circuit_breaker().can_admit());
+    assert!(worker.is_available());
+
+    // A second request while the probe is in flight is not sent.
+    let rejected = router
+        .route_transparent(None, "/custom", &Method::GET, serde_json::Value::Null)
+        .await;
+    assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(rejected.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Worker circuit is half-open with a probe in flight"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Cancelling the probe frees the slot without recording an outcome.
+    probe.abort();
+    assert!(probe.await.unwrap_err().is_cancelled());
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+    assert!(worker.circuit_breaker().can_admit());
+
+    // The next probe succeeds and closes the circuit.
+    let ok = router
+        .route_transparent(None, "/custom", &Method::GET, serde_json::Value::Null)
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    to_bytes(ok.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::Closed);
+    server.abort();
+}
+
+/// A request that lost the race for a half-open worker's probe slot after
+/// selection is refused with a retryable 503, and the load its selection
+/// reserved is released. When the probe ends, the worker admits again.
+#[test]
+fn test_admit_dispatch_refusal_releases_load() {
+    use crate::core::CircuitState;
+
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+            .with_circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::ZERO,
+                window_duration: Duration::from_secs(60),
+            }),
+    );
+    router.worker_registry.register(worker.clone());
+    worker.record_outcome(false);
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+
+    // Another request already holds the probe.
+    let (probe, ()) = router
+        .admit_dispatch(&worker, "/v1/chat/completions", ())
+        .expect("first request becomes the probe");
+    assert!(probe.is_probe());
+
+    // This request was selected before the probe was taken; its selection
+    // reserved worker load.
+    let load = RequestLoadGuard::from_selection(worker.clone(), None, true);
+    assert_eq!(worker.load(), 1);
+    assert!(
+        router
+            .admit_dispatch(&worker, "/v1/chat/completions", load)
+            .is_err(),
+        "second request is refused while the probe is in flight"
+    );
+    assert_eq!(worker.load(), 0, "refusal must release the reserved load");
+
+    // Ending the probe without an outcome (cancellation) frees the slot.
+    assert!(worker.is_available(), "status is kept during the probe");
+    drop(probe);
+    assert!(worker.circuit_breaker().can_admit());
+}
+
+/// A request whose worker's circuit opens between selection and dispatch is
+/// refused as unavailable. It is not counted as refused by a probe.
+#[tokio::test]
+async fn test_admit_dispatch_reports_an_open_circuit() {
+    use crate::core::CircuitState;
+
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+            .with_circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(60),
+                window_duration: Duration::from_secs(60),
+            }),
+    );
+    router.worker_registry.register(worker.clone());
+
+    // Selected while closed; another request's failure then opens the circuit.
+    let load = RequestLoadGuard::from_selection(worker.clone(), None, true);
+    worker.record_outcome(false);
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::Open);
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let response = router
+        .admit_dispatch(&worker, "/v1/chat/completions", load)
+        .err()
+        .expect("an open circuit admits nothing");
+
+    assert_eq!(worker.load(), 0, "refusal must release the reserved load");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Worker circuit opened before the request was sent"
+    );
+    let metrics = handle.render();
+    assert!(metrics.contains("no_available_workers"), "{metrics}");
+    assert!(!metrics.contains("circuit_probe_in_flight"), "{metrics}");
+}
+
+/// A refused request releases the KV request slot its selection reserved,
+/// not only the worker load.
+#[test]
+fn test_admit_dispatch_refusal_releases_kv_slot() {
+    use crate::core::CircuitState;
+    use crate::policies::KvAwarePolicy;
+
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+            .with_circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::ZERO,
+                window_duration: Duration::from_secs(60),
+            }),
+    );
+    router.worker_registry.register(worker.clone());
+    let policy = KvAwarePolicy::default();
+    let slots = policy.slot_manager().unwrap();
+    let target = policy.target_for_worker(worker.as_ref());
+    let receipt = policy
+        .select_worker_with_receipt(std::slice::from_ref(&worker), None, None, None, None, &[])
+        .expect("closed worker is selected");
+    assert!(receipt.slot.is_some());
+    assert_eq!(slots.sample(&target).active_requests, 1);
+
+    worker.record_outcome(false);
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+    let (_probe, ()) = router
+        .admit_dispatch(&worker, "/v1/chat/completions", ())
+        .expect("first request becomes the probe");
+    let load = RequestLoadGuard::from_selection(worker.clone(), Some((receipt, None)), true);
+
+    assert!(router
+        .admit_dispatch(&worker, "/v1/chat/completions", load)
+        .is_err());
+    assert_eq!(worker.load(), 0, "refusal releases the reserved load");
+    assert_eq!(
+        slots.sample(&target).active_requests,
+        0,
+        "refusal releases the KV request slot"
+    );
+}
+
+#[tokio::test]
+async fn typed_retry_bypasses_a_probing_worker_and_keeps_the_binding() {
+    let ids = vec![1, 2, 3, 4, 5, 6];
+    let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+    fixture.router.kv_aware_session_affinity_ttl_secs = Some(1800);
+    let body = serde_json::json!({"messages":[{"role":"user","content":"hello"}], "session_params":{"session_id":"session"}});
+    let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+    async fn route(fixture: &HttpKvFixture, request: &ChatCompletionRequest) -> Response {
+        fixture
+            .router
+            .route_typed_request(None, request, "/v1/chat/completions", None)
+            .await
+    }
+    assert_eq!(
+        selected_http_worker(route(&fixture, &request).await).await,
+        0
+    );
+
+    // The bound worker is half-open and another request holds its probe.
+    let breaker = fixture.workers[0].circuit_breaker();
+    breaker.force_half_open_for_test();
+    let probe = breaker.try_admit().expect("probe");
+    assert!(fixture.workers[0].is_available());
+
+    // The bound request is refused there and retried on the other worker.
+    fixture.calls.lock().clear();
+    assert_eq!(
+        selected_http_worker(route(&fixture, &request).await).await,
+        1
+    );
+    assert!(
+        fixture
+            .calls
+            .lock()
+            .iter()
+            .all(|(worker, path, _)| *worker == 1 || path.ends_with("/render")),
+        "nothing is dispatched to the probing worker"
+    );
+
+    // Once the probe ends, the session is back on its worker.
+    drop(probe);
+    assert_eq!(
+        selected_http_worker(route(&fixture, &request).await).await,
+        0
+    );
+}
+
+/// With the only worker half-open and its probe in flight, a new request
+/// gets the probe-in-flight 503, not "no available workers".
+#[tokio::test]
+async fn sole_probing_worker_refusal_reports_probe_in_flight() {
+    use crate::core::CircuitState;
+
+    let mut router = create_test_regular_router();
+    router.retry_config.max_retries = 1;
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+            .with_circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::ZERO,
+                window_duration: Duration::from_secs(60),
+            }),
+    );
+    router.worker_registry.register(worker.clone());
+    worker.record_outcome(false);
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+    let _probe = worker.circuit_breaker().try_admit().unwrap();
+
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "hello"}]
+    }))
+    .unwrap();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let path = "/v1/chat/completions";
+    let payload = serde_json::to_value(&request).unwrap();
+    for transparent in [false, true] {
+        let response = if transparent {
+            router
+                .route_transparent(None, path, &Method::POST, payload.clone())
+                .await
+        } else {
+            router.route_typed_request(None, &request, path, None).await
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "Worker circuit is half-open with a probe in flight"
+        );
+        let metrics = handle.render();
+        let refusals: u64 = metrics
+            .lines()
+            .filter(|line| line.contains("circuit_probe_in_flight"))
+            .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum();
+        assert_eq!(refusals, 1 + u64::from(transparent), "{metrics}");
+        assert!(!metrics.contains("no_available_workers"), "{metrics}");
+    }
+    assert_eq!(worker.load(), 0);
+}
+
+/// A program-scheduled request pinned to a worker whose half-open probe is
+/// in flight gets the retryable probe-in-flight 503 and reserves no load.
+#[tokio::test]
+async fn program_pinned_request_is_refused_while_its_worker_probes() {
+    use crate::core::CircuitState;
+
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new("http://worker1:8080".to_string(), WorkerType::Regular)
+            .with_circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::ZERO,
+                window_duration: Duration::from_secs(60),
+            }),
+    );
+    router.worker_registry.register(worker.clone());
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+        ProgramSchedulerConfig::default(),
+    )));
+    worker.record_outcome(false);
+    assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+    let _probe = worker
+        .circuit_breaker()
+        .try_admit()
+        .expect("another request holds the probe");
+
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "hello"}],
+        "vllm_xargs": {"agentic_context": {"program_id": "program-a"}}
+    }))
+    .unwrap();
+    let response = router
+        .route_typed_request(None, &request, "/v1/chat/completions", None)
+        .await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Worker circuit is half-open with a probe in flight"
+    );
+    assert_eq!(worker.load(), 0);
+}
+
+/// A new KV-aware Program is bound to a worker that can take it. If every
+/// worker is probing, it is refused unbound, so its next attempt can go to
+/// whichever worker recovers first.
+#[tokio::test]
+async fn kv_program_binding_avoids_a_worker_that_is_probing() {
+    let mut router = create_test_regular_router();
+    router.retry_config.max_retries = 1;
+    router.pin_test_token_ids(vec![9]);
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    router.policy_registry = Arc::new(PolicyRegistry::new(
+        crate::config::types::PolicyConfig::KvAware {
+            router_temperature: 0.0,
+            kv_penalty_host: 0.8,
+            kv_penalty_external: 0.6,
+            kv_penalty_disk: 0.3,
+            static_kv_event_sources: Default::default(),
+        },
+    ));
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+        ..Default::default()
+    })));
+    let urls = ["grpc://probing", "grpc://closed"];
+    let workers = urls.map(|url| half_open_worker(url.to_string()));
+    for worker in &workers {
+        router.worker_registry.register(worker.clone());
+    }
+    workers[1].circuit_breaker().reset();
+    // Without the probe check, the idle probing worker wins on load.
+    workers[1].increment_load();
+    let _probe = workers[0].circuit_breaker().try_admit().unwrap();
+
+    let candidates = urls.map(|url| crate::program_scheduling::ProgramBindingCandidate {
+        target_id: url.to_string(),
+        accounted_programs: 0,
+        accounted_tokens: 0.0,
+        capacity_tokens: None,
+        kv_pressure: 0.0,
+        immediately_admissible: true,
+    });
+    let model_pool = ResolvedProgramModelPool {
+        scheduler_key: PROGRAM_MODEL_POOL_FALLBACK.to_string(),
+    };
+    let placement = ProgramPlacement {
+        router: &router,
+        model_pool: &model_pool,
+        lora_name: None,
+        cache_salt: None,
+        ids: &[1, 2, 3],
+    };
+    use crate::program_scheduling::SessionRankScorer;
+    let chosen = placement.recommend(&candidates).await.unwrap().unwrap();
+    assert_eq!(chosen.target, "grpc://closed");
+
+    let only_probing = placement.recommend(&candidates[..1]).await;
+    assert_eq!(only_probing.err(), Some(ScheduleError::NoTargets));
+
+    // The same through admission: refused while both workers probe, then
+    // bound to the one whose probe ends first.
+    workers[1].circuit_breaker().force_half_open_for_test();
+    let other_probe = workers[1].circuit_breaker().try_admit().unwrap();
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "prompt": [1, 2, 3],
+        "vllm_xargs": {"agentic_context": {"program_id": "p"}}
+    }))
+    .unwrap();
+    let endpoint = "/v1/completions";
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let refused = {
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        router
+            .route_typed_request(None, &request, endpoint, None)
+            .await
+    };
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Worker circuit is half-open with a probe in flight"
+    );
+    assert!(handle.render().contains("circuit_probe_in_flight"));
+
+    workers[1].record_admitted_outcome(other_probe, true);
+    let pool = router.resolved_program_model_pool(Some("m"));
+    let arrival = ProgramArrival {
+        model_pool: &pool,
+        grpc_tokens: Some(&[1, 2, 3]),
+        identity: ProgramIdentityLookup::ResolveOnAdmission,
+        tokens: ProgramTokenEvidence {
+            prepared: None,
+            observable: true,
+        },
+    };
+    let bound = router
+        .acquire_program_completion(None, &request, None, endpoint, &arrival)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.dispatch().target_id, "grpc://closed");
+}
+
+/// How a streaming probe ends, with the breaker state it must leave behind.
+const PROBE_STREAM_ENDS: [(&str, crate::core::CircuitState); 3] = [
+    ("eof", crate::core::CircuitState::Closed),
+    ("error", crate::core::CircuitState::Open),
+    ("client_gone", crate::core::CircuitState::HalfOpen),
+];
+
+/// A half-open worker with success threshold 1 that stays open once reopened.
+fn half_open_worker(url: String) -> Arc<dyn Worker> {
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new(url, WorkerType::Regular).with_circuit_breaker_config(
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration: Duration::from_secs(3600),
+                window_duration: Duration::from_secs(60),
+            },
+        ),
+    );
+    worker.circuit_breaker().force_half_open_for_test();
+    worker
+}
+
+/// A 200 does not settle a streaming probe: the slot stays taken until the
+/// stream ends, and the end decides the outcome, on the
+/// typed and transparent paths and for a transparent Program request.
+#[tokio::test]
+async fn streaming_probe_is_judged_when_its_stream_ends() {
+    use crate::core::CircuitState;
+    type Upstream = tokio::sync::mpsc::UnboundedSender<Result<bytes::Bytes, std::io::Error>>;
+
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": "hello"}], "stream": true,
+        "vllm_xargs": {"agentic_context": {"program_id": "program-a"}},
+    });
+    let typed: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    for path_kind in ["typed", "transparent", "program"] {
+        for (end, expected) in PROBE_STREAM_ENDS {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (streams_tx, mut streams) = tokio::sync::mpsc::unbounded_channel::<Upstream>();
+            let app = axum::Router::new().fallback(move || {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                streams_tx.send(tx).unwrap();
+                async move {
+                    Body::from_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+                }
+            });
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut router = create_test_regular_router();
+            router.retry_config.max_retries = 1;
+            router.worker_registry = Arc::new(WorkerRegistry::new());
+            let worker = half_open_worker(format!("http://{address}"));
+            router.worker_registry.register(worker.clone());
+            if path_kind == "program" {
+                router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+                    ProgramSchedulerConfig::default(),
+                )));
+            }
+            let route = || async {
+                let path = "/v1/chat/completions";
+                if path_kind != "typed" {
+                    router
+                        .route_transparent(None, path, &Method::POST, body.clone())
+                        .await
+                } else {
+                    router.route_typed_request(None, &typed, path, None).await
+                }
+            };
+            let case = format!("{path_kind} end={end}");
+
+            let response = route().await;
+            assert_eq!(response.status(), StatusCode::OK, "{case}");
+            let upstream = streams.recv().await.unwrap();
+            upstream
+                .send(Ok(bytes::Bytes::from_static(b"data: {}\n\n")))
+                .unwrap();
+            let mut stream = response.into_body().into_data_stream();
+            assert!(stream.next().await.unwrap().is_ok(), "{case}");
+
+            // The stream is still running, so the probe is still in flight.
+            assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+            assert_eq!(
+                route().await.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{case}"
+            );
+            assert!(streams.try_recv().is_err(), "{case}: nothing was sent");
+
+            match end {
+                "eof" => {
+                    drop(upstream);
+                    assert!(stream.next().await.is_none(), "{case}");
+                }
+                "error" => {
+                    upstream
+                        .send(Err(std::io::Error::other("worker died")))
+                        .unwrap();
+                    assert!(stream.next().await.unwrap().is_err(), "{case}");
+                }
+                _ => {
+                    drop(stream);
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !worker.circuit_breaker().can_admit() {
+                            tokio::task::yield_now().await;
+                        }
+                    })
+                    .await
+                    .expect("a disconnect frees the probe slot");
+                }
+            }
+            assert_eq!(worker.circuit_breaker().state(), expected, "{case}");
+            let stats = worker.circuit_breaker().stats();
+            let recorded = stats.total_successes + stats.total_failures;
+            assert_eq!(recorded, u64::from(end != "client_gone"), "{case}");
+            server.abort();
+        }
+    }
+}
+
+fn body_error() -> reqwest::Error {
+    reqwest::Client::new().get("http://").build().unwrap_err()
+}
+
+/// How long a streaming probe stays undecided. It passes on the first chunk
+/// that arrives a full limit (one open period) after the start, and fails after
+/// a full limit with no chunk, so an old chunk alone never passes it. The
+/// client's stream continues either way. Covers the HTTP stream and the gRPC
+/// wrapper.
+#[tokio::test(start_paused = true)]
+async fn streaming_probe_is_settled_when_it_outlives_the_limit() {
+    use super::runtime::{settle_probe_at_grpc_stream_end, OutcomeStream};
+    use crate::core::CircuitState::{Closed, HalfOpen, Open};
+    type Chunk = reqwest::Result<bytes::Bytes>;
+
+    // half_open_worker's open period; the clock is paused.
+    const LIMIT: u64 = 3600;
+    let router = create_test_regular_router();
+    // (case, seconds at which chunks arrive, second of the decision, state)
+    for (case, chunks, decided_at, expected) in [
+        ("steady", vec![1000, 2000, 3000, 4000], 4000, Closed),
+        (
+            "a chunk exactly at the limit",
+            vec![10, LIMIT],
+            LIMIT,
+            Closed,
+        ),
+        ("only an old chunk", vec![10], 10 + LIMIT, Open),
+        (
+            "a chunk just before the limit, then none",
+            vec![LIMIT - 1],
+            2 * LIMIT - 1,
+            Open,
+        ),
+        (
+            "slow but never silent for the limit",
+            vec![LIMIT - 1, 2 * LIMIT - 2],
+            2 * LIMIT - 2,
+            Closed,
+        ),
+        ("silent from the start", vec![], LIMIT, Open),
+        ("first chunk after the limit", vec![LIMIT + 10], LIMIT, Open),
+    ] {
+        for grpc in [false, true] {
+            let case = format!("{case}, grpc={grpc}");
+            let worker = half_open_worker("http://worker:8000".to_string());
+            let admission = worker.circuit_breaker().try_admit().unwrap();
+            let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
+            let (upstream, body) = tokio::sync::mpsc::unbounded_channel::<Chunk>();
+            let body = tokio_stream::wrappers::UnboundedReceiverStream::new(body);
+            let mut stream = if grpc {
+                let mut response = Response::new(Body::from_stream(body));
+                response
+                    .extensions_mut()
+                    .insert(crate::backend::grpc::GrpcStreamTask::new(tokio::spawn(
+                        async {},
+                    )));
+                settle_probe_at_grpc_stream_end(response, &mut outcome).into_body()
+            } else {
+                Body::from_stream(OutcomeStream::new(body, outcome))
+            }
+            .into_data_stream();
+
+            let start = tokio::time::Instant::now();
+            let at = move |second: u64| start + Duration::from_secs(second);
+            let reader = {
+                let worker = worker.clone();
+                tokio::spawn(async move {
+                    let mut decided = None;
+                    let mut received = 0;
+                    while let Some(chunk) = stream.next().await {
+                        received += u32::from(chunk.is_ok());
+                        if worker.circuit_breaker().state() == Closed {
+                            decided.get_or_insert(start.elapsed().as_secs());
+                        }
+                    }
+                    (received, decided)
+                })
+            };
+            let count = chunks.len() as u32;
+            let chunks = chunks.clone();
+            let sender = tokio::spawn(async move {
+                for second in chunks {
+                    tokio::time::sleep_until(at(second)).await;
+                    upstream.send(Ok("data: {}\n\n".into())).unwrap();
+                }
+                tokio::time::sleep_until(at(3 * LIMIT)).await;
+                // An error after the decision changes nothing.
+                upstream.send(Err(body_error())).unwrap();
+            });
+
+            tokio::time::sleep_until(at(decided_at) - Duration::from_millis(5)).await;
+            assert_eq!(worker.circuit_breaker().state(), HalfOpen, "{case}: early");
+            assert!(
+                !worker.circuit_breaker().can_admit(),
+                "{case}: slot is held"
+            );
+            tokio::time::sleep_until(at(decided_at) + Duration::from_millis(5)).await;
+            assert_eq!(worker.circuit_breaker().state(), expected, "{case}");
+
+            sender.await.unwrap();
+            let (received, passed_at) = reader.await.unwrap();
+            assert_eq!(received, count, "{case}: the client gets every chunk");
+            assert_eq!(passed_at, (expected == Closed).then_some(decided_at));
+            assert_eq!(worker.circuit_breaker().state(), expected, "{case}");
+            let stats = worker.circuit_breaker().stats();
+            assert_eq!(stats.total_successes + stats.total_failures, 1, "{case}");
+        }
+    }
+}
+
+/// A client that leaves before the limit frees the probe slot with no outcome,
+/// also later; one that leaves after the probe passed changes nothing.
+#[tokio::test(start_paused = true)]
+async fn client_leaving_a_streaming_probe_around_the_limit() {
+    use super::runtime::OutcomeStream;
+    use crate::core::CircuitState::{Closed, HalfOpen};
+    use bytes::Bytes;
+
+    let router = create_test_regular_router();
+    for (gaps, expected, outcomes) in [(vec![3000], HalfOpen, 0), (vec![2000, 2000], Closed, 1)] {
+        let worker = half_open_worker("http://worker:8000".to_string());
+        let admission = worker.circuit_breaker().try_admit().unwrap();
+        let outcome = Some(router.worker_outcome(worker.clone(), admission));
+        let (upstream, chunks) = tokio::sync::mpsc::unbounded_channel::<reqwest::Result<Bytes>>();
+        let chunks = tokio_stream::wrappers::UnboundedReceiverStream::new(chunks);
+        let mut stream = OutcomeStream::new(chunks, outcome);
+        upstream.send(Ok(Bytes::from_static(b"1"))).unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), "1");
+        for gap in gaps {
+            let gap = Duration::from_secs(gap);
+            assert!(tokio::time::timeout(gap, stream.next()).await.is_err());
+            upstream.send(Ok(Bytes::from_static(b"2"))).unwrap();
+            assert_eq!(stream.next().await.unwrap().unwrap(), "2");
+        }
+
+        drop(stream);
+        tokio::time::sleep(Duration::from_secs(2 * 3600)).await;
+        assert_eq!(worker.circuit_breaker().state(), expected);
+        assert!(worker.circuit_breaker().can_admit(), "the slot is free");
+        let stats = worker.circuit_breaker().stats();
+        assert_eq!(stats.total_successes + stats.total_failures, outcomes);
+    }
+}
+
+/// A client that stops reading says nothing about the worker. A chunk it reads
+/// after a full limit may be old, so it frees the slot with no outcome; if it
+/// never reads again, the next request can become the probe after two limits,
+/// and the old stream's end is then ignored.
+#[tokio::test(start_paused = true)]
+async fn paused_client_neither_passes_nor_keeps_a_streaming_probe() {
+    use super::runtime::OutcomeStream;
+    use crate::core::CircuitState::{Closed, HalfOpen};
+    use bytes::Bytes;
+
+    let router = create_test_regular_router();
+    for (resumes_at, sent_before_pause) in [(3700, true), (7300, true), (7300, false)] {
+        let worker = half_open_worker("http://worker:8000".to_string());
+        let breaker = worker.circuit_breaker();
+        let admission = breaker.try_admit().unwrap();
+        let outcome = Some(router.worker_outcome(worker.clone(), admission));
+        let (upstream, chunks) = tokio::sync::mpsc::unbounded_channel::<reqwest::Result<Bytes>>();
+        let chunks = tokio_stream::wrappers::UnboundedReceiverStream::new(chunks);
+        let mut stream = OutcomeStream::new(chunks, outcome);
+        upstream.send(Ok(Bytes::from_static(b"1"))).unwrap();
+        assert_eq!(stream.next().await.unwrap().unwrap(), "1");
+        // The worker sends at most one more chunk, then hangs.
+        if sent_before_pause {
+            upstream.send(Ok(Bytes::from_static(b"2"))).unwrap();
+        }
+
+        let start = tokio::time::Instant::now();
+        tokio::time::sleep_until(start + Duration::from_secs(3700)).await;
+        assert!(!breaker.can_admit(), "the slot is still held");
+        if resumes_at == 3700 {
+            assert_eq!(stream.next().await.unwrap().unwrap(), "2");
+            assert_eq!(breaker.state(), HalfOpen, "an old chunk is no success");
+            assert!(breaker.can_admit(), "and it frees the slot");
+            assert_eq!(breaker.stats().total_successes, 0);
+            continue;
+        }
+        tokio::time::sleep_until(start + Duration::from_secs(resumes_at)).await;
+        assert!(breaker.can_admit(), "the slot is taken back");
+        let next = breaker.try_admit().expect("the next probe");
+        assert!(!breaker.can_admit(), "one probe at a time");
+        drop(upstream);
+        if sent_before_pause {
+            assert_eq!(stream.next().await.unwrap().unwrap(), "2");
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(breaker.state(), HalfOpen, "the old stream is stale");
+        assert!(!breaker.can_admit(), "and does not free the new slot");
+        breaker.record_admitted_outcome(next, true);
+        assert_eq!(breaker.state(), Closed);
+    }
+}
+
+/// The frame that would pass a gRPC probe at the limit is a failure when it
+/// reports one, and a client that paused past the limit does not hide it.
+#[tokio::test(start_paused = true)]
+async fn grpc_error_frame_at_the_limit_fails_the_probe() {
+    use super::runtime::settle_probe_at_grpc_stream_end;
+    use crate::core::CircuitState;
+
+    let router = create_test_regular_router();
+    for paused in [false, true] {
+        let worker = half_open_worker("grpc://worker:50051".to_string());
+        let admission = worker.circuit_breaker().try_admit().unwrap();
+        let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
+        let (upstream, body) =
+            tokio::sync::mpsc::unbounded_channel::<Result<&str, std::io::Error>>();
+        let (failed_tx, failed_rx) = tokio::sync::watch::channel(false);
+        let mut response = Response::new(Body::from_stream(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(body),
+        ));
+        response.extensions_mut().insert(
+            crate::backend::grpc::GrpcStreamTask::new(tokio::spawn(async {}))
+                .with_failure(failed_rx),
+        );
+        let mut stream = settle_probe_at_grpc_stream_end(response, &mut outcome)
+            .into_body()
+            .into_data_stream();
+        upstream.send(Ok("data: {}\n\n")).unwrap();
+        stream.next().await.unwrap().unwrap();
+        if paused {
+            tokio::time::sleep(Duration::from_secs(3700)).await;
+        } else {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3000), stream.next())
+                    .await
+                    .is_err()
+            );
+            upstream.send(Ok("data: {}\n\n")).unwrap();
+            stream.next().await.unwrap().unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(700), stream.next())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        }
+        failed_tx.send_replace(true);
+        upstream.send(Ok("data: {\"error\":\"x\"}\n\n")).unwrap();
+        stream.next().await.unwrap().unwrap();
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::Open);
+    }
+}
+
+/// A gRPC stream that the router ended because the client stopped reading frees
+/// the probe slot with no outcome, whichever side of the limit the reader is on.
+#[tokio::test(start_paused = true)]
+async fn grpc_client_stall_does_not_fail_the_probe() {
+    use super::runtime::settle_probe_at_grpc_stream_end;
+    use crate::backend::grpc::GrpcStreamTask;
+    use crate::core::CircuitState;
+
+    let router = create_test_regular_router();
+    // A parsed chat stream reports the stall without a failure.
+    for (paused, stalled, failed) in [
+        (10, true, true),
+        (3700, true, true),
+        (10, true, false),
+        (3700, true, false),
+        (10, false, true),
+        (3700, false, true),
+    ] {
+        let case = format!("paused={paused} stalled={stalled} failed={failed}");
+        let worker = half_open_worker("grpc://worker:50051".to_string());
+        let admission = worker.circuit_breaker().try_admit().unwrap();
+        let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
+        let (upstream, body) =
+            tokio::sync::mpsc::unbounded_channel::<Result<&str, std::io::Error>>();
+        let (_failed, failed) = tokio::sync::watch::channel(failed);
+        let mut response = Response::new(Body::from_stream(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(body),
+        ));
+        response.extensions_mut().insert(
+            GrpcStreamTask::new(tokio::spawn(async {}))
+                .with_failure(failed)
+                .with_client_ended(Arc::new(stalled.into())),
+        );
+        let mut stream = settle_probe_at_grpc_stream_end(response, &mut outcome)
+            .into_body()
+            .into_data_stream();
+        tokio::time::sleep(Duration::from_secs(paused)).await;
+        upstream.send(Ok("data: {}\n\n")).unwrap();
+        upstream.send(Ok("data: {\"error\":\"x\"}\n\n")).unwrap();
+        drop(upstream);
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+        let breaker = worker.circuit_breaker();
+        if stalled {
+            assert_eq!(breaker.state(), CircuitState::HalfOpen, "{case}");
+            assert!(breaker.can_admit(), "{case}: the slot is free");
+            assert_eq!(breaker.stats().total_failures, 0, "{case}");
+        } else {
+            assert_eq!(breaker.state(), CircuitState::Open, "{case}");
+        }
+    }
+}
+
+/// Output that the client is not sent, such as reasoning it asked to leave out,
+/// shows that the worker is generating. The limit still fails a worker whose
+/// last output is a full limit old.
+#[tokio::test(start_paused = true)]
+async fn unsent_grpc_output_keeps_the_probe_alive() {
+    use super::runtime::settle_probe_at_grpc_stream_end;
+    use crate::backend::grpc::{GrpcStreamTask, LastOutput};
+    use crate::core::CircuitState;
+
+    // half_open_worker's limit is an hour; output comes every 1000 s.
+    let router = create_test_regular_router();
+    for (outputs, expected) in [
+        (0, CircuitState::Open),
+        (3, CircuitState::Open),
+        (4, CircuitState::Closed),
+    ] {
+        let worker = half_open_worker("grpc://worker:50051".to_string());
+        let admission = worker.circuit_breaker().try_admit().unwrap();
+        let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
+        let last_output = LastOutput::default();
+        let mut response = Response::new(Body::from_stream(futures_util::stream::pending::<
+            Result<&str, std::io::Error>,
+        >()));
+        response.extensions_mut().insert(
+            GrpcStreamTask::new(tokio::spawn(async {})).with_last_output(last_output.clone()),
+        );
+        let mut stream = settle_probe_at_grpc_stream_end(response, &mut outcome)
+            .into_body()
+            .into_data_stream();
+        let worker_output = async {
+            for _ in 0..outputs {
+                tokio::time::sleep(Duration::from_secs(1000)).await;
+                *last_output.lock() = Some(tokio::time::Instant::now());
+            }
+            std::future::pending::<()>().await
+        };
+        let read = tokio::time::timeout(Duration::from_secs(7100), stream.next());
+        tokio::select! {
+            read = read => assert!(read.is_err()),
+            () = worker_output => {}
+        }
+        let state = worker.circuit_breaker().state();
+        assert_eq!(state, expected, "{outputs} outputs");
+    }
+}
+
+/// The limit through the real dispatch paths. A worker that sends no response
+/// head, or stalls after its first chunk, fails after the limit, and one that
+/// keeps streaming passes then. The waiting client gets the whole answer, which
+/// changes nothing. A client that leaves first frees the slot.
+#[tokio::test]
+async fn dispatched_streaming_probe_is_settled_at_the_limit() {
+    use crate::core::CircuitState::{Closed, HalfOpen, Open};
+
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": "hello"}], "stream": true,
+    });
+    let typed: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    let run = async |transparent: bool, worker_does: &'static str, client_leaves: bool| {
+        let case = format!("transparent={transparent} {worker_does} leaves={client_leaves}");
+        let expected = if worker_does == "flows" { Closed } else { Open };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let app = axum::Router::new().fallback(move || {
+            let mut released = released.clone();
+            async move {
+                if worker_does == "sends no head" {
+                    let _ = released.wait_for(|released| *released).await;
+                }
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<&str, String>>();
+                tokio::spawn(async move {
+                    let _ = tx.send(Ok("data: 1\n\n"));
+                    while !*released.borrow() {
+                        tokio::select! {
+                            _ = released.changed() => {}
+                            _ = tokio::time::sleep(Duration::from_millis(50)),
+                                if worker_does == "flows" =>
+                            {
+                                let _ = tx.send(Ok(": more\n\n"));
+                            }
+                        }
+                    }
+                    let _ = tx.send(Ok("data: [DONE]\n\n"));
+                });
+                Body::from_stream(tokio_stream::wrappers::UnboundedReceiverStream::new(rx))
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut router = create_test_regular_router();
+        router.worker_registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new(format!("http://{address}"), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    success_threshold: 1,
+                    timeout_duration: Duration::from_secs(1),
+                    window_duration: Duration::from_secs(60),
+                }),
+        );
+        let breaker = worker.circuit_breaker();
+        breaker.force_half_open_for_test();
+        router.worker_registry.register(worker.clone());
+
+        let mut request = {
+            let (body, typed) = (body.clone(), typed.clone());
+            tokio::spawn(async move {
+                let path = "/v1/chat/completions";
+                let response = if transparent {
+                    router
+                        .route_transparent(None, path, &Method::POST, body)
+                        .await
+                } else {
+                    router.route_typed_request(None, &typed, path, None).await
+                };
+                assert_eq!(response.status(), StatusCode::OK);
+                to_bytes(response.into_body(), usize::MAX).await.unwrap()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(breaker.state(), HalfOpen, "{case}");
+        assert!(!breaker.can_admit(), "{case}");
+        if client_leaves {
+            request.abort();
+            assert!((&mut request).await.unwrap_err().is_cancelled());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !breaker.can_admit() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the slot was not freed"));
+            let stats = breaker.stats();
+            assert_eq!(stats.total_successes + stats.total_failures, 0, "{case}");
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while breaker.state() != expected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{case}: not settled at the limit"));
+            assert!(!request.is_finished(), "{case}: settled before the end");
+
+            release.send_replace(true);
+            let bytes = request.await.unwrap();
+            assert!(bytes.starts_with(b"data: 1\n\n"), "{case}");
+            assert!(bytes.ends_with(b"data: [DONE]\n\n"), "{case}");
+            let stats = breaker.stats();
+            assert_eq!(stats.total_successes + stats.total_failures, 1, "{case}");
+        }
+        server.abort();
+    };
+    for transparent in [false, true] {
+        tokio::join!(
+            run(transparent, "sends no head", false),
+            run(transparent, "sends no head", true),
+            run(transparent, "stalls", false),
+            run(transparent, "stalls", true),
+            run(transparent, "flows", false),
+        );
+    }
+}
+
+/// A gRPC producer reports its failure as an ordinary SSE frame before a clean
+/// end of body; a probe must still count it as a failure.
+#[tokio::test]
+async fn grpc_streaming_probe_is_judged_when_its_stream_ends() {
+    use super::runtime::settle_probe_at_grpc_stream_end;
+    use crate::core::CircuitState;
+
+    let router = create_test_regular_router();
+    for (end, expected) in PROBE_STREAM_ENDS {
+        let worker = half_open_worker("grpc://worker:50051".to_string());
+        let admission = worker.circuit_breaker().try_admit().unwrap();
+        let mut outcome = Some(router.worker_outcome(worker.clone(), admission));
+
+        let (failed_tx, failed_rx) = tokio::sync::watch::channel(end == "error");
+        let mut response = Response::new(Body::from("data: {}\n\n"));
+        response.extensions_mut().insert(
+            crate::backend::grpc::GrpcStreamTask::new(tokio::spawn(async {}))
+                .with_failure(failed_rx),
+        );
+        let response = settle_probe_at_grpc_stream_end(response, &mut outcome);
+        assert_eq!(worker.circuit_breaker().state(), CircuitState::HalfOpen);
+        assert!(!worker.circuit_breaker().can_admit());
+
+        if end == "client_gone" {
+            drop(response);
+            assert!(worker.circuit_breaker().can_admit());
+        } else {
+            to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        }
+        assert_eq!(worker.circuit_breaker().state(), expected, "{end}");
+        drop(failed_tx);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum BodyEnd {
     Complete,
@@ -10275,7 +11375,7 @@ async fn router_with_body(rest: RestOfBody) -> (Router, Arc<dyn Worker>) {
 /// it can expire on a healthy worker.
 #[tokio::test]
 async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
-    for transparent in [false, true] {
+    for (transparent, probe) in [(false, false), (false, true), (true, false), (true, true)] {
         for (rest, client_pause_ms, worker_failed) in [
             (RestOfBody::Flood, 1500, false),
             // Most of the time went into waiting for frames, but the timeout
@@ -10285,8 +11385,12 @@ async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
             // The client paused for longer, but was back before the timeout.
             (RestOfBody::Silent, 600, true),
         ] {
-            let case = format!("transparent={transparent} {rest:?} pause={client_pause_ms}");
+            let case =
+                format!("transparent={transparent} probe={probe} {rest:?} pause={client_pause_ms}");
             let (router, worker) = router_with_body(rest).await;
+            if probe {
+                worker.circuit_breaker().force_half_open_for_test();
+            }
             let payload = serde_json::json!({
                 "model": "test", "stream": true, "messages": [{"role": "user", "content": "hi"}],
             });
@@ -10311,9 +11415,15 @@ async fn circuit_breaker_blames_a_body_timeout_on_whoever_was_slow() {
             let breaker = worker.circuit_breaker();
             assert_eq!(
                 (breaker.total_successes(), breaker.total_failures()),
-                if worker_failed { (0, 1) } else { (1, 0) },
+                match (worker_failed, probe) {
+                    (true, _) => (0, 1),
+                    (false, false) => (1, 0),
+                    // A slow client is no evidence that the worker recovered.
+                    (false, true) => (0, 0),
+                },
                 "{case}"
             );
+            assert!(worker_failed || breaker.can_admit(), "{case}: slot is held");
         }
     }
 }
@@ -10384,21 +11494,28 @@ async fn circuit_breaker_ignores_a_body_timeout_during_connection_backpressure()
 /// leaves during the read must not make the outcome disappear.
 #[tokio::test]
 async fn circuit_breaker_counts_a_cancelled_buffered_read() {
-    let (mut router, worker) = router_with_body(RestOfBody::Silent).await;
-    router.client = Client::new();
-    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
-        ProgramSchedulerConfig::default(),
-    )));
-    let payload = serde_json::json!({
-        "model": "test", "messages": [{"role": "user", "content": "hi"}],
-        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}},
-    });
-    let request = router.route_transparent(None, "/v1/chat/completions", &Method::POST, payload);
-    let cancelled = tokio::time::timeout(Duration::from_secs(1), request).await;
-    assert!(cancelled.is_err(), "the body was not buffered");
-    let breaker = worker.circuit_breaker();
-    assert_eq!(
-        (breaker.total_successes(), breaker.total_failures()),
-        (1, 0)
-    );
+    for probe in [false, true] {
+        let (mut router, worker) = router_with_body(RestOfBody::Silent).await;
+        if probe {
+            worker.circuit_breaker().force_half_open_for_test();
+        }
+        router.client = Client::new();
+        router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
+            ProgramSchedulerConfig::default(),
+        )));
+        let payload = serde_json::json!({
+            "model": "test", "messages": [{"role": "user", "content": "hi"}],
+            "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}},
+        });
+        let request =
+            router.route_transparent(None, "/v1/chat/completions", &Method::POST, payload);
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), request).await;
+        assert!(cancelled.is_err(), "the body was not buffered");
+        let breaker = worker.circuit_breaker();
+        assert_eq!(
+            (breaker.total_successes(), breaker.total_failures()),
+            if probe { (0, 0) } else { (1, 0) }
+        );
+        assert!(breaker.can_admit(), "a probe frees its slot");
+    }
 }

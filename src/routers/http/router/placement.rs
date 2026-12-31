@@ -206,7 +206,12 @@ impl Router {
             } => {
                 // A tokenization RPC can outlive a worker. Check the current
                 // registration and its availability immediately before dispatch.
+                // A Program stays on its target: while that worker's half-open
+                // probe is in flight, refuse before reserving anything.
                 let worker = self.worker_registry.get_by_url(target)?;
+                if !worker.can_accept_new_request() {
+                    return None;
+                }
                 if self
                     .program_scheduler
                     .as_ref()
@@ -217,11 +222,9 @@ impl Router {
                     {
                         return None;
                     }
-                } else if !worker.is_available()
-                    || expected_model.is_some_and(|model| {
-                        worker.model_id() != model && worker.model_id() != UNLABELED_WORKER_MODEL_ID
-                    })
-                {
+                } else if expected_model.is_some_and(|model| {
+                    worker.model_id() != model && worker.model_id() != UNLABELED_WORKER_MODEL_ID
+                }) {
                     return None;
                 }
                 let mask = eligibility(std::slice::from_ref(&worker));

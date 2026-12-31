@@ -24,7 +24,10 @@ use vllm_router_rs::backend::convert::{json_to_proto_struct, proto_struct_to_jso
 use vllm_router_rs::backend::pb::{
     self, finish_info::FinishReason, generate_request::Prompt, media_item::Source,
 };
-use vllm_router_rs::config::{EpdConfig, PolicyConfig, RouterConfig, RoutingMode};
+use vllm_router_rs::config::{
+    CircuitBreakerConfig, EpdConfig, PolicyConfig, RouterConfig, RoutingMode,
+};
+use vllm_router_rs::core::CircuitState;
 use vllm_router_rs::protocols::spec::ChatCompletionRequest;
 use vllm_router_rs::routers::http::router::Router;
 use vllm_router_rs::routers::http::vllm_pd_router::VllmPDRouter;
@@ -951,6 +954,55 @@ async fn retried_combined_request_encodes_again_only_for_mooncake() {
             [pushes[0].1.clone()]
         );
         assert!(controls[1 - failed].cancelled().is_empty());
+    }
+}
+
+/// Mooncake encodes after the worker was admitted. A request the encoder
+/// rejects never reaches the worker, so as the half-open probe it decides
+/// nothing and frees the slot for the next request.
+#[tokio::test]
+async fn encoder_rejection_frees_the_half_open_probe_undecided() {
+    for stream in [false, true] {
+        let encoder = spawn_epd().await;
+        let pd = spawn_epd().await;
+        let control = EcControl::start();
+        let mut config = epd_config(&encoder, Some((&pd.grpc_url, &control.address)));
+        config.disable_circuit_breaker = false;
+        config.circuit_breaker = CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration_secs: 1,
+            window_duration_secs: 60,
+        };
+        let context = create_test_context(config);
+        let router = Router::new(vec![pd.grpc_url.clone()], &context)
+            .await
+            .unwrap();
+        router.pin_test_token_ids(PROMPT.to_vec());
+        let circuit = || {
+            let worker = context.worker_registry.get_by_url(&pd.grpc_url).unwrap();
+            worker.circuit_breaker().state()
+        };
+
+        // Open the circuit, then wait until it is half-open.
+        encode_next(&encoder, FinishReason::Length);
+        fail_next(&pd);
+        assert!(!send(&router, stream).await.0.is_success());
+        assert_eq!(circuit(), CircuitState::Open);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+
+        *encoder.state.next_generate.lock().unwrap() =
+            Some(Err(tonic::Status::invalid_argument("bad video")));
+        let (status, body) = send(&router, stream).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(pd.captured().len(), 1, "the worker was not called");
+        assert_eq!(circuit(), CircuitState::HalfOpen);
+
+        encode_next(&encoder, FinishReason::Length);
+        let (status, body) = send(&router, stream).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(pd.captured().len(), 2);
+        assert_eq!(circuit(), CircuitState::Closed);
     }
 }
 

@@ -13,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{stream::BoxStream, StreamExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -93,6 +94,7 @@ fn decoded_events(
     let mut on_first_output = reply.on_first_output.take();
     let on_progress = reply.on_progress.take();
     let observer = reply.observer.clone();
+    let last_output = reply.last_output.clone();
     async_stream::try_stream! {
         let mut detok = tok.as_ref().map(|t| decode_stream(&**t, &prompt_ids, skip_special));
         let mut prompt_tokens = prompt_ids.len();
@@ -117,6 +119,9 @@ fn decoded_events(
             let Some(output) = &msg.outputs else { continue };
             if output.num_tokens > 0 && output.token_ids.is_empty() {
                 Err::<(), _>(parser_error("gRPC worker omitted requested output token IDs for generated tokens"))?;
+            }
+            if has_generated_output(&msg, "") {
+                *last_output.lock() = Some(tokio::time::Instant::now());
             }
             output_tokens += output.num_tokens as usize;
             let terminal = output.finish_info.as_ref();
@@ -316,6 +321,9 @@ async fn stream_events(
     let (mut sender, body, output_frame) = grpc_sse_channel(timeout);
     let handoff = body.stall_arm.clone();
     let (failed_tx, failed_rx) = watch::channel(false);
+    let client_ended = Arc::new(AtomicBool::new(false));
+    let producer_client_ended = client_ended.clone();
+    let last_output = reply.last_output.clone();
     let stages = reply.stages.clone();
     let producer = tokio::spawn(async move {
         let mut failure = "chat output stream closed before Done".to_string();
@@ -432,6 +440,7 @@ async fn stream_events(
             if !matches!(sender.enqueue(frame, generated).await, Enqueue::Queued) {
                 // Disconnect and stall both drop the unfinished RPC. A slow
                 // client is not an engine error and must not trip its circuit.
+                producer_client_ended.store(true, Ordering::Release);
                 return;
             }
         }
@@ -461,9 +470,12 @@ async fn stream_events(
             .headers_mut()
             .insert("x-router-stages", stages_header(&stages));
     }
-    response
-        .extensions_mut()
-        .insert(GrpcStreamTask::with_output_frame(producer, output_frame).with_failure(failed_rx));
+    response.extensions_mut().insert(
+        GrpcStreamTask::with_output_frame(producer, output_frame)
+            .with_failure(failed_rx)
+            .with_client_ended(client_ended)
+            .with_last_output(last_output),
+    );
     response
 }
 
@@ -503,6 +515,7 @@ mod tests {
             fail_on_abort: false,
             abort: EngineAbortGuard::default(),
             observer,
+            last_output: Default::default(),
         }
     }
 
@@ -634,12 +647,9 @@ mod tests {
             let mut reply = test_reply(Some(observer.clone()));
             let abort = arm_abort(&mut reply);
             let mut response = stream_events(events.boxed(), reply, STALL_TIMEOUT).await;
-            let task = response
-                .extensions()
-                .get::<GrpcStreamTask>()
-                .unwrap()
-                .take()
-                .unwrap();
+            let stream_task = response.extensions().get::<GrpcStreamTask>();
+            let stream_task = stream_task.unwrap().clone();
+            let task = stream_task.take().unwrap();
             rx.await.unwrap();
             if stall {
                 use http_body_util::BodyExt;
@@ -661,6 +671,7 @@ mod tests {
                     .unwrap();
             }
             assert!(!observer.failed());
+            assert!(!stream_task.client_ended(), "the worker had finished");
             assert!(abort.await.is_err(), "Done must disarm the engine abort");
         }
     }
@@ -680,13 +691,12 @@ mod tests {
             let observer = Arc::new(EngineOutcomeObserver::default());
             let mut reply = test_reply(Some(observer.clone()));
             let mut abort = arm_abort(&mut reply);
+            let last_output = Some(tokio::time::Instant::now());
+            *reply.last_output.lock() = last_output;
             let mut response = stream_events(events.boxed(), reply, STALL_TIMEOUT).await;
-            let task = response
-                .extensions()
-                .get::<GrpcStreamTask>()
-                .unwrap()
-                .take()
-                .unwrap();
+            let stream_task = response.extensions().get::<GrpcStreamTask>();
+            let stream_task = stream_task.unwrap().clone();
+            let task = stream_task.take().unwrap();
             let handoff = if staged {
                 let arm = super::super::GrpcSseHandoff::defer(&mut response).unwrap();
                 response.body_mut().frame().await.unwrap().unwrap();
@@ -714,6 +724,8 @@ mod tests {
                 .unwrap();
             abort.await.expect("unfinished engine must abort");
             assert!(!observer.failed());
+            assert!(!stream_task.has_failed() && stream_task.client_ended());
+            assert_eq!(stream_task.last_output(), last_output);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -782,6 +794,8 @@ mod tests {
         ));
         assert!(matches!(events.next().await, Some(Err(_))));
         assert_eq!(rx.try_recv().unwrap(), 7);
+        drop(events);
+        assert!(reply.last_output.lock().is_none());
     }
 
     #[tokio::test]
@@ -825,6 +839,8 @@ mod tests {
             let finished = reason == FinishReason::Stop;
             assert_eq!(events.next().await.unwrap().is_ok(), finished);
             assert_eq!(rx.try_recv().is_ok(), finished);
+            drop(events);
+            assert!(reply.last_output.lock().is_some());
         }
     }
 

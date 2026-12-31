@@ -240,7 +240,7 @@ The bootstrap port annotation is fixed to `vllm.ai/bootstrap-port`.
 | --- | --- | --- | --- | --- | --- |
 | `--cb-failure-threshold` | `u32` | `10` | `integer` | `10` | Consecutive failures before opening the circuit breaker. |
 | `--cb-success-threshold` | `u32` | `3` | `integer` | `3` | Successes needed to close the circuit breaker. |
-| `--cb-timeout-duration-secs` | `u64` | `60` | `integer` | `60` | Seconds before an open breaker can transition to half-open. |
+| `--cb-timeout-duration-secs` | `u64` | `60` | `integer` | `60` | Seconds before an open breaker can transition to half-open. Also the time limit of a streaming half-open probe, so keep it above the longest time to first output. |
 | `--cb-window-duration-secs` | `u64` | `120` | `integer` | `120` | Currently unused by the circuit breaker; changing it has no effect on failure counting. |
 | `--disable-circuit-breaker` | `flag` | `false` | `flag` | `false` | Disable circuit breaking; overrides the circuit breaker configuration. |
 

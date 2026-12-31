@@ -1,6 +1,6 @@
 //! Random load balancing policy
 
-use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
+use super::{get_admitting_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
 use rand::Rng;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ impl LoadBalancingPolicy for RandomPolicy {
         _request_text: Option<&str>,
         _headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
-        let healthy_indices = get_healthy_worker_indices(workers);
+        let healthy_indices = get_admitting_worker_indices(workers);
 
         if healthy_indices.is_empty() {
             return None;

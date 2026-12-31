@@ -1,10 +1,10 @@
 //! Placement for colocated workers. Input preparation and reservation
 //! lifetimes stay with the caller, including across retries.
 use super::{
-    cache_aware_policy, get_healthy_worker_indices, kv_aware_ops, select_with_kv_observation,
+    cache_aware_policy, get_admitting_worker_indices, kv_aware_ops, select_with_kv_observation,
     select_with_kv_observation_and_history, AffinityKey, CompletionHistoryRequest,
     HistoryObservation, KvRequestTokens, LoadBalancingPolicy, ObservedKvSelection,
-    QualifiedKvInput, RequestHeaders, SelectionIdentity,
+    QualifiedKvInput, RequestHeaders, SelectionIdentity, StickyLeastLoadedPolicy,
 };
 use crate::core::Worker;
 use crate::session_affinity::{PinRequest, SessionAffinity, SessionCounts};
@@ -128,6 +128,21 @@ impl RegularRequest<'_> {
                 kv_receipt: Some((receipt, prediction, trace)),
                 history,
             });
+        } else if let Some(sticky) = self
+            .policy
+            .as_any()
+            .downcast_ref::<StickyLeastLoadedPolicy>()
+        {
+            // A retry bypasses workers that refused or failed this request
+            // (such as a half-open worker with its probe in flight) without
+            // moving the session.
+            let (text, headers) = legacy_input(LegacyText::Request);
+            sticky.select_worker_excluding(
+                available,
+                text.as_deref(),
+                headers.as_ref(),
+                excluded,
+            )?
         } else {
             self.pick(available, legacy_input)?
         };
@@ -176,12 +191,13 @@ impl RegularRequest<'_> {
         counts: Option<&SessionCounts>,
         legacy_input: impl FnOnce() -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
     ) -> Option<usize> {
-        // Once every healthy worker has failed this request, retry them all.
-        // Soft avoidance is not a retry failure: if it emptied the healthy
+        // Once every admitting worker has failed this request, retry them all.
+        // A half-open worker whose probe is in flight takes no new pick.
+        // Soft avoidance is not a retry failure: if it emptied the admitting
         // set, rank again with only the retry list so a failed worker stays
         // closed and the pin can still be chosen.
-        let healthy = get_healthy_worker_indices(available);
-        let every_healthy_failed = healthy
+        let admitting = get_admitting_worker_indices(available);
+        let every_admitting_failed = admitting
             .iter()
             .all(|&idx| retry.iter().any(|item| item == available[idx].url()));
         // Cache-aware and load ranking never read legacy text. Soft avoidance
@@ -191,7 +207,7 @@ impl RegularRequest<'_> {
         let mut rank = |skip: &[String]| {
             let allowed = |url: &str| !skip.iter().any(|item| item == url);
             if let Some(counts) = counts.filter(|_| self.policy.ranks_by_load()) {
-                let loads: Vec<_> = healthy
+                let loads: Vec<_> = admitting
                     .iter()
                     .copied()
                     .filter(|&idx| allowed(available[idx].url()))
@@ -236,7 +252,7 @@ impl RegularRequest<'_> {
             let chosen = pick(&subset)?;
             candidates.get(chosen).copied()
         };
-        if every_healthy_failed {
+        if every_admitting_failed {
             return rank(&[]);
         }
         rank(skip).or_else(|| (skip != retry).then(|| rank(retry)).flatten())

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use crate::core::Worker;
-use crate::policies::{get_healthy_worker_indices, LoadBalancingPolicy, PreparedCacheSelection};
+use crate::policies::{get_admitting_worker_indices, LoadBalancingPolicy, PreparedCacheSelection};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityOutcome {
@@ -729,15 +729,17 @@ impl Drop for SessionHold {
 
 /// Same fair share as kv_aware decode: `ceil((sum(load) + 1) / n)`.
 /// The pin stays only while its load is strictly below that share.
-/// `n` and the sum cover healthy workers this request can still use.
+/// `n` and the sum cover the pin and the workers this request could move to.
 fn sampled_load(workers: &[Arc<dyn Worker>], index: usize, loads: Option<&[usize]>) -> usize {
     loads
         .and_then(|loads| loads.get(index).copied())
         .unwrap_or_else(|| workers[index].load())
 }
 
-fn eligible_for_share(worker: &dyn Worker, excluded: &[String]) -> bool {
-    worker.is_healthy() && worker.is_available() && !excluded.iter().any(|url| url == worker.url())
+/// A worker this request could move to. A half-open worker whose probe is in
+/// flight would refuse it, so it is not one.
+fn can_move_to(worker: &dyn Worker, excluded: &[String]) -> bool {
+    worker.can_accept_new_request() && !excluded.iter().any(|url| url == worker.url())
 }
 
 fn holds_under_fair_share(
@@ -747,10 +749,12 @@ fn holds_under_fair_share(
     excluded: &[String],
 ) -> bool {
     let eligible: Vec<usize> = (0..workers.len())
-        .filter(|&index| eligible_for_share(workers[index].as_ref(), excluded))
+        // The caller sent a pin on the retry list elsewhere. Like a
+        // hard pin, this one is kept while its own probe is in flight.
+        .filter(|&index| index == pinned || can_move_to(workers[index].as_ref(), excluded))
         .collect();
     let width = eligible.len() as u128;
-    if width == 0 || !eligible.contains(&pinned) {
+    if !workers[pinned].is_available() {
         return false;
     }
     let sum = eligible
@@ -761,34 +765,36 @@ fn holds_under_fair_share(
     (sampled_load(workers, pinned, loads) as u128) < fair_share
 }
 
-/// A healthy worker outside the pin and outside the retry list. An unhealthy
-/// worker is not a place to move, so it does not make soft mode leave the pin.
+/// A worker outside the pin that this request could move to. One that would
+/// refuse it does not make soft mode leave the pin.
 fn has_alternative(workers: &[Arc<dyn Worker>], pinned: usize, excluded: &[String]) -> bool {
-    get_healthy_worker_indices(workers)
-        .into_iter()
-        .any(|index| index != pinned && !excluded.iter().any(|item| item == workers[index].url()))
+    (0..workers.len())
+        .any(|index| index != pinned && can_move_to(workers[index].as_ref(), excluded))
 }
 
-/// Same rule as `kv_aware`: once every healthy worker has failed this request,
-/// retry them all instead of returning no worker.
+/// Once every worker that can take a request now has failed this one, retry
+/// them all instead of returning no worker. A half-open worker whose probe is
+/// in flight does not count: it would refuse the retry.
 fn retry_exclusions<'a>(workers: &[Arc<dyn Worker>], excluded: &'a [String]) -> &'a [String] {
-    let every_healthy_failed = get_healthy_worker_indices(workers)
+    let every_admitting_failed = get_admitting_worker_indices(workers)
         .iter()
         .all(|&idx| excluded.iter().any(|url| url == workers[idx].url()));
-    if every_healthy_failed {
+    if every_admitting_failed {
         &[]
     } else {
         excluded
     }
 }
 
+/// Skips a half-open worker whose probe is in flight, so that a new session
+/// is not pinned to a worker that refuses it.
 fn pick_by_session_counts(
     policy: &dyn LoadBalancingPolicy,
     request: &PinRequest<'_>,
     excluded: &[String],
     counts: &SessionCounts,
 ) -> Option<usize> {
-    let loads: Vec<(usize, usize)> = get_healthy_worker_indices(request.candidates)
+    let loads: Vec<(usize, usize)> = get_admitting_worker_indices(request.candidates)
         .into_iter()
         .filter(|&idx| {
             !excluded
@@ -1158,7 +1164,9 @@ mod tests {
             Arc::new(pinned),
             Arc::new(DropAfterAvailable::new(
                 BasicWorker::new("http://w1:8000".into(), WorkerType::Regular),
-                2,
+                // Asked by: the fair share, the alternative check and the
+                // retry exclusions. Gone when the pick ranks.
+                3,
             )),
         ];
         let round_robin = crate::policies::RoundRobinPolicy::new();
@@ -1216,7 +1224,8 @@ mod tests {
         fn set_healthy(&self, healthy: bool) {
             self.inner.set_healthy(healthy)
         }
-        fn is_available(&self) -> bool {
+        // The pick asks whether a worker can take a request now.
+        fn can_accept_new_request(&self) -> bool {
             self.remaining
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
                     Some(n.saturating_sub(1))
@@ -1577,6 +1586,184 @@ mod tests {
             .route(Some("task-1"), &workers, &[], false, |_| panic!("moved"))
             .unwrap();
         assert_eq!((again, outcome), (0, AffinityOutcome::StickyHit));
+    }
+
+    #[test]
+    fn new_session_does_not_pin_a_worker_whose_probe_is_in_flight() {
+        use crate::core::CircuitBreakerConfig;
+        let affinity = SessionAffinity::hard(7200);
+        let probing: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://w0:8000".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: std::time::Duration::ZERO,
+                    ..Default::default()
+                }),
+        );
+        let workers = vec![probing.clone(), pool(&["http://w1:8000"]).remove(0)];
+        let policy = crate::policies::LeastLoadPolicy::new();
+        let select = |key: &str, excluded: &[String]| {
+            affinity.select(
+                &policy,
+                PinRequest {
+                    key: Some(key),
+                    registered: &workers,
+                    candidates: &workers,
+                    excluded,
+                    stage: "regular",
+                    hold: None,
+                },
+                |_| panic!("least_load places a new session by pin counts"),
+                |_| None,
+            )
+        };
+        // w1 holds one session, so the pin counts alone would choose w0.
+        affinity
+            .route(Some("old"), &workers, &[], false, |_| Some(1))
+            .unwrap();
+        probing.circuit_breaker().record_failure();
+        let probe = probing.circuit_breaker().try_admit().expect("probe");
+        assert!(probing.is_available() && !probing.can_accept_new_request());
+
+        assert_eq!(select("new", &[]), Some((1, AffinityOutcome::Bind)));
+        // w0 cannot take the retry, so w1 is tried again.
+        let failed = ["http://w1:8000".to_string()];
+        assert_eq!(select("retry", &failed).map(|(idx, _)| idx), Some(1));
+
+        // Once the probe ends, the pin counts decide again.
+        drop(probe);
+        assert_eq!(select("later", &[]), Some((0, AffinityOutcome::Bind)));
+    }
+
+    /// Workers with these loads. The one at `probing` has its half-open probe
+    /// in flight.
+    fn with_probe(loads: &[usize], probing: usize) -> (Vec<Arc<dyn Worker>>, impl Sized) {
+        let workers: Vec<Arc<dyn Worker>> = loads
+            .iter()
+            .enumerate()
+            .map(|(index, &load)| {
+                let worker = BasicWorker::new(format!("http://w{index}:8000"), WorkerType::Regular)
+                    .with_circuit_breaker_config(crate::core::CircuitBreakerConfig {
+                        failure_threshold: 1,
+                        timeout_duration: std::time::Duration::ZERO,
+                        ..Default::default()
+                    });
+                for _ in 0..load {
+                    worker.increment_load();
+                }
+                Arc::new(worker) as Arc<dyn Worker>
+            })
+            .collect();
+        let breaker = workers[probing].circuit_breaker();
+        breaker.record_failure();
+        let probe = breaker.try_admit().expect("probe");
+        assert!(workers[probing].is_available() && !workers[probing].can_accept_new_request());
+        (workers, probe)
+    }
+
+    fn soft_repeat(
+        workers: &[Arc<dyn Worker>],
+        pinned: usize,
+        repick: impl FnOnce(&[String]) -> Option<usize>,
+    ) -> Option<(usize, AffinityOutcome)> {
+        let affinity = SessionAffinity::soft(7200);
+        let policy = crate::policies::RoundRobinPolicy::new();
+        affinity.select(
+            &policy,
+            pin_request("chat", workers, &[]),
+            |_| Some(pinned),
+            |_| None,
+        )?;
+        affinity.select(&policy, pin_request("chat", workers, &[]), repick, |_| None)
+    }
+
+    #[test]
+    fn soft_fair_share_ignores_a_worker_whose_probe_is_in_flight() {
+        // Counting the probing worker gives ceil(8 / 3) = 3 and moves the
+        // session to an equally busy worker. Without it the share is 4.
+        let (workers, probe) = with_probe(&[3, 3, 1], 2);
+        assert_eq!(
+            soft_repeat(&workers, 0, |_| panic!("moved for a worker that refuses")),
+            Some((0, AffinityOutcome::StickyHit))
+        );
+        // Once the probe ends, that worker counts again.
+        drop(probe);
+        assert_eq!(
+            soft_repeat(&workers, 0, |_| Some(2)),
+            Some((2, AffinityOutcome::Rebind))
+        );
+    }
+
+    #[test]
+    fn soft_pin_stays_while_its_own_probe_is_in_flight() {
+        // Under the share it is kept, like a hard pin. Over it, it moves.
+        let (workers, _probe) = with_probe(&[1, 5], 0);
+        assert_eq!(
+            soft_repeat(&workers, 0, |_| panic!("moved")),
+            Some((0, AffinityOutcome::StickyHit))
+        );
+        // With no other worker to compare with, it stays as well.
+        let (workers, _probe) = with_probe(&[1, 0], 0);
+        workers[1].set_healthy(false);
+        assert_eq!(
+            soft_repeat(&workers, 0, |_| panic!("moved")),
+            Some((0, AffinityOutcome::StickyHit))
+        );
+        let (workers, _probe) = with_probe(&[5, 0], 0);
+        assert_eq!(
+            soft_repeat(&workers, 0, |_| Some(1)),
+            Some((1, AffinityOutcome::Rebind))
+        );
+    }
+
+    #[test]
+    fn half_open_probe_in_flight_keeps_the_pin() {
+        use crate::core::{CircuitBreakerConfig, CircuitState};
+        let affinity = SessionAffinity::hard(7200);
+        let probing: Arc<dyn Worker> = Arc::new(
+            BasicWorker::new("http://w0:8000".to_string(), WorkerType::Regular)
+                .with_circuit_breaker_config(CircuitBreakerConfig {
+                    failure_threshold: 1,
+                    timeout_duration: std::time::Duration::ZERO,
+                    ..Default::default()
+                }),
+        );
+        let workers = vec![probing.clone(), pool(&["http://w1:8000"]).remove(0)];
+        affinity
+            .route(Some("task-1"), &workers, &[], false, |_| Some(0))
+            .unwrap();
+
+        // The pinned worker fails, goes half-open, and its one probe is in flight.
+        probing.circuit_breaker().record_failure();
+        let probe = probing.circuit_breaker().try_admit().expect("probe");
+        assert_eq!(probing.circuit_breaker().state(), CircuitState::HalfOpen);
+        assert!(probing.is_available());
+        assert!(!probing.can_accept_new_request());
+
+        // The pin is kept: the request still targets the probing worker (the
+        // router then refuses it with a retryable 503) ...
+        let (idx, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], false, |_| panic!("moved"))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
+        // ... the retry excludes it and bypasses without rewriting the pin ...
+        let (idx, outcome) = affinity
+            .route(
+                Some("task-1"),
+                &workers,
+                &["http://w0:8000".to_string()],
+                false,
+                |_| Some(1),
+            )
+            .unwrap();
+        assert_eq!((idx, outcome), (1, AffinityOutcome::RetryBypass));
+        // ... and once the probe ends, the session is back on its worker.
+        drop(probe);
+        assert!(probing.can_accept_new_request());
+        let (idx, outcome) = affinity
+            .route(Some("task-1"), &workers, &[], false, |_| panic!("moved"))
+            .unwrap();
+        assert_eq!((idx, outcome), (0, AffinityOutcome::StickyHit));
     }
 
     #[test]

@@ -4,6 +4,7 @@
 //! Channel cache is per connect URI.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -205,6 +206,15 @@ impl Drop for EngineAbortGuard {
 #[derive(Clone, Copy)]
 pub(crate) struct ChatCapabilityMismatch;
 
+/// The router refused the request itself, so the response says nothing about
+/// the worker it was meant for.
+#[derive(Clone, Copy)]
+pub(crate) struct WorkerNotCalled;
+
+pub(crate) fn refuse_before_call(status: StatusCode, reason: impl Into<String>) -> Response {
+    (status, axum::Extension(WorkerNotCalled), reason.into()).into_response()
+}
+
 async fn send_engine_abort(
     channel: &Channel,
     authorization: Option<AsciiMetadataValue>,
@@ -226,11 +236,17 @@ async fn send_engine_abort(
     }
 }
 
+/// When the worker last produced output, set also for output that is not sent to
+/// the client, such as reasoning the request asked to leave out.
+pub(crate) type LastOutput = Arc<parking_lot::Mutex<Option<tokio::time::Instant>>>;
+
 #[derive(Clone)]
 pub struct GrpcStreamTask {
     handle: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     output_frame: Option<OutputFrameConsumer>,
     failed: Option<watch::Receiver<bool>>,
+    client_ended: Arc<AtomicBool>,
+    last_output: LastOutput,
 }
 
 impl GrpcStreamTask {
@@ -241,6 +257,8 @@ impl GrpcStreamTask {
             handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             output_frame: None,
             failed: None,
+            client_ended: Arc::default(),
+            last_output: LastOutput::default(),
         }
     }
 
@@ -252,11 +270,23 @@ impl GrpcStreamTask {
             handle: Arc::new(std::sync::Mutex::new(Some(handle))),
             output_frame: Some(output_frame),
             failed: None,
+            client_ended: Arc::default(),
+            last_output: LastOutput::default(),
         }
     }
 
-    fn with_failure(mut self, failed: watch::Receiver<bool>) -> Self {
+    pub(crate) fn with_failure(mut self, failed: watch::Receiver<bool>) -> Self {
         self.failed = Some(failed);
+        self
+    }
+
+    pub(crate) fn with_client_ended(mut self, client_ended: Arc<AtomicBool>) -> Self {
+        self.client_ended = client_ended;
+        self
+    }
+
+    pub(crate) fn with_last_output(mut self, last_output: LastOutput) -> Self {
+        self.last_output = last_output;
         self
     }
 
@@ -281,6 +311,24 @@ impl GrpcStreamTask {
                 None => false,
             }
         }
+    }
+
+    /// Whether the stream failed. The producer sets this before it queues the
+    /// frame that reports the failure.
+    pub(crate) fn has_failed(&self) -> bool {
+        self.failed.as_ref().is_some_and(|failed| *failed.borrow())
+    }
+
+    /// Whether the stream ended because the client stopped reading or left,
+    /// which says nothing about the worker. Set before the body ends, and
+    /// before [`Self::has_failed`] where that is set too.
+    pub(crate) fn client_ended(&self) -> bool {
+        self.client_ended.load(Ordering::Acquire)
+    }
+
+    /// See [`LastOutput`]. `None` if the producer does not report it.
+    pub(crate) fn last_output(&self) -> Option<tokio::time::Instant> {
+        *self.last_output.lock()
     }
 
     pub fn take(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -771,17 +819,17 @@ impl GrpcEngineBackend {
                 .unwrap_or_else(|| request_id.clone()),
         ) {
             Ok(proto) => proto,
-            Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+            Err(error) => return refuse_before_call(StatusCode::BAD_REQUEST, error),
         };
         proto.engine_reasoning_gate = handle.engine_reasoning_gate.as_deref().cloned();
         if let Some(media) = prepared.media() {
             if let Err(error) = media.apply(&mut proto) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+                return refuse_before_call(StatusCode::INTERNAL_SERVER_ERROR, error);
             }
         }
         if let Some(params) = &handoff.kv_transfer_params {
             if let Err(error) = set_kv_transfer_params(&mut proto, params) {
-                return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+                return refuse_before_call(StatusCode::INTERNAL_SERVER_ERROR, error);
             }
         }
 
@@ -793,11 +841,10 @@ impl GrpcEngineBackend {
         {
             Ok(processor) => processor,
             Err(error) => {
-                return (
+                return refuse_before_call(
                     StatusCode::BAD_REQUEST,
                     format!("chat output parser: {error}"),
                 )
-                    .into_response()
             }
         };
         let t_connect = Instant::now();
@@ -909,6 +956,7 @@ impl GrpcEngineBackend {
             fail_on_abort: abort_request_id.is_some(),
             abort,
             observer,
+            last_output: LastOutput::default(),
         };
         if let Some(processor) = output_processor {
             let stall_timeout = request.stream.then_some(self.sse_stall_timeout);
@@ -974,6 +1022,7 @@ struct ChatReply {
     fail_on_abort: bool,
     abort: EngineAbortGuard,
     observer: Option<std::sync::Arc<EngineOutcomeObserver>>,
+    last_output: LastOutput,
 }
 
 fn fill_engine_ms(stages: &mut serde_json::Value) {
@@ -1076,11 +1125,16 @@ where
         fail_on_abort: _,
         abort,
         observer,
+        last_output: _,
     } = reply;
     let header_stages = stages.clone();
     let stages_on = crate::backend::stages_enabled();
     let (mut sender, body, output_frame) = grpc_sse_channel(request_timeout);
+    // Set before the frame that reports the failure is queued, so a reader of
+    // that frame already sees it.
     let (failed_tx, failed_rx) = watch::channel(false);
+    let client_ended = Arc::new(AtomicBool::new(false));
+    let producer_client_ended = client_ended.clone();
     let producer = tokio::spawn(async move {
         let finished = async {
             let mut detok = tok
@@ -1130,6 +1184,7 @@ where
                                     if let Some(observer) = &observer {
                                         observer.record_error();
                                     }
+                                    failed_tx.send_replace(true);
                                     publish_terminal(
                                         &sender.terminal,
                                         format!(
@@ -1140,6 +1195,9 @@ where
                                     return false;
                                 }
                             };
+                        if finish.as_deref() == Some("abort") {
+                            failed_tx.send_replace(true);
+                        }
                         let generated_output = has_generated_output(&msg, &text);
                         if !first_token_logged && !text.is_empty() {
                             stages["first_token_ms"] =
@@ -1239,6 +1297,7 @@ where
                         if let Some(observer) = &observer {
                             observer.record_error();
                         }
+                        failed_tx.send_replace(true);
                         publish_terminal(
                             &sender.terminal,
                             format!(
@@ -1253,6 +1312,7 @@ where
             if let Some(observer) = &observer {
                 observer.record_error();
             }
+            failed_tx.send_replace(true);
             publish_terminal(
                 &sender.terminal,
                 "data: {\"error\":\"gRPC stream closed before finish_info\"}\n\n".to_string(),
@@ -1263,6 +1323,10 @@ where
         if finished {
             abort.disarm();
         } else {
+            // A worker failure is already set at this point.
+            if !*failed_tx.borrow() {
+                producer_client_ended.store(true, Ordering::Release);
+            }
             failed_tx.send_replace(true);
         }
     });
@@ -1278,9 +1342,11 @@ where
     let mut response = builder
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    response
-        .extensions_mut()
-        .insert(GrpcStreamTask::with_output_frame(producer, output_frame).with_failure(failed_rx));
+    response.extensions_mut().insert(
+        GrpcStreamTask::with_output_frame(producer, output_frame)
+            .with_failure(failed_rx)
+            .with_client_ended(client_ended),
+    );
     response
 }
 
@@ -1351,6 +1417,7 @@ async fn collect_openai(
         fail_on_abort,
         abort,
         observer,
+        last_output: _,
     } = reply;
     let mut detok = tok
         .as_ref()
@@ -1853,6 +1920,7 @@ mod tests {
                 fail_on_abort: false,
                 abort: EngineAbortGuard::default(),
                 observer: None,
+                last_output: LastOutput::default(),
             };
             // The producer has not run yet on this single-threaded runtime.
             let (parts, body) = stream_openai(stream, None, reply, 1).await.into_parts();
@@ -1972,6 +2040,7 @@ mod tests {
             fail_on_abort: false,
             abort: EngineAbortGuard::default(),
             observer: None,
+            last_output: LastOutput::default(),
         }
     }
 
@@ -2056,6 +2125,41 @@ mod tests {
         );
         assert!(!text.contains("[DONE]"), "{text}");
         assert!(pulled.load(Ordering::Relaxed) > GRPC_SSE_QUEUE_CHUNKS);
+    }
+
+    /// A client that stops reading ends the stream, unless the worker had
+    /// already failed: a stall after an abort does not hide the abort.
+    #[tokio::test]
+    async fn a_client_stall_is_told_apart_from_a_worker_failure() {
+        for (case, frames, client_ended) in [
+            ("stall", GRPC_SSE_QUEUE_CHUNKS + 2, true),
+            ("upstream timeout", GRPC_SSE_QUEUE_CHUNKS, false),
+            ("abort, then stall", GRPC_SSE_QUEUE_CHUNKS + 1, false),
+        ] {
+            let aborts = case.starts_with("abort");
+            let stream = futures_util::stream::iter((0..frames).map(move |index| {
+                let last = aborts && index + 1 == frames;
+                let mut frame = token_frame(index, last);
+                if let Some(info) = frame.outputs.as_mut().unwrap().finish_info.as_mut() {
+                    info.finish_reason =
+                        crate::backend::pb::finish_info::FinishReason::Aborted as i32;
+                }
+                Ok(frame)
+            }))
+            .chain(futures_util::stream::pending());
+            let response = stream_ready(stream, Duration::from_millis(200)).await;
+            let task = response.extensions().get::<GrpcStreamTask>().cloned();
+            let task = task.expect("stream task");
+            let mut body = response.into_body().into_data_stream();
+            body.next().await.expect("handoff").expect("chunk");
+            let producer = task.take().expect("producer");
+            tokio::time::timeout(Duration::from_secs(10), producer)
+                .await
+                .expect("the stream ends while the body stays unread")
+                .unwrap();
+            assert!(task.has_failed(), "{case}");
+            assert_eq!(task.client_ended(), client_ended, "{case}");
+        }
     }
 
     /// Finish is already queued. Only `[DONE]` is waiting on a full queue.

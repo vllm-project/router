@@ -317,7 +317,7 @@ Multiple router replicas need ingress stickiness to preserve affinity.
 
 ## Session pin
 
-`--session-affinity hard` keeps a returning session on the worker that first served it. `--session-affinity soft` keeps that pin while its load is below `ceil((sum(load)+1)/n)` and otherwise places again with `--policy`. The sum and `n` cover the healthy workers this request can still use. The default is `off`, which leaves every request to `--policy`.
+`--session-affinity hard` keeps a returning session on the worker that first served it. `--session-affinity soft` keeps that pin while its load is below `ceil((sum(load)+1)/n)` and otherwise places again with `--policy`. The sum and `n` cover the healthy workers this request can still use. A worker whose half-open probe is in flight is left out, unless it is the pinned one. The default is `off`, which leaves every request to `--policy`.
 
 ```bash
 vllm-router --policy round_robin --session-affinity hard \

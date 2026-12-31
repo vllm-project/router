@@ -223,10 +223,20 @@ vllm-router \
 **Circuit Breaker State Machine:**
 - `Closed` → `Open` after N consecutive failures (failure-threshold)
 - `Open` → `HalfOpen` after timeout (timeout-duration-secs)
-- `HalfOpen` → `Closed` after M consecutive successes (success-threshold)
+- `HalfOpen` admits one probe request at a time. While it is in flight:
+  - New requests go to other workers, including those the hash policies (`consistent_hash`, `rendezvous_hash`) would send here. If no other worker can take the request, it gets a retryable 503, counted as `circuit_probe_in_flight` in the request error metric.
+  - Requests bound to this worker (session pins, KV-aware bindings, sticky sessions) keep their binding and get the same 503. With retries enabled, the typed request path retries on another worker without moving the binding. A soft session pin at or above its fair share is placed again instead.
+  - Requests placed by agent-aware program scheduling stay on their scheduled worker and get the 503. A new KV-aware program is not bound to this worker: if no other worker has room for it, it gets the 503 unbound.
+- `HalfOpen` → `Closed` after M consecutive successes (success-threshold); a failure returns it to `Open`. Only the probe counts, not older requests that finish while the circuit is half-open. A probe counts when its response body ends. If the client disconnects first, the next request becomes the probe
+- A streaming probe has a time limit, `--cb-timeout-duration-secs`, counted from its response headers:
+  - It succeeds on the first output that arrives once it has streamed for that long, and fails after that long with no output. It also fails if no response headers arrive within the limit. The client's request goes on either way.
+  - Keep the limit above the longest time to first output. If every probe takes longer than that, the circuit reopens each time and the worker stays out. gRPC prefill progress does not count as output.
+  - If the client stops reading, the next request can become the probe after twice the limit.
+  - A healthy worker that streams answers longer than the limit is back after about success-threshold × `--cb-timeout-duration-secs`.
+  - A non-streaming probe is limited only by `--request-timeout-secs`, except that the time limit also covers the response body of requests the router forwards unparsed (the transparent path). With `--epd-config`, the encoder call of a probe, streaming or not, is limited only by `--request-timeout-secs` too, where it runs after the worker is chosen (HTTP workers, and gRPC with Mooncake).
 
 On the regular HTTP router, a 2xx response counts once its body ends: a worker
-that breaks a stream partway counts as a failure, a client that disconnects does not.
+that breaks a stream partway counts as a failure, a client that disconnects does not. Half-open probes follow the rules above.
 
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 

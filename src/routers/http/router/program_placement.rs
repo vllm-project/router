@@ -21,10 +21,13 @@ impl SessionRankScorer for ProgramPlacement<'_> {
         candidates: &[ProgramBindingCandidate],
     ) -> Result<Option<Recommendation>, ScheduleError> {
         let registry_model = self.model_pool.registry_model();
-        let workers: Vec<_> = candidates
+        let mut workers: Vec<_> = candidates
             .iter()
             .filter_map(|rank| self.router.program_worker(&rank.target_id, registry_model))
             .collect();
+        // A worker whose half-open probe is in flight would refuse a new
+        // Program, so do not bind one there: the binding outlives the probe.
+        workers.retain(|worker| worker.can_accept_new_request());
         if workers.is_empty() {
             return Err(ScheduleError::NoTargets);
         }

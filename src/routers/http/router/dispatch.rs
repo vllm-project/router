@@ -3,13 +3,14 @@
 use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
     runtime::{
-        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, OutcomeStream,
-        WorkerAttempt,
+        dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame,
+        settle_probe_at_grpc_stream_end, OutcomeStream, WorkerAttempt,
     },
     sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
 use crate::backend::stream_output::output_frame_tracking;
 use crate::core::worker_canary::UserTraffic;
+use crate::core::CircuitAdmission;
 use crate::kv_index::observation::UnavailableReason;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
@@ -68,11 +69,10 @@ impl Router {
             // endpoints. Treat all other routes as client errors so they do not
             // count against healthy workers in circuit-breaker accounting.
             if !matches!(route, "/v1/chat/completions" | "/v1/completions") {
-                return (
+                return crate::backend::grpc::refuse_before_call(
                     StatusCode::BAD_REQUEST,
                     format!("gRPC backend currently supports /v1/chat/completions and /v1/completions, not {route}"),
-                )
-                    .into_response();
+                );
             }
             let Some(prepared) = prepared else {
                 return (
@@ -130,16 +130,19 @@ impl Router {
             let engine_observer = program_completion
                 .as_ref()
                 .map(|completion| completion.engine_observer());
-            let mut response = self
-                .frontend
-                .dispatch_with_callbacks(
-                    worker_url,
-                    prepared,
-                    on_first_output,
-                    on_progress,
-                    engine_observer,
-                )
-                .await;
+            let request = self.frontend.dispatch_with_callbacks(
+                worker_url,
+                prepared,
+                on_first_output,
+                on_progress,
+                engine_observer,
+            );
+            let mut response = if is_stream {
+                let response = self.await_stream_start(outcome, request).await;
+                settle_probe_at_grpc_stream_end(response, outcome)
+            } else {
+                request.await
+            };
             if let Some(completion) = program_completion {
                 // Settlement follows the true terminal state, including usage
                 // and cancellation, instead of the response header.
@@ -258,7 +261,7 @@ impl Router {
         let stages_on = crate::backend::stages_enabled();
 
         let t_send = Instant::now();
-        let res = match otel_http::send_client_request(
+        let request = otel_http::send_client_request(
             request_builder,
             headers,
             ClientRequestOptions {
@@ -267,9 +270,13 @@ impl Router {
                 route: Some(route),
                 request_phase: Some("inference"),
             },
-        )
-        .await
-        {
+        );
+        let sent = if is_stream {
+            self.await_stream_start(outcome, request).await
+        } else {
+            request.await
+        };
+        let res = match sent {
             Ok(res) => res,
             Err(e) => {
                 if let Some(attempt) = &kv_attempt {
@@ -578,6 +585,7 @@ impl Router {
         &self,
         dispatch: TransparentDispatch<'_>,
         attempt: WorkerAttempt,
+        admission: CircuitAdmission,
         program_completion: Option<ProgramCompletion>,
     ) -> Response {
         let TransparentDispatch {
@@ -665,9 +673,9 @@ impl Router {
 
         // Send request
         let traffic = UserTraffic::begin(worker.as_ref());
-        let outcome = self.worker_outcome(worker.clone());
+        let mut outcome = Some(self.worker_outcome(worker.clone(), admission));
         let mut streaming_producer = None;
-        let response = match otel_http::send_client_request(
+        let request = otel_http::send_client_request(
             request_builder,
             headers,
             ClientRequestOptions {
@@ -677,9 +685,13 @@ impl Router {
                 request_phase: Some("inference"),
             },
         )
-        .instrument(dispatch_span(decision_trace.as_ref()))
-        .await
-        {
+        .instrument(dispatch_span(decision_trace.as_ref()));
+        let sent = if is_stream {
+            self.await_stream_start(&mut outcome, request).await
+        } else {
+            request.await
+        };
+        let response = match sent {
             Ok(response) => {
                 let status = response.status();
                 let kv_attempt = load.response_observation(
@@ -699,7 +711,9 @@ impl Router {
                     if let Some(completion) = &program_completion {
                         completion.finish(false);
                     }
-                    outcome.record(false);
+                    if let Some(outcome) = outcome.take() {
+                        outcome.record(false);
+                    }
                     RouterMetrics::record_request_error(path, "backend_error");
                     return (
                         StatusCode::BAD_GATEWAY,
@@ -710,9 +724,12 @@ impl Router {
                 // OutcomeStream settles 2xx when the body ends. Conditional
                 // requests can return 304 without a worker failure.
                 let outcome = if status.is_success() {
-                    Some(outcome)
+                    outcome.take()
                 } else {
-                    outcome.record(status == StatusCode::NOT_MODIFIED || status.is_client_error());
+                    if let Some(outcome) = outcome.take() {
+                        outcome
+                            .record(status == StatusCode::NOT_MODIFIED || status.is_client_error());
+                    }
                     None
                 };
                 if status.is_success() {
@@ -875,7 +892,9 @@ impl Router {
                     completion.finish(false);
                 }
                 // Transport failure: the worker never produced a response.
-                outcome.record(false);
+                if let Some(outcome) = outcome {
+                    outcome.record(false);
+                }
                 (
                     StatusCode::BAD_GATEWAY,
                     format!("Backend request failed: {error}"),

@@ -1861,6 +1861,18 @@ impl Router {
                             .insert(ScheduleError::QueueTimeout);
                         return response;
                     }
+                    // A new Program is not bound to a worker whose half-open
+                    // probe is in flight.
+                    Err(ScheduleError::NoTargets)
+                        if kv_program
+                            && self
+                                .available_workers(expected_model)
+                                .iter()
+                                .any(|worker| !worker.can_accept_new_request()) =>
+                    {
+                        RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+                        return Self::circuit_probe_in_flight_response();
+                    }
                     Err(error) => return Self::schedule_error_response(error),
                 };
                 let forced_worker_url = program_completion
@@ -1885,6 +1897,17 @@ impl Router {
                     .await;
                 let (selection, tool_chat_prefix) = match selected_worker {
                     Some(selection) => selection,
+                    // A program stays on its scheduled worker, as when that
+                    // worker's circuit is open: while its half-open probe is
+                    // in flight, placement refuses before reserving anything.
+                    None if self.refused_only_by_probe(
+                        &self.available_workers(model_id),
+                        forced_worker_url,
+                    ) =>
+                    {
+                        RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+                        return Self::circuit_probe_in_flight_response();
+                    }
                     None if forced_worker_url.is_some() => {
                         return Self::program_target_unavailable_response(route)
                     }
@@ -1910,6 +1933,20 @@ impl Router {
                     pin.as_ref()
                         .is_some_and(|pin| pin.needs_request_load(policy.name())),
                 );
+                // A half-open worker admits one probe at a time. Another request
+                // may have taken the slot since selection; this attempt then
+                // gets a retryable 503, and the retry skips the worker. The
+                // admission is held until the outcome is recorded (for a
+                // 2xx, when its body ends), and freed on any early return
+                // or cancellation.
+                let (admission, load) = match self.admit_dispatch(&worker, route, load) {
+                    Ok(admitted) => admitted,
+                    Err(refusal) => {
+                        // Let a retry pick another worker.
+                        failed_workers.lock().push(worker.url().to_string());
+                        return *refusal;
+                    }
+                };
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
                         observation,
@@ -1919,7 +1956,7 @@ impl Router {
                     )
                 });
                 let mut outcome = Some(
-                    self.worker_outcome(worker.clone())
+                    self.worker_outcome(worker.clone(), admission)
                         .with_tool_chat_prefix(tool_chat_prefix),
                 );
                 let response = self
@@ -1950,15 +1987,21 @@ impl Router {
                     .get::<super::epd::EncoderStageFailure>()
                     .is_some()
                 {
+                    // The PD worker was never tried: dropping the admission
+                    // frees a half-open probe slot without an outcome.
                     return response;
                 }
                 // A capability mismatch only rules this worker out for the
-                // current request. Keep its existing circuit-breaker state.
+                // current request, and a request the router refused itself never
+                // reached it. Keep its existing circuit-breaker state.
                 if let Some(outcome) = outcome.filter(|_| {
-                    response
-                        .extensions()
+                    let extensions = response.extensions();
+                    extensions
                         .get::<crate::backend::grpc::ChatCapabilityMismatch>()
                         .is_none()
+                        && extensions
+                            .get::<crate::backend::grpc::WorkerNotCalled>()
+                            .is_none()
                 }) {
                     outcome.record_status(status);
                 }
@@ -3028,6 +3071,13 @@ impl RouterTrait for Router {
             if let Some(completion) = &program_completion {
                 completion.finish(false);
             }
+            let program_target = program_completion
+                .as_ref()
+                .map(|completion| completion.dispatch().target_id.as_str());
+            if self.refused_only_by_probe(&workers, program_target) {
+                RouterMetrics::record_request_error(path, "circuit_probe_in_flight");
+                return Self::circuit_probe_in_flight_response();
+            }
             RouterMetrics::record_request_error(path, "no_available_workers");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -3035,13 +3085,30 @@ impl RouterTrait for Router {
             )
                 .into_response();
         };
-        let attempt = WorkerAttempt::start(
+        let WorkerAttempt {
+            worker,
+            load,
+            decision_trace,
+            history,
+        } = WorkerAttempt::start(
             selection,
             policy.as_ref(),
             program_completion.is_some(),
             pin.as_ref()
                 .is_some_and(|pin| pin.needs_request_load(policy.name())),
         );
+        // A half-open worker admits one probe at a time. The admission is
+        // freed when the outcome is recorded (for a 2xx, when its body ends),
+        // or on any early return or cancellation.
+        let (admission, load) = match self.admit_dispatch(&worker, path, load) {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                if let Some(completion) = &program_completion {
+                    completion.finish(false);
+                }
+                return *refusal;
+            }
+        };
         self.send_transparent_request(
             dispatch::TransparentDispatch {
                 headers,
@@ -3051,7 +3118,13 @@ impl RouterTrait for Router {
                 is_stream,
                 start,
             },
-            attempt,
+            WorkerAttempt {
+                worker,
+                load,
+                decision_trace,
+                history,
+            },
+            admission,
             program_completion,
         )
         .await

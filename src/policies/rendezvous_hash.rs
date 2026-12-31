@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use tracing::info;
 
-use super::get_healthy_worker_indices;
+use super::get_admitting_worker_indices;
 use super::LoadBalancingPolicy;
 use super::RequestHeaders;
 use crate::core::Worker;
@@ -44,7 +44,7 @@ impl LoadBalancingPolicy for RendezvousHashPolicy {
         request_text: Option<&str>,
         headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
-        let healthy_indices = get_healthy_worker_indices(workers);
+        let healthy_indices = get_admitting_worker_indices(workers);
 
         if healthy_indices.is_empty() {
             return None;

@@ -13,6 +13,7 @@
 
 mod common;
 
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,7 @@ use common::create_test_context;
 use common::mock_vllm_rs::{AuthorizationCheck, HoldGate, MockVllmRs, MockVllmRsServer};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use vllm_router_rs::config::{PolicyConfig, RouterConfig, RoutingMode};
+use vllm_router_rs::config::{CircuitBreakerConfig, PolicyConfig, RouterConfig, RoutingMode};
 use vllm_router_rs::policies::{KvAwarePolicy, LoadSample};
 use vllm_router_rs::protocols::spec::CompletionRequest;
 use vllm_router_rs::routers::http::router::Router;
@@ -1049,4 +1050,130 @@ async fn wrong_api_key_fails_the_grpc_startup_health_check() {
             .contains("authentication credentials"),
         "the rejection should surface in the startup error: {error}"
     );
+}
+
+/// A gRPC stream that fails after its 200 sends the error as an SSE frame. As
+/// the half-open probe it must reopen the circuit; a clean one closes it.
+#[tokio::test]
+async fn half_open_grpc_stream_is_judged_when_it_ends() {
+    let servers = workers(1, Duration::ZERO).await;
+    let state = &servers[0].state;
+    let urls = vec![servers[0].grpc_url.clone()];
+    let cfg = RouterConfig {
+        disable_circuit_breaker: false,
+        circuit_breaker: CircuitBreakerConfig {
+            failure_threshold: 1,
+            success_threshold: 1,
+            timeout_duration_secs: 1,
+            window_duration_secs: 60,
+        },
+        ..config(urls.clone(), PolicyConfig::RoundRobin)
+    };
+    let router = Router::new(urls, &create_test_context(cfg)).await.unwrap();
+    router.pin_test_token_ids(vec![1]);
+    let send = || async {
+        let request: CompletionRequest =
+            serde_json::from_value(prompt(&[1, 2], json!({"stream": true}))).unwrap();
+        let response = router.route_completion(None, &request, None).await;
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    };
+
+    // Open the circuit, then wait until it is half-open.
+    state.failures_remaining.store(1, Ordering::Relaxed);
+    assert_eq!(send().await.0, 503);
+    assert_eq!(hits(&servers), [1], "the worker returned this error");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    state.stream_failures_remaining.store(1, Ordering::Relaxed);
+    let (status, body) = send().await;
+    assert_eq!(status, 200);
+    assert!(body.contains("decode failed"), "{body}");
+    let before = hits(&servers);
+    assert_eq!(send().await.0, 503, "the failed probe reopened the circuit");
+    assert_eq!(hits(&servers), before);
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(send().await.0, 200);
+    // Closed again: a later failure-free burst is not limited to one probe.
+    let (a, b) = tokio::join!(send(), send());
+    assert_eq!((a.0, b.0), (200, 200));
+}
+
+/// A gRPC worker that takes the half-open probe and then goes silent, before
+/// or after it accepts the stream, is failed after one open period instead of
+/// holding the only probe slot until the request timeout. The client still
+/// gets its answer if the worker wakes up.
+#[tokio::test]
+async fn half_open_grpc_stream_that_stalls_reopens_the_circuit() {
+    for before_accept in [true, false] {
+        let gate = HoldGate::hold_all();
+        let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            hold: before_accept.then(|| gate.clone()),
+            progress_gate: (!before_accept).then(|| gate.clone()),
+            ..MockVllmRs::default()
+        })
+        .await;
+        let servers = [server];
+        let urls = vec![servers[0].grpc_url.clone()];
+        let cfg = RouterConfig {
+            disable_circuit_breaker: false,
+            circuit_breaker: CircuitBreakerConfig {
+                failure_threshold: 1,
+                success_threshold: 1,
+                timeout_duration_secs: 1,
+                window_duration_secs: 60,
+            },
+            ..config(urls.clone(), PolicyConfig::RoundRobin)
+        };
+        let router = Router::new(urls, &create_test_context(cfg)).await.unwrap();
+        router.pin_test_token_ids(vec![1]);
+        let router = Arc::new(router);
+        let send = || {
+            let router = router.clone();
+            async move {
+                let request: CompletionRequest =
+                    serde_json::from_value(prompt(&[1, 2], json!({"stream": true}))).unwrap();
+                let response = router.route_completion(None, &request, None).await;
+                let status = response.status().as_u16();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+
+        // Open the circuit, wait until it is half-open, and stall the probe.
+        let state = &servers[0].state;
+        state.failures_remaining.store(1, Ordering::Relaxed);
+        assert_eq!(send().await.0, 503);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let probe = tokio::spawn(send());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(hits(&servers), [2], "the probe reached the worker");
+        let (status, body) = send().await;
+        assert_eq!(status, 503);
+        assert!(body.contains("probe in flight"), "{body}");
+
+        // One period after the probe started, the circuit is open again.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (status, body) = send().await;
+        assert_eq!(status, 503);
+        assert!(!body.contains("probe in flight"), "{body}");
+        assert_eq!(hits(&servers), [2]);
+
+        gate.release();
+        let (status, body) = probe.await.unwrap();
+        assert_eq!(status, 200);
+        assert!(body.contains("hello from worker"), "{body}");
+
+        // The worker answers now, so the next probe closes the circuit.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(send().await.0, 200);
+        let (a, b) = tokio::join!(send(), send());
+        assert_eq!((a.0, b.0), (200, 200));
+    }
 }
