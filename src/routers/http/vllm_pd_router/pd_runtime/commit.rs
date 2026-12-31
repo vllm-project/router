@@ -117,6 +117,15 @@ impl PdRuntime {
     ) -> Result<Arc<dyn Worker>, (StatusCode, String)> {
         let (decode_policy, decode_cache, decode_prices) = pricing;
         let context = PdRequestContext {
+            pressure: self
+                .pressure
+                .as_deref()
+                .map(|reader| reader as &dyn crate::policies::cache_pressure::PressureReader),
+            decode_fit_single_sequence: ["n", "best_of"].into_iter().all(|field| {
+                request
+                    .get(field)
+                    .is_none_or(|value| value.as_u64() == Some(1))
+            }),
             worker_pairs: None,
             prefill_inputs: None,
             model_id: input.model_id.as_deref(),

@@ -33,6 +33,10 @@ pub(in crate::routers::http) struct ProgramLoads {
 }
 
 impl PdReadLoad for ProgramLoads {
+    fn last_decode_dispatch_at(&self, endpoint: &PdEndpoint) -> Option<std::time::Instant> {
+        self.active.last_decode_dispatch_at(endpoint)
+    }
+
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
         self.active.active_endpoints().chain(
             self.queued

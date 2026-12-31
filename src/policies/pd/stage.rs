@@ -342,6 +342,77 @@ pub(super) fn select_stage(
             .min_by_key(|(_, worker)| worker.load())
             .map(|(index, _)| index)?;
         (picked, None, None)
+    } else if let Some(cache) = cache_aware_policy(policy) {
+        use crate::config::{PressureMode, PressureStage};
+        use crate::policies::cache_pressure::{
+            pressure_candidates, DecodeFitRequest, PressureObservation,
+        };
+        let prepared = context.stage_cache(stage);
+        let view = cache.projected_selection_view(&projected, prepared);
+        let mut decision = cache.evaluate_prepared(&view, view.indices());
+        let mut picked = decision.worker_index()?;
+        let pressure_stage = match stage {
+            Stage::Prefill => PressureStage::Prefill,
+            Stage::Decode => PressureStage::Decode,
+        };
+        if let Some(reader) = context
+            .pressure
+            .filter(|reader| reader.config(pressure_stage).enabled())
+        {
+            let config = reader.config(pressure_stage);
+            let mut observation = PressureObservation {
+                mode: config.mode,
+                stage: stage_label(stage),
+                reason: "missing_tokens",
+                baseline_worker: projected[picked].url().to_owned(),
+                proposed_worker: None,
+            };
+            if decision.has_complete_token_inputs() {
+                match reader.snapshot(pressure_stage, workers, indices, std::time::Instant::now()) {
+                    Err(reason) => observation.reason = reason.as_str(),
+                    Ok(snapshot) => match pressure_candidates(
+                        config,
+                        &snapshot,
+                        picked,
+                        view.indices(),
+                        DecodeFitRequest {
+                            prompt_tokens: prepared.and_then(|p| p.prompt_tokens),
+                            single_sequence: context.decode_fit_single_sequence,
+                        },
+                        |i| {
+                            Some((
+                                projected.get(i)?.load(),
+                                loads.last_decode_dispatch_at(&endpoints[indices[i]]),
+                            ))
+                        },
+                    ) {
+                        Err(reason) => observation.reason = reason,
+                        Ok(candidates) => {
+                            let alternative = cache.evaluate_prepared(&view, &candidates);
+                            if let Some(proposed) = alternative.worker_index() {
+                                observation.reason = "would_override";
+                                observation.proposed_worker =
+                                    Some(projected[proposed].url().to_owned());
+                                if config.mode == PressureMode::On {
+                                    picked = proposed;
+                                    decision = alternative;
+                                    observation.reason = "override";
+                                }
+                            } else {
+                                observation.reason = "no_eligible_alternative";
+                            }
+                        }
+                    },
+                }
+            }
+            if !context.probe {
+                observation.publish();
+            }
+        }
+        if !context.probe {
+            cache.commit_prepared(decision, stage_label(stage))?;
+        }
+        (picked, None, None)
     } else {
         (
             stateless_stage_pick(stage, &projected, policy, context)?,

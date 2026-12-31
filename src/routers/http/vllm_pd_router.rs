@@ -125,6 +125,7 @@ pub struct VllmPDRouter {
 /// entry point owns the ability to register a new Program turn.
 #[derive(Debug)]
 struct PdRuntime {
+    pressure: Option<Arc<crate::kv_pressure::KvPressureRuntime>>,
     epd: Option<super::epd::EncoderStage>,
     /// Underlying PD router for most functionality
     pd_router: PdRouterBase,
@@ -1484,6 +1485,34 @@ impl PdRuntime {
 }
 
 impl VllmPDRouter {
+    fn start_pressure(
+        ctx: &crate::server::AppContext,
+        pd_router: &PdRouterBase,
+    ) -> Result<Option<Arc<crate::kv_pressure::KvPressureRuntime>>, String> {
+        let Some(config) = ctx
+            .router_config
+            .pd_pressure
+            .as_ref()
+            .filter(|config| config.enabled())
+        else {
+            return Ok(None);
+        };
+        // Metrics endpoints have their own explicit authentication. Do not
+        // inherit inference credentials or follow redirects to another host.
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "cannot create P/D pressure metrics client".to_owned())?;
+        let pressure = crate::kv_pressure::KvPressureRuntime::new(config.clone(), client)?;
+        if config.decode.enabled() && config.decode.queue_routing {
+            pd_router.pd_load.track_decode_dispatch();
+        }
+        pressure.start(pd_router.worker_registry.clone());
+        Ok(Some(pressure))
+    }
+}
+
+impl VllmPDRouter {
     /// Cheap opt-in gate: only Program-capable requests are serialized twice.
     fn program_turn_enabled(
         &self,
@@ -2013,6 +2042,7 @@ impl VllmPDRouter {
             Ok(Self {
                 program_runtime,
                 runtime: PdRuntime {
+                    pressure: Self::start_pressure(ctx, &pd_router)?,
                     epd: ctx
                         .router_config
                         .epd
@@ -2131,6 +2161,7 @@ impl VllmPDRouter {
             Ok(Self {
                 program_runtime,
                 runtime: PdRuntime {
+                    pressure: Self::start_pressure(ctx, &pd_router)?,
                     epd: ctx
                         .router_config
                         .epd
@@ -9709,6 +9740,8 @@ mod tests {
             )
         };
         let context = PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
@@ -9824,6 +9857,8 @@ mod tests {
             .zip(&second_decode)
             .all(|(left, right)| Arc::ptr_eq(left, right)));
         let context = PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,

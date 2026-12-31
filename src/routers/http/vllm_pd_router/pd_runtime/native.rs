@@ -164,6 +164,15 @@ impl PdRuntime {
         // cache matches can be recomputed against the tree at dispatch.
         let decode_cache = decode_cache.map(Arc::new);
         let context = PdRequestContext {
+            pressure: self
+                .pressure
+                .as_deref()
+                .map(|reader| reader as &dyn crate::policies::cache_pressure::PressureReader),
+            decode_fit_single_sequence: ["n", "best_of"].into_iter().all(|field| {
+                request
+                    .get(field)
+                    .is_none_or(|value| value.as_u64() == Some(1))
+            }),
             worker_pairs: None,
             prefill_inputs: prefill_inputs.as_ref(),
             model_id,

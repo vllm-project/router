@@ -49,6 +49,8 @@ pub(crate) enum StagePricing<'a> {
 /// effective input, so different tokenizer/template configurations never mix.
 #[derive(Clone)]
 pub struct PdRequestContext<'a> {
+    pub(crate) pressure: Option<&'a dyn crate::policies::cache_pressure::PressureReader>,
+    pub(crate) decode_fit_single_sequence: bool,
     pub worker_pairs: Option<&'a HashSet<(PdEndpoint, PdEndpoint)>>,
     pub prefill_inputs: Option<&'a HashMap<String, PdPrefillInput>>,
     pub model_id: Option<&'a str>,
@@ -167,6 +169,9 @@ pub(crate) struct StageLoad {
 pub(crate) trait PdReadLoad {
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)>;
     fn sample(&self, stage: Stage, endpoint: &PdEndpoint) -> StageLoad;
+    fn last_decode_dispatch_at(&self, _endpoint: &PdEndpoint) -> Option<std::time::Instant> {
+        None
+    }
 }
 
 // Keep tracing internal so downstream code can still construct and

@@ -84,6 +84,7 @@ impl TestContext {
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
             program_scheduling: None,
+            pd_pressure: None,
         };
 
         Self::new_with_config(config, worker_configs).await
@@ -1693,6 +1694,7 @@ mod error_tests {
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
             program_scheduling: None,
+            pd_pressure: None,
         };
 
         let ctx = TestContext::new_with_config(
@@ -2075,6 +2077,7 @@ mod pd_mode_tests {
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
             program_scheduling: None,
+            pd_pressure: None,
         };
 
         // Create app context
@@ -2260,6 +2263,7 @@ mod request_id_tests {
             epd: None,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
             program_scheduling: None,
+            pd_pressure: None,
         };
 
         let ctx = TestContext::new_with_config(

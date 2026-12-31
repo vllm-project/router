@@ -2,7 +2,12 @@ pub mod session_affinity;
 pub mod types;
 pub mod validation;
 
+pub(crate) mod engine_pressure;
+pub mod pd_pressure;
 pub use session_affinity::*;
+
+pub use engine_pressure::*;
+pub use pd_pressure::*;
 pub use types::*;
 pub use validation::*;
 

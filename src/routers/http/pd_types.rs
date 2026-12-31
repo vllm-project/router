@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Custom error type for PD router operations
 #[derive(Debug, thiserror::Error)]
@@ -185,9 +186,70 @@ impl PdLoadSample {
 
 mod queue;
 pub(super) use queue::{ProgramLoads, QueuedPrefill};
-pub(super) type Loads = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct Loads {
+    samples: HashMap<(Stage, PdEndpoint), PdLoadSample>,
+    dispatches: HashMap<PdEndpoint, Instant>,
+    track_dispatch: bool,
+}
+impl Loads {
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+    fn prune_dispatches(&mut self) {
+        if self.track_dispatch {
+            let samples = &self.samples;
+            self.dispatches.retain(|endpoint, at| {
+                at.elapsed() <= Duration::from_secs(2)
+                    || samples
+                        .get(&(Stage::Decode, endpoint.clone()))
+                        .is_some_and(|s| !s.idle())
+            });
+            let dispatches = &self.dispatches;
+            self.samples.retain(|(stage, endpoint), sample| {
+                !sample.idle() || (*stage == Stage::Decode && dispatches.contains_key(endpoint))
+            });
+        }
+    }
+}
+impl std::ops::Deref for Loads {
+    type Target = HashMap<(Stage, PdEndpoint), PdLoadSample>;
+    fn deref(&self) -> &Self::Target {
+        &self.samples
+    }
+}
+impl std::ops::DerefMut for Loads {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.samples
+    }
+}
+impl FromIterator<((Stage, PdEndpoint), PdLoadSample)> for Loads {
+    fn from_iter<T: IntoIterator<Item = ((Stage, PdEndpoint), PdLoadSample)>>(iter: T) -> Self {
+        Self {
+            samples: iter.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+impl<const N: usize> From<[((Stage, PdEndpoint), PdLoadSample); N]> for Loads {
+    fn from(value: [((Stage, PdEndpoint), PdLoadSample); N]) -> Self {
+        value.into_iter().collect()
+    }
+}
+impl IntoIterator for Loads {
+    type Item = ((Stage, PdEndpoint), PdLoadSample);
+    type IntoIter = std::collections::hash_map::IntoIter<(Stage, PdEndpoint), PdLoadSample>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.samples.into_iter()
+    }
+}
 
 impl PdReadLoad for Loads {
+    fn last_decode_dispatch_at(&self, endpoint: &PdEndpoint) -> Option<Instant> {
+        self.dispatches.get(endpoint).copied()
+    }
     fn active_endpoints(&self) -> impl Iterator<Item = (Stage, &PdEndpoint)> {
         self.keys().map(|(stage, endpoint)| (*stage, endpoint))
     }
@@ -229,6 +291,10 @@ pub struct PdLoadManager {
 }
 
 impl PdLoadManager {
+    pub(super) fn track_decode_dispatch(&self) {
+        self.loads.lock().active.track_dispatch = true;
+    }
+
     pub(super) fn read_program_loads<T>(&self, read: impl FnOnce(&ProgramLoads) -> T) -> T {
         read(&self.loads.lock())
     }
@@ -283,6 +349,7 @@ impl PdLoadManager {
         reserve_decode: bool,
     ) -> Option<(ObservedPdSelection, PdAttempt)> {
         let mut loads = self.loads.lock();
+        loads.active.prune_dispatches();
         let (selection, prediction) = select(&loads.active)?;
         let prefill = &selection.prefill;
         let decode = &selection.decode;
@@ -371,6 +438,7 @@ impl PdLoadManager {
             return None;
         }
         let mut loads = self.loads.lock();
+        loads.active.prune_dispatches();
         let (decision, receipt) = select(&loads.active)?;
         let d = loads
             .active
@@ -608,6 +676,12 @@ impl AttemptInner {
             return;
         };
         let mut loads = self.loads.lock();
+        if loads.active.track_dispatch {
+            loads
+                .active
+                .dispatches
+                .insert(endpoint.clone(), Instant::now());
+        }
         let load = loads
             .active
             .get_mut(&(Stage::Decode, endpoint.clone()))
@@ -663,7 +737,7 @@ impl AttemptInner {
                 load.unknown_decode_requests = load.unknown_decode_requests.saturating_sub(1);
             }
             load.publish(Stage::Decode, &endpoint);
-            if load.idle() {
+            if load.idle() && !loads.active.dispatches.contains_key(&endpoint) {
                 loads.active.remove(&key);
             }
         }

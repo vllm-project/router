@@ -137,6 +137,7 @@ class RouterArgs:
     decode_session_affinity: Optional[str] = None
     prefill_session_affinity_ttl_secs: Optional[int] = None
     decode_session_affinity_ttl_secs: Optional[int] = None
+    pd_pressure_config: Optional[str] = None
     # JSON encoder orchestration. Appended so existing positional slots stay put.
     epd_config: Optional[str] = None
 
@@ -177,6 +178,13 @@ class RouterArgs:
             nargs="*",
             default=[],
             help="List of worker URLs (e.g., http://worker1:8000 http://worker2:8000)",
+        )
+
+        parser.add_argument(
+            f"--{prefix}pd-pressure-config",
+            type=str,
+            default=RouterArgs.pd_pressure_config,
+            help="Native P/D pressure JSON configuration (off/shadow/on; default off; mini-lb unsupported)",
         )
 
         parser.add_argument(

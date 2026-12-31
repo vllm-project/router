@@ -1333,6 +1333,8 @@ impl PdRouterBase {
         decode_workers: &[Arc<dyn Worker>],
     ) -> Response {
         let context = PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
@@ -2423,6 +2425,8 @@ mod tests {
         let prefill_workers = router.worker_registry.get_prefill_workers();
         let decode_workers = router.worker_registry.get_decode_workers();
         let context = PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
@@ -2509,6 +2513,8 @@ mod tests {
                 true,
             )));
         let context = PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
@@ -2544,6 +2550,8 @@ mod tests {
 
         let empty: Vec<Arc<dyn Worker>> = Vec::new();
         let context = PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
@@ -4462,6 +4470,8 @@ mod admission_tests {
 
     fn context() -> PdRequestContext<'static> {
         PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
@@ -4477,6 +4487,61 @@ mod admission_tests {
             decode_pricing: None,
             route: "/v1/completions",
             probe: false,
+        }
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn pressure_modes_reselect_only_when_enabled() {
+        use crate::config::{PdPressureConfig, PressureMode, PressureStage};
+        use crate::core::{BasicWorker, WorkerType};
+        use crate::policies::{CacheAwareConfig, CacheAwarePolicy, KvRequestTokens};
+        use std::time::Instant;
+
+        for mode in [PressureMode::Off, PressureMode::Shadow, PressureMode::On] {
+            let p: Vec<Arc<dyn Worker>> = (0..2)
+                .map(|i| {
+                    Arc::new(BasicWorker::new(
+                        format!("http://pressure-p{i}"),
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                    )) as Arc<dyn Worker>
+                })
+                .collect();
+            let d = pool("pressure-d", 1);
+            let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+                eviction_interval_secs: 0,
+                ..Default::default()
+            });
+            let tokens = [1, 2, 3, 4, 5, 6, 7, 8];
+            policy.select_worker_with_inputs(
+                &p[..1],
+                KvRequestTokens::Shared(Some(&tokens)),
+                None,
+                None,
+                None,
+                "prefill",
+            );
+            let prepared = policy
+                .prepare_selection(&p, KvRequestTokens::Shared(Some(&tokens)), None, None, None)
+                .unwrap();
+            let mut config = PdPressureConfig::default();
+            config.prefill.mode = mode;
+            let runtime =
+                crate::kv_pressure::KvPressureRuntime::new(config, Client::new()).unwrap();
+            let now = Instant::now();
+            runtime.inject_for_test(PressureStage::Prefill, &p[0], 0.95, now);
+            runtime.inject_for_test(PressureStage::Prefill, &p[1], 0.2, now);
+            let mut ctx = context();
+            ctx.prefill_cache = Some(&prepared);
+            ctx.pressure = Some(runtime.as_ref());
+            let result =
+                select_pair(&Loads::default(), &p, &d, &policy, &policy, &ctx, true).unwrap();
+            assert_eq!(
+                result.prefill.worker_index,
+                usize::from(mode == PressureMode::On)
+            );
         }
     }
 
@@ -4812,6 +4877,8 @@ mod admission_tests {
 
     fn context_with_session(session: &str) -> PdRequestContext<'static> {
         PdRequestContext {
+            pressure: None,
+            decode_fit_single_sequence: true,
             worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
@@ -5774,6 +5841,8 @@ mod admission_tests {
         };
         fn ctx(model: &str) -> PdRequestContext<'_> {
             PdRequestContext {
+                pressure: None,
+                decode_fit_single_sequence: true,
                 worker_pairs: None,
                 prefill_inputs: None,
                 model_id: Some(model),
