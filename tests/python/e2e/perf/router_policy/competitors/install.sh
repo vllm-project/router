@@ -2,7 +2,8 @@
 # Install on top of the repository NVIDIA CI image, one competitor per job.
 set -euo pipefail
 case "${1:-}" in
-    smg) packages=(smg==1.14.0 smg-grpc-servicer==0.15.0 smg-grpc-proto==0.4.27) ;;
+    # vLLM 0.35+ requires a servicer that passes collect_stats to CoreEngineProcManager.
+    smg) packages=(smg==1.18.0 smg-grpc-servicer==0.19.0 smg-grpc-proto==0.9.0) ;;
     # The Dynamo vllm extra would replace the CI engine. Use its gRPC sidecar.
     dynamo) packages=(ai-dynamo==1.6.0 ai-dynamo-runtime==1.6.0) ;;
     *) echo "Usage: $0 smg|dynamo" >&2; exit 2 ;;

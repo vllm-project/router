@@ -1,4 +1,4 @@
-"""Map exact token-ID replay to SMG 1.14's native /generate endpoint."""
+"""Map exact token-ID replay to SMG's native /generate endpoint."""
 
 from __future__ import annotations
 
