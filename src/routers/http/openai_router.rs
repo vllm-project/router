@@ -279,6 +279,12 @@ impl super::super::RouterTrait for OpenAIRouter {
             ] {
                 obj.remove(key);
             }
+            if let Some(options) = obj
+                .get_mut("stream_options")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                options.remove("continuous_usage_stats");
+            }
         }
 
         let url = format!("{}/v1/chat/completions", self.base_url);
@@ -354,17 +360,18 @@ impl super::super::RouterTrait for OpenAIRouter {
             // pull from the worker faster than the client reads.
             let stream = resp.bytes_stream();
             // Bound each wait for downstream capacity, independently of stream age.
-            let (forward, body_stream) = super::router::sse_forward_channel(
+            let (forward, body_stream) = crate::backend::sse::sse_forward_channel(
                 self.sse_forward_stall_timeout,
                 &self.base_url,
                 "/v1/chat/completions",
+                super::cancellation::producer_error(),
             );
             tokio::spawn(async move {
                 let mut s = stream;
                 while let Some(chunk) = s.next().await {
                     match chunk {
                         Ok(bytes) => {
-                            if forward.send(bytes).await != super::router::HandOff::Sent {
+                            if forward.send(bytes).await != crate::backend::sse::HandOff::Sent {
                                 break;
                             }
                         }

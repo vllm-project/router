@@ -178,7 +178,7 @@ impl PdRuntime {
         // published embeddings break encoder-disaggregated workers.
         let (original_request, mut ec_transfers) = if path == "/v1/chat/completions" {
             if let Some(epd) = &self.epd {
-                let api_key = std::env::var("OPENAI_API_KEY").ok();
+                let api_key = self.worker_api_key();
                 let preparing = epd.prepare(
                     &self.http_client,
                     original_request,
@@ -303,23 +303,28 @@ impl PdRuntime {
         let dispatch = attempt.dispatch_span(KvDecisionStage::Prefill);
         let prepared = prepare_before_dispatch(deadline, async {
             profiling.prefill = self.profiler.start(&prefill_base_url).await;
+            let worker_api_key = self.worker_api_key();
             let builder = self
                 .pd_router
                 .client
                 .post(&prefill_url)
                 .header("Content-Type", "application/json")
-                .header(
-                    "Authorization",
-                    format!(
-                        "Bearer {}",
-                        std::env::var("OPENAI_API_KEY").unwrap_or_default()
-                    ),
-                )
-                .header("X-Request-Id", &request_id);
-            let builder = dp_utils::add_dp_rank_header(builder, prefill_dp_rank);
+                .header("X-Request-Id", &request_id)
+                .json(&prefill_request);
+            let builder = header_utils::apply_forwarded_request_headers(
+                builder,
+                headers,
+                header_utils::ForwardedRequestHeaders {
+                    api_key: worker_api_key.as_deref(),
+                    dp_rank: prefill_dp_rank,
+                    identity_encoding: true,
+                    body_reencoded: true,
+                    router_owned: &["x-request-id"],
+                },
+            );
             dispatch.in_scope(|| {
                 otel_http::prepare_client_request(
-                    builder.json(&prefill_request),
+                    builder,
                     headers,
                     ClientRequestOptions {
                         method: "POST",
@@ -704,25 +709,31 @@ impl PdRuntime {
         let decode_dp_rank = decode_worker.dp_rank();
         let prefill_url = prefill_worker.endpoint_url(path);
         let decode_url = decode_worker.endpoint_url(path);
-        let auth = format!(
-            "Bearer {}",
-            std::env::var("OPENAI_API_KEY").unwrap_or_default()
-        );
+        let worker_api_key = self.worker_api_key();
         let prepare_stage =
             |stage: KvDecisionStage, url: &str, rank: Option<usize>, request: &Value| {
-                let builder = dp_utils::add_dp_rank_header(
-                    self.pd_router
-                        .client
-                        .post(url)
-                        .header("Content-Type", "application/json")
-                        .header("Authorization", auth.as_str())
-                        .header("X-Request-Id", request_id.as_str()),
-                    rank,
+                let builder = self
+                    .pd_router
+                    .client
+                    .post(url)
+                    .header("Content-Type", "application/json")
+                    .header("X-Request-Id", request_id.as_str())
+                    .json(request);
+                let builder = header_utils::apply_forwarded_request_headers(
+                    builder,
+                    headers,
+                    header_utils::ForwardedRequestHeaders {
+                        api_key: worker_api_key.as_deref(),
+                        dp_rank: rank,
+                        identity_encoding: true,
+                        body_reencoded: true,
+                        router_owned: &["x-request-id"],
+                    },
                 );
                 let dispatch = attempt.dispatch_span(stage);
                 let prepared = dispatch.in_scope(|| {
                     otel_http::prepare_client_request(
-                        builder.json(request),
+                        builder,
                         headers,
                         ClientRequestOptions {
                             method: "POST",

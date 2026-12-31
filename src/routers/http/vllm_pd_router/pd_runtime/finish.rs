@@ -123,6 +123,8 @@ impl PdRuntime {
                 decode_response,
                 prefill_response_json,
                 path,
+                path == "/v1/completions"
+                    && pd_program_adapter::completion_prompt_count(request) > 1,
                 attempt.kv_observation(),
             )
             .map_err(Into::into)

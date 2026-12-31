@@ -148,24 +148,28 @@ pub fn grpc_engine_version_older_than_0_30(version: &str) -> bool {
 }
 
 pub async fn warn_old_grpc_pd_workers<'a>(urls: impl IntoIterator<Item = &'a str>) {
-    warn_old_grpc_pd_workers_with_auth(urls, &super::WorkerAuth::default()).await;
+    for url in urls {
+        if crate::backend::is_grpc_url(url) {
+            grpc_pd_worker_info(url, None).await;
+        }
+    }
 }
 
 /// A healthy gRPC endpoint can still reject prepared token IDs or corrupt
-/// connector metadata. Keep the served names from this same probe so every
-/// registered rank can be checked against the requested model.
+/// connector metadata. Reuse this probe for both model labels and the
+/// per-rank running window.
 pub(crate) async fn validate_grpc_program_worker(
     url: &str,
     api_key: Option<&str>,
     dp_size: usize,
-) -> Result<HashMap<String, String>, String> {
+) -> Result<(HashMap<String, String>, ServerInfo), String> {
     let timeout = Duration::from_secs(2);
     let (model, server) = tokio::try_join!(
         get_grpc_model_info_with_auth(url, api_key, timeout),
         get_grpc_server_info_with_auth(url, api_key, timeout),
     )
     .map_err(|error| format!("cannot validate gRPC Program worker {url}: {error}"))?;
-    if let Some(dp) = server.parallelism {
+    if let Some(dp) = &server.parallelism {
         let size = dp.data_parallel_size as usize;
         let pinned = super::parse_dp_rank(url);
         // Without a rank the engine can balance onto a different rank than
@@ -210,43 +214,26 @@ pub(crate) async fn validate_grpc_program_worker(
         }
         labels.insert("served_model_aliases".to_string(), aliases.join(","));
     }
-    Ok(labels)
+    Ok((labels, server))
 }
 
-/// Log when a gRPC P/D worker will abort every decode. Health checks pass on
-/// vLLM 0.29.x; the float-port failure only shows up on the first request.
-pub(crate) async fn warn_old_grpc_pd_workers_with_auth<'a>(
-    urls: impl IntoIterator<Item = &'a str>,
-    auth: &super::WorkerAuth,
-) {
-    for url in urls {
-        if !crate::backend::is_grpc_url(url) {
-            continue;
-        }
-        match get_grpc_server_info_with_auth(
-            url,
-            auth.key_for(url).as_deref(),
-            Duration::from_secs(2),
-        )
+/// Reuse the startup compatibility probe for the scheduler window. A missing
+/// Control RPC must not prevent routing to an otherwise healthy engine.
+pub(crate) async fn grpc_pd_worker_info(url: &str, api_key: Option<&str>) -> Option<ServerInfo> {
+    let info = get_grpc_server_info_with_auth(url, api_key, Duration::from_secs(2))
         .await
-        {
-            Ok(info) if grpc_engine_version_older_than_0_30(&info.engine_version) => {
-                tracing::warn!(
-                    worker = %url,
-                    engine_version = %info.engine_version,
-                    "gRPC P/D worker is older than vLLM 0.30.0; every decode aborts because connector ports and block ids arrive as floats. Upgrade the worker. Upgrading the router does not fix this."
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(
-                    worker = %url,
-                    %error,
-                    "could not read the gRPC P/D worker engine version"
-                );
-            }
-        }
+        .inspect_err(|error| {
+            tracing::warn!(worker = %url, %error, "could not read the gRPC P/D worker engine version or running window");
+        })
+        .ok()?;
+    if grpc_engine_version_older_than_0_30(&info.engine_version) {
+        tracing::warn!(
+            worker = %url,
+            engine_version = %info.engine_version,
+            "gRPC P/D worker is older than vLLM 0.30.0; every decode aborts because connector ports and block ids arrive as floats. Upgrade the worker. Upgrading the router does not fix this."
+        );
     }
+    Some(info)
 }
 
 /// Refuse `--epd-config` when a gRPC encoder or consumer cannot speak the

@@ -841,6 +841,145 @@ fn shorter_return_preserves_the_new_budget_across_a_partial_prefill_sample() {
     }
 }
 
+#[test]
+fn partial_prefill_blocks_a_yielded_return_until_reservation_is_released() {
+    let mut ledger = ledger();
+    ledger.config.global_queue = true;
+    ledger.config.max_active_programs_per_target = 2;
+    ledger.config.progress_ttl.max_segment_rounds = 1;
+    let first = run_owner(&ledger, 1_000);
+    let prefilling = dispatch_new(
+        &ledger,
+        enqueue(&ledger, named_identity("prefilling", None), 8_000),
+        "rank-0",
+    );
+    let head = enqueue(&ledger, identity(None), 1_000);
+    ledger.complete(&first, true, false, Some(1_000), None);
+    assert_eq!(
+        ledger.state.lock().decisions[first.program()].last_pause_reason,
+        Some(crate::admission::scheduler_state::ProgramPauseReason::MaxSegmentYield)
+    );
+    drop(head);
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0)]),
+        [observation(0.2, 1)],
+    );
+
+    // The sample shows 2,000 resident tokens. The return needs 3,010 on top of 8,010 reserved.
+    let returning = enqueue(&ledger, owner(), 3_000);
+    assert!(claim(&ledger, &returning).is_none());
+
+    ledger.complete(&prefilling, true, true, None, None);
+    let resumed =
+        claim(&ledger, &returning).expect("the return fits after the reservation release");
+    assert_eq!(resumed.target_id, first.target_id);
+    ledger.complete(&returning.finish(resumed), true, true, None, None);
+}
+
+#[test]
+fn partial_prefill_excludes_a_rank_without_room_for_a_new_program() {
+    let mut ledger = ledger();
+    ledger.config.max_active_programs_per_target = 2;
+    add_second_rank(&ledger);
+    let first = run_owner(&ledger, 8_000);
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0)]),
+        [observation(0.2, 1)],
+    );
+
+    // The first turn reserved 8,010 tokens, even though only 2,000 are resident.
+    let next = enqueue(&ledger, identity(None), 3_000);
+    let task = next.binding_task().unwrap().unwrap();
+    assert_eq!(task.candidates().len(), 1);
+    assert_eq!(task.candidates()[0].target_id, "rank-1");
+    assert_eq!(
+        ledger.target_usage(&ledger.state.lock(), "rank-0", Instant::now()),
+        2_000.0
+    );
+    let second = dispatch_new(&ledger, next, "rank-1");
+    ledger.complete(&second, true, true, None, None);
+    ledger.complete(&first, true, true, None, None);
+}
+
+#[test]
+fn partial_prefill_rejects_a_stale_binding_and_releases_the_floor_on_completion() {
+    let mut ledger = ledger();
+    ledger.config.max_active_programs_per_target = 2;
+    let next = enqueue(&ledger, identity(None), 3_000);
+    let stale = next.binding_task().unwrap().unwrap();
+    let first = run_owner(&ledger, 8_000);
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0)]),
+        [observation(0.2, 1)],
+    );
+
+    assert!(!ledger.transaction().commit_binding(&stale, "rank-0"));
+    ledger.complete(&first, true, true, None, None);
+    // The release after the scrape also applies to the reservation floor.
+    let second = dispatch_new(&ledger, next, "rank-0");
+    ledger.complete(&second, true, true, None, None);
+}
+
+#[test]
+fn partial_prefill_checks_reservations_without_changing_placement_usage() {
+    for (usage, fits) in [(0.2, true), (0.9, false)] {
+        let mut ledger = ledger();
+        ledger.config.max_active_programs_per_target = 2;
+        let first = run_owner(&ledger, 8_000);
+        ledger.apply_observations(
+            ledger.begin_observation(&[target(0)]),
+            [observation(usage, 1)],
+        );
+
+        // 8,010 + 1,990 exactly fits, but a higher native measurement takes precedence.
+        let next = enqueue(&ledger, identity(None), 1_980);
+        let task = next.binding_task().unwrap();
+        assert_eq!(task.is_some(), fits);
+        if let Some(task) = task {
+            assert_eq!(task.candidates()[0].kv_pressure, usage);
+            {
+                let state = ledger.state.lock();
+                let plan = ledger
+                    .capacity_plan(
+                        &state,
+                        next.handle().program(),
+                        "rank-0",
+                        Instant::now(),
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(plan.used_tokens, 2_000.0);
+            }
+            let second = dispatch_new(&ledger, next, "rank-0");
+            ledger.complete(&second, true, true, None, None);
+        }
+        ledger.complete(&first, true, true, None, None);
+    }
+}
+
+#[test]
+fn partial_prefill_preserves_measured_usage_for_legacy_admission() {
+    let mut ledger = ledger();
+    ledger.config.capacity_first_binding = false;
+    ledger.config.max_active_programs_per_target = 2;
+    let run = |id, tokens: usize| {
+        let turn = ledger
+            .arrive(id, tokens.into(), None)
+            .register(Some("rank-0".into()))
+            .unwrap();
+        let dispatch = claim(&ledger, &turn).unwrap();
+        turn.finish(dispatch)
+    };
+    let first = run(owner(), 8_000);
+    ledger.apply_observations(
+        ledger.begin_observation(&[target(0)]),
+        [observation(0.2, 1)],
+    );
+    let second = run(identity(None), 3_000);
+    ledger.complete(&second, true, true, None, None);
+    ledger.complete(&first, true, true, None, None);
+}
+
 fn observation(usage: f64, running: usize) -> crate::admission::BackendObservation {
     crate::admission::BackendObservation {
         target_id: "rank-0".into(),

@@ -13,6 +13,7 @@ use crate::program_core::{
     ProgramIdentity, ProgramSchedulerConfig, ProgramTarget, ScheduleError,
     VllmMetricsObservationProvider,
 };
+use crate::routers::header_utils;
 use crate::routers::program::ProgramScheduler;
 use crate::server::AppContext;
 use crate::token_estimator::{MomentumTokenEstimator, TokenEstimateScope};
@@ -109,10 +110,12 @@ impl PdProgramRuntime {
         let Some(config) = ctx.router_config.program_scheduling.as_ref() else {
             return Ok(None);
         };
-        let warm_remote = config
-            .pd
-            .warm_remote_enabled()
-            .then(|| Arc::new(PdWarmRemoteRuntime::new(config.pd.clone())));
+        let warm_remote = config.pd.warm_remote_enabled().then(|| {
+            Arc::new(
+                PdWarmRemoteRuntime::new(config.pd.clone())
+                    .with_worker_api_key(ctx.router_config.api_key.clone()),
+            )
+        });
         if let Some(warm_remote) = &warm_remote {
             warm_remote.set_event_tracking(config.pd.kv_events);
         }
@@ -830,6 +833,17 @@ pub(super) fn track_response_inner(
     route: &str,
     warm_remote: Option<Box<PdResponseContext>>,
 ) -> Response {
+    if response.status().is_success()
+        && header_utils::has_non_identity_content_encoding(response.headers())
+    {
+        completion.finish(false);
+        crate::metrics::RouterMetrics::record_request_error(route, "backend_error");
+        return (
+            StatusCode::BAD_GATEWAY,
+            "Backend ignored Accept-Encoding: identity for an observed response",
+        )
+            .into_response();
+    }
     let stream_end = if streaming {
         StreamEnd::for_http_route(route)
     } else {
@@ -1315,6 +1329,29 @@ mod tests {
         assert_eq!(program.in_flight_requests, 0);
         assert_eq!(program.context_tokens, 120);
         assert_eq!(program.state, "active");
+    }
+
+    #[tokio::test]
+    async fn compressed_success_is_rejected_before_program_tracking() {
+        for streaming in [false, true] {
+            let (scheduler, completion) = completion().await;
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-encoding", "gzip")
+                .header("content-type", "application/json")
+                .body(Body::from(vec![0x1f, 0x8b, 0x08, 0x00]))
+                .unwrap();
+            let response = track_response(response, completion, streaming, "/v1/completions");
+            assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert!(!bytes.starts_with(&[0x1f, 0x8b]));
+            assert_eq!(
+                scheduler.diagnostics().ranks[0].programs[0].in_flight_requests,
+                0
+            );
+        }
     }
 
     #[tokio::test]

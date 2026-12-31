@@ -31,7 +31,6 @@ class ReplayValidator(Protocol):
     ) -> dict[str, Any]: ...
 
 
-METRIC = re.compile(r"^([a-zA-Z0-9_:]+)(\{[^}]*\})?\s+([0-9.eE+-]+)$")
 PROM_SAMPLE = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*\})?\s+(\S+)(?:\s+\S+)?")
 PROM_LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
 PREFILL_COUNTERS = {
@@ -155,16 +154,37 @@ def print_failure_diagnostics(run: RouterPolicyStack, *, hint: str = "") -> None
     print_artifacts(out, workers)
 
 
-def sum_metric(path, name):
-    total = 0.0
+def sum_metric(path, name, *, before_replay=False, exclude_failed=False):
+    total = None
     try:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    # vLLM declares its counter before creating the first finish-reason series.
+    if (
+        before_replay
+        and name == "vllm:request_success_total"
+        and "# TYPE vllm:request_success counter" in lines
+    ):
+        total = 0.0
     for line in lines:
-        match = METRIC.match(line)
-        if match and match.group(1) == name:
-            total += float(match.group(3))
+        match = PROM_SAMPLE.fullmatch(line.strip())
+        if not match or match[1] != name:
+            continue
+        if exclude_failed and name == "vllm:request_success_total":
+            # vLLM Rust counts failed attempts under the success counter too.
+            labels = dict(PROM_LABEL.findall(match[2] or ""))
+            if labels.get("finished_reason") in {"abort", "error"}:
+                if total is None:
+                    total = 0.0
+                continue
+        try:
+            value = float(match[3])
+        except ValueError:
+            return None
+        total = (total or 0.0) + value
+        if value < 0 or not math.isfinite(total):
+            return None
     return total
 
 
@@ -253,11 +273,24 @@ def _prefill_metrics(run: RouterPolicyStack) -> dict[str, Any]:
     }
 
 
-def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
+def _router_policy_checks(
+    run: RouterPolicyStack, expected_requests=0
+) -> dict[str, Any]:
     """Check routing activity from the final snapshot of this cell's router."""
 
     checks: dict[str, Any] = {"errors": []}
-    if run.case.policy not in {"kv_aware", "kv_aware_aff", "kv_aware_bypass"}:
+    competitor = getattr(run.case, "router", {}).get("competitor")
+    program = getattr(run.case, "router", {}).get("program_scheduling")
+    if (
+        not competitor
+        and not program
+        and run.case.policy
+        not in {
+            "kv_aware",
+            "kv_aware_aff",
+            "kv_aware_bypass",
+        }
+    ):
         return checks
     placement_metric = "vllm_router_kv_placement_lookups_total"
     selectors = {
@@ -280,6 +313,32 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
                 for outcome in outcomes
             }
         )
+
+    if program:
+        selectors.update(
+            dispatches=("vllm_router_agent_aware_queue_wait_seconds_count", {}),
+            kv_events=(
+                "vllm_router_kv_events_total",
+                {"event_type": "stored", "status": "ok"},
+            ),
+            retention=("vllm_router_agent_aware_armed_ttl_seconds_sum", {}),
+        )
+    if competitor == "smg":
+        selectors = {
+            "admitted": ("smg_scheduler_admit_total", {"outcome": "admitted"}),
+            "kv_lookups": ("smg_kv_index_lookup_seconds_count", {}),
+            "kv_events": ("smg_kv_event_batches_total", {"disposition": "applied"}),
+        }
+        if run.case.prefill_count:
+            selectors["nixl"] = ("smg_pd_kv_connector_mode_total", {"mode": "nixl"})
+    elif competitor == "dynamo":
+        selectors = {
+            "kv_lookups": ("dynamo_router_overhead_indexer_find_matches_ms_count", {}),
+            "kv_events": (
+                "dynamo_component_kv_cache_events_applied",
+                {"event_type": "stored", "status": "ok"},
+            ),
+        }
 
     counters: dict[str, float | None] = dict.fromkeys(selectors, 0.0)
     snapshot = run.out / "after/router.prom"
@@ -314,6 +373,29 @@ def _router_policy_checks(run: RouterPolicyStack) -> dict[str, Any]:
             value > 0 for value in values
         )
 
+    if competitor:
+        checks["competitor_activity"] = counters
+        for field in selectors:
+            if not active((field,)):
+                checks["errors"].append(
+                    f"Missing or invalid {competitor} activity for {field} in {snapshot}"
+                )
+        return checks
+
+    if program:
+        checks["program_activity"] = counters
+        for field in ("dispatches", "kv_events", "retention"):
+            if not active((field,)):
+                checks["errors"].append(
+                    f"Missing or invalid Program {field} in {snapshot}"
+                )
+        if counters["dispatches"] != expected_requests:
+            checks["errors"].append(
+                f"Expected {expected_requests} Program dispatches, got {counters['dispatches']}"
+            )
+        minimum = expected_requests if run.case.prefill_count else run.case.task_num
+        if (counters["hit"] or 0) + (counters["miss"] or 0) < minimum:
+            checks["errors"].append(f"Expected at least {minimum} KV placement lookups")
     checks["placement_lookups"] = {field: counters[field] for field in ("hit", "miss")}
     if not active(("hit", "miss")):
         checks["errors"].append(
@@ -353,8 +435,10 @@ def pct(values, p):
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (rank - lo)
 
 
-def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
-    """Replay window: max(finished_at) - min(started_at) over successful requests."""
+def _makespan_seconds(
+    ok_rows: list[dict[str, Any]], *, controls: list[dict[str, Any]] | None = None
+) -> float | None:
+    """Time from the first generation start through the last included response."""
 
     starts: list[datetime] = []
     ends: list[datetime] = []
@@ -364,16 +448,46 @@ def _makespan_seconds(ok_rows: list[dict[str, Any]]) -> float | None:
         if not started or not finished:
             continue
         try:
-            starts.append(datetime.fromisoformat(str(started)))
-            ends.append(datetime.fromisoformat(str(finished)))
+            start = datetime.fromisoformat(str(started))
+            end = datetime.fromisoformat(str(finished))
         except ValueError:
             continue
-    if not starts:
+        starts.append(start)
+        ends.append(end)
+    if not starts or (controls is not None and len(starts) != len(ok_rows)):
         return None
-    span = (max(ends) - min(starts)).total_seconds()
+    try:
+        for control in controls or ():
+            ends.append(datetime.fromisoformat(control["finished_at"]))
+        span = (max(ends) - min(starts)).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return None
     if span <= 0:
         return None
     return span
+
+
+def _dynamo_replay_metrics(
+    path: Path, rows: list[dict[str, Any]]
+) -> tuple[int | None, float | None]:
+    """Require one successful session-final per distinct replay program."""
+    try:
+        programs = {f"{row['session_id']}:{row['actor_id']}" for row in rows}
+        controls = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if (
+            not programs
+            or len(controls) != len(programs)
+            or {c["program_id"] for c in controls} != programs
+            or any(not 200 <= c["status"] < 300 for c in controls)
+        ):
+            return None, None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, None
+    return len(controls), _makespan_seconds(rows, controls=controls)
 
 
 def _quantiles(values: list[float]) -> dict[str, Any]:
@@ -530,6 +644,10 @@ def write_calibration(
                 tpot_ms.append(sample)
     output_tokens = sum(r.get("output_tokens") or 0 for r in ok)
     makespan = _makespan_seconds(ok)
+    competitor = getattr(case, "router", {}).get("competitor")
+    program = getattr(case, "router", {}).get("program_scheduling")
+    exclude_failed = bool(competitor or program)
+    request_counter = "vllm:request_success_total"
     worker_requests = []
     cache_hits, cache_queries = [], []
     for i in range(case.worker_count):
@@ -537,15 +655,23 @@ def write_calibration(
             run.out / "before" / f"engine{i}.prom",
             run.out / "after" / f"engine{i}.prom",
         )
-        start = sum_metric(before, "vllm:request_success_total")
-        end = sum_metric(after, "vllm:request_success_total")
-        worker_requests.append(
-            end - start if start is not None and end is not None else None
+        start = sum_metric(
+            before, request_counter, before_replay=True, exclude_failed=exclude_failed
         )
-        cache_hits.append(sum_metric(after, "vllm:prefix_cache_hits_total"))
-        cache_queries.append(sum_metric(after, "vllm:prefix_cache_queries_total"))
+        end = sum_metric(after, request_counter, exclude_failed=exclude_failed)
+        worker_requests.append(
+            end - start
+            if start is not None and end is not None and end >= start
+            else None
+        )
+        if competitor != "smg":
+            cache_hits.append(sum_metric(after, "vllm:prefix_cache_hits_total"))
+            cache_queries.append(sum_metric(after, "vllm:prefix_cache_queries_total"))
+    prefill = _prefill_metrics(run)
     cache_hit_rate = None
-    if all(value is not None for value in (*cache_hits, *cache_queries)):
+    if competitor == "smg":
+        cache_hit_rate = prefill["prefix_cache_hit_rate"]
+    elif all(value is not None for value in (*cache_hits, *cache_queries)):
         queries = sum(cache_queries)
         cache_hit_rate = sum(cache_hits) / queries if queries else None
     stats = {
@@ -583,8 +709,8 @@ def write_calibration(
         "worker_requests": worker_requests,
         "cache_hit_rate": cache_hit_rate,
         "snapshot_errors": list(snapshot_errors or []),
-        "prefill": _prefill_metrics(run),
-        "router_policy_checks": _router_policy_checks(run),
+        "prefill": prefill,
+        "router_policy_checks": _router_policy_checks(run, len(rows)),
         "replay_validation": replay_validator(result_dir, rows, task_num=case.task_num),
     }
     missing_metrics = [
@@ -625,6 +751,34 @@ def write_calibration(
             "task_num": case.task_num,
         },
     )
+    if program:
+        stats.update(
+            program_scheduling=program,
+            retention_seconds=case.router["retention_seconds"],
+        )
+    if competitor:
+        stats["competitor"] = competitor
+    if competitor or program:
+        control_count, replay_seconds = 0, makespan
+        if competitor == "dynamo":
+            control_count, replay_seconds = _dynamo_replay_metrics(
+                run.out / "dynamo-session-final.jsonl", ok
+            )
+        stats.update(
+            control_requests=control_count,
+            replay_seconds=replay_seconds,
+            replay_throughput_tok_s=output_tokens / replay_seconds
+            if replay_seconds
+            else None,
+            model=case.model,
+            trace_sha256=case.trace_sha256,
+            sample_seed=case.sample_seed,
+            gap_scale=case.gap_scale,
+            max_inflight=case.max_inflight,
+            worker_count=case.worker_count,
+            prefill_count=case.prefill_count,
+            per_worker=case.per_worker,
+        )
     calibration = run.out / "calibration.json"
     regression = None
     if stats["ok"] and baseline is not None:

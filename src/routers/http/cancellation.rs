@@ -321,8 +321,14 @@ mod tests {
         );
         drop(
             track(Some(Phase::Routing), async {
-                producer_error().unwrap().store(true, Ordering::Release);
-                Response::new(stream())
+                let (forward, body) = crate::backend::sse::sse_forward_channel(
+                    std::time::Duration::from_secs(5),
+                    "worker",
+                    "/v1/completions",
+                    producer_error(),
+                );
+                forward.fail("upstream stream failed".into());
+                Response::new(Body::from_stream(body))
             })
             .await,
         );

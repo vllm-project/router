@@ -222,6 +222,9 @@ impl IndexBatch<'_> {
 #[derive(Default)]
 pub(crate) struct StreamControl {
     visible_generation: AtomicU64,
+    // Miss diagnostics outlive a lease or an empty replay. Unlike StreamState's
+    // hash_rejected (recovery phase), this never affects source visibility.
+    pub(in crate::kv_index) hash_contract_failed: std::sync::atomic::AtomicBool,
 }
 
 impl StreamControl {

@@ -8,6 +8,8 @@
 //!   cargo test --features cpu,ready --test grpc_epd_routing
 
 mod common;
+#[path = "grpc_epd_routing/matrix.rs"]
+mod matrix;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -132,7 +134,8 @@ fn fail_next(server: &MockVllmRsServer) {
 fn epd_config(encoder: &MockVllmRsServer, control: Option<(&str, &str)>) -> RouterConfig {
     RouterConfig {
         policy: PolicyConfig::RoundRobin,
-        worker_startup_timeout_secs: 5,
+        // Allow for parallel loopback server startup on high-core CI hosts.
+        worker_startup_timeout_secs: 15,
         disable_retries: true,
         epd: Some(EpdConfig {
             encoder_urls: vec![encoder.grpc_url.clone()],
@@ -256,6 +259,175 @@ fn has_ec_params(request: &pb::GenerateRequest) -> bool {
         .kv
         .as_ref()
         .is_some_and(|kv| kv.ec_transfer_params_encoding.is_some())
+}
+
+/// One encoder per item so each reply has a distinct identity regardless of
+/// the order in which the three Generate calls arrive.
+async fn mixed_handoff(split: bool) {
+    use pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParamsJson;
+    use pb::Modality::{Audio, Image, Video};
+
+    let encoder = || {
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            repeat_generate: true,
+            ..mock_reporting("0.36.0")
+        })
+    };
+    let encoders = [encoder().await, encoder().await, encoder().await];
+    let mut config = epd_config(&encoders[0], None);
+    config.epd.as_mut().unwrap().encoder_urls =
+        encoders.iter().map(|e| e.grpc_url.clone()).collect();
+    let kv = json!({
+        "do_remote_prefill": true, "do_remote_decode": false,
+        "remote_engine_id": "P", "remote_block_ids": [[7, 8]],
+        "remote_host": "prefill", "remote_port": 5600, "tp_size": 1,
+    });
+    let worker = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        finish_kv_transfer_params: split.then_some(kv.clone()),
+        ..mock_reporting("0.36.0")
+    })
+    .await;
+    let decode = spawn_epd().await;
+    // Text tokens surround the image, video and audio markers respectively.
+    let prompt = vec![50, 1, 51, 2, 52, 3, 53];
+    let router: Box<dyn RouterTrait> = if split {
+        let router = split_router_with(config, &worker, &decode).await;
+        router.pin_test_token_ids(prompt.clone());
+        Box::new(router)
+    } else {
+        let router = Router::new(vec![worker.grpc_url.clone()], &create_test_context(config))
+            .await
+            .unwrap();
+        router.pin_test_token_ids(prompt.clone());
+        Box::new(router)
+    };
+
+    let audio = if split {
+        json!({"type": "input_audio", "input_audio": {"format": "wav", "data": "AAAA"}})
+    } else {
+        json!({"type": "audio_url", "audio_url": {"url": "http://x/a.wav"}})
+    };
+    let chat: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "test-model", "max_tokens": 8, "stream": split,
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Compare"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+            {"type": "text", "text": "with"},
+            {"type": "video_url", "video_url": {"url": "http://x/a.mp4"}},
+            {"type": "text", "text": "and"},
+            audio,
+            {"type": "text", "text": "please"}
+        ]}]
+    }))
+    .unwrap();
+    let sources = [
+        Source::DataUri("data:image/png;base64,AA==".into()),
+        Source::Url("http://x/a.mp4".into()),
+        if split {
+            Source::DataUri("data:audio/wav;base64,AAAA".into())
+        } else {
+            Source::Url("http://x/a.wav".into())
+        },
+    ];
+    let items = [
+        (Image, "img", 11, 2, 1),
+        (Video, "vid", 22, 3, 4),
+        (Audio, "aud", 33, 4, 8),
+    ];
+    for (encoder, (modality, id, token, len, _)) in encoders.iter().zip(items) {
+        let mut reply = described(vec![token; len], 0, FinishReason::Length, None);
+        let media = &mut reply.prompt_info.as_mut().unwrap().media[0];
+        media.modality = modality as i32;
+        let Some(Source::Features(feature)) = &mut media.source else {
+            unreachable!()
+        };
+        feature.identifier = id.into();
+        feature.mm_hash = Some(format!("mm-{id}"));
+        feature.length = len as u64;
+        feature.is_embed = vec![true; len];
+        reply
+            .outputs
+            .as_mut()
+            .unwrap()
+            .finish_info
+            .as_mut()
+            .unwrap()
+            .ec_transfer_params = Some(
+            json_to_proto_struct(&json!({(id): {"metadata": {}, "item_indices": [0]}})).unwrap(),
+        );
+        answer_next(encoder, reply);
+    }
+
+    let (status, body) = read(router.route_chat(None, &chat, None).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    if split {
+        assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+    } else {
+        assert!(serde_json::from_str::<Value>(&body).unwrap()["choices"][0].is_object());
+    }
+    let sent = last_request(&worker);
+    assert_eq!(
+        prompt_ids(&sent),
+        [50, 11, 11, 51, 22, 22, 22, 52, 33, 33, 33, 33, 53]
+    );
+    assert_eq!(sent.media.len(), items.len());
+    let Some(EcTransferParamsJson(params)) = &sent.kv.as_ref().unwrap().ec_transfer_params_encoding
+    else {
+        panic!("missing EC handoff");
+    };
+    let ec: Value = serde_json::from_str(params).unwrap();
+    assert_eq!(ec["ec_items"].as_array().unwrap().len(), items.len());
+    for (i, (modality, id, _, len, offset)) in items.into_iter().enumerate() {
+        let raw = last_request(&encoders[i]);
+        assert_eq!(encoders[i].captured().len(), 1);
+        assert_eq!(raw.media.len(), 1);
+        assert_eq!(raw.media[0].modality, modality as i32);
+        assert_eq!(raw.media[0].source.as_ref(), Some(&sources[i]));
+        assert_eq!(sent.media[i].modality, modality as i32);
+        let Some(Source::Features(feature)) = &sent.media[i].source else {
+            panic!("expected features for {id}");
+        };
+        assert_eq!(feature.identifier, id);
+        assert_eq!(feature.mm_hash, Some(format!("mm-{id}")));
+        assert_eq!((feature.offset, feature.length), (offset, len as u64));
+        assert_eq!(feature.is_embed, vec![true; len]);
+        assert_eq!(ec["ec_items"][i]["mm_hash"], id);
+        assert!(ec[id].is_object());
+    }
+    if split {
+        assert_eq!(decode.captured().len(), 1);
+        let decoded = last_request(&decode);
+        assert_eq!(prompt_ids(&decoded), prompt_ids(&sent));
+        assert_eq!(decoded.media, sent.media);
+        assert!(!has_ec_params(&decoded));
+        assert_eq!(decode.captured()[0].kv_transfer_params.as_ref(), Some(&kv));
+    } else {
+        // Losing just one encoding must discard every feature and EC handle.
+        fail_next(&encoders[2]);
+        let (status, body) = read(router.route_chat(None, &chat, None).await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let fallback = last_request(&worker);
+        assert_eq!(worker.captured().len(), 2);
+        for encoder in &encoders {
+            assert_eq!(encoder.captured().len(), 2);
+        }
+        assert_eq!(prompt_ids(&fallback), prompt);
+        assert!(!has_ec_params(&fallback));
+        assert_eq!(fallback.media.len(), sources.len());
+        for (media, source) in fallback.media.iter().zip(sources) {
+            assert_eq!(media.source, Some(source));
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_media_pd_falls_back_as_a_unit() {
+    mixed_handoff(false).await;
+}
+
+#[tokio::test]
+async fn mixed_media_decode_gets_features_and_kv_only() {
+    mixed_handoff(true).await;
 }
 
 #[tokio::test]

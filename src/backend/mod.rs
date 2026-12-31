@@ -33,6 +33,7 @@ pub(crate) mod l1_encode_cache;
 pub mod openai;
 pub mod outcome;
 pub mod preprocess;
+pub(crate) mod sse;
 pub(crate) mod token_count;
 mod tokenizer_determinism;
 mod vllm_frontend;
@@ -121,20 +122,8 @@ pub(crate) mod stream_output {
             chunk: T,
             has_generated_output: bool,
         ) -> bool {
-            let next = self.emitted.saturating_add(1);
-            if has_generated_output {
-                let _ = self.first_output.compare_exchange(
-                    0,
-                    next,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-            }
-            if tx.send(Ok(chunk)).is_err() {
-                return false;
-            }
-            self.emitted = next;
-            true
+            self.record_frame(has_generated_output);
+            tx.send(Ok(chunk)).is_ok()
         }
 
         /// Reserve a slot before publishing the first-output marker.
@@ -151,6 +140,12 @@ pub(crate) mod stream_output {
             let Ok(permit) = tx.reserve().await else {
                 return false;
             };
+            self.record_frame(has_generated_output);
+            permit.send(chunk);
+            true
+        }
+
+        fn record_frame(&mut self, has_generated_output: bool) {
             let next = self.emitted.saturating_add(1);
             if has_generated_output {
                 let _ = self.first_output.compare_exchange(
@@ -160,9 +155,7 @@ pub(crate) mod stream_output {
                     Ordering::Relaxed,
                 );
             }
-            permit.send(chunk);
             self.emitted = next;
-            true
         }
 
         #[cfg(all(test, feature = "cpu", feature = "ready"))]
