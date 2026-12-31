@@ -520,10 +520,12 @@ class TestStartupValidation:
             # Should create router instance
             router_mod.from_args.assert_called_once()
 
-    def test_policy_warning_during_startup(self):
-        """Test policy warning during startup in PD mode."""
+    @pytest.mark.parametrize("igw", [False, True])
+    def test_policy_warning_during_startup(self, igw):
+        """Both overrides retain the existing PD warning, including under IGW."""
         args = RouterArgs(
-            vllm_pd_disaggregation=True,
+            enable_igw=igw,
+            vllm_pd_disaggregation=not igw,
             prefill_urls=[("http://prefill1:8000", None)],
             decode_urls=["http://decode1:8001"],
             policy="cache_aware",
@@ -579,10 +581,12 @@ class TestStartupValidation:
                 # Should create router instance
                 router_mod.from_args.assert_called_once()
 
-    def test_policy_info_decode_only_during_startup(self):
+    @pytest.mark.parametrize("igw", [False, True])
+    def test_policy_info_decode_only_during_startup(self, igw):
         """Test policy info logging during startup with only decode policy specified."""
         args = RouterArgs(
-            vllm_pd_disaggregation=True,
+            enable_igw=igw,
+            vllm_pd_disaggregation=not igw,
             prefill_urls=[("http://prefill1:8000", None)],
             decode_urls=["http://decode1:8001"],
             policy="cache_aware",

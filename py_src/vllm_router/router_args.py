@@ -885,7 +885,8 @@ class RouterArgs:
                 if not self.decode_urls:
                     raise ValueError("PD disaggregation mode requires --decode")
 
-            # Warn about policy usage in PD mode
+        # IGW hosts a PD router even without --vllm-pd-disaggregation.
+        if self.vllm_pd_disaggregation or self.enable_igw:
             if self.prefill_policy and self.decode_policy and self.policy:
                 logger.warning(
                     "--prefill-policy and --decode-policy override --policy "

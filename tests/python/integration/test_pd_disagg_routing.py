@@ -9,6 +9,7 @@ import threading
 import time
 
 import pytest
+import requests
 
 from ..helpers.client import completion
 
@@ -368,3 +369,52 @@ def test_pd_program_scheduling_sticks_to_program(router_manager, mock_worker_man
     assert len(set(beta)) == 1, beta
     # program_round_robin assigns each new program to the next sorted target.
     assert alpha[0] != beta[0], (alpha, beta)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "stage,pd_flag", [("prefill", False), ("decode", False), ("decode", True)]
+)
+def test_igw_stage_override_reaches_dynamic_workers(
+    router_manager, mock_worker_manager, stage, pd_flag
+):
+    prefill, _ = mock_worker_manager.add_prefill(n=2)
+    decode, order = mock_worker_manager.add_decode(n=3)
+    router = router_manager.start_router(
+        policy="round_robin",
+        vllm_pd_disaggregation=pd_flag,
+        extra={"enable_igw": True},
+        **{f"{stage}_policy": "consistent_hash"},
+    )
+    for role, urls in [("prefill", prefill), ("decode", decode)]:
+        for url in urls:
+            response = requests.post(
+                f"{router.url}/workers",
+                json={"url": url, "model_id": "test-model", "worker_type": role},
+                timeout=10,
+            )
+            assert response.status_code == 200, response.text
+
+    def prefill_counts():
+        return [
+            requests.get(f"{url}/request_count", timeout=5).json()["count"]
+            for url in prefill
+        ]
+
+    before = prefill_counts()
+    seen = [
+        completion(
+            router.url,
+            f"turn {i}",
+            extra={"session_params": {"session_id": "session-0"}},
+            timeout=10,
+        )
+        for i in range(12)
+    ]
+    deltas = sorted(end - start for start, end in zip(before, prefill_counts()))
+    if stage == "prefill":
+        assert deltas == [0, 12]
+        assert seen == order * 4
+    else:
+        assert deltas == [6, 6]
+        assert seen[0] in order and len(set(seen)) == 1, seen
