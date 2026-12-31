@@ -123,8 +123,8 @@ pub(crate) async fn limit(state: State<Arc<AppState>>, request: Request, next: N
     }
     // Workers can change during admission. A gRPC-only pool starts untracked
     // but HTTP dispatch can still set the phase when a worker is selected.
-    let http = registry.get_by_connection(&ConnectionMode::Grpc).is_empty()
-        || !registry.get_by_connection(&ConnectionMode::Http).is_empty();
+    let http = registry.any_worker(|w| w.connection_mode() == ConnectionMode::Http)
+        || !registry.any_worker(|_| true);
     let response = middleware::concurrency_limit_middleware(state, request, next);
     track(http.then_some(Phase::Routing), response).await
 }

@@ -14,7 +14,9 @@ same signal. Each request increments at most one series.
 | `streaming` | Delivery of an event stream |
 
 A request queued with only gRPC workers is excluded. If an HTTP worker
-replaces them before dispatch, tracking starts at HTTP dispatch.
+replaces them before dispatch, tracking starts at HTTP dispatch. Selecting
+gRPC Prefill and Decode workers stops tracking even when the registry also
+contains HTTP workers for other models.
 
 A completed response, a reported upstream failure or a body error ends
 tracking. The counter covers HTTP Chat Completions, Completions, Messages

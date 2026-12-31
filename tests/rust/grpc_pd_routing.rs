@@ -980,6 +980,77 @@ async fn grpc_pd_completion_streams_text_completion_events() {
     assert!(!streamed.is_empty(), "no text streamed: {text}");
 }
 
+#[tokio::test]
+async fn grpc_pd_does_not_record_http_cancellation() {
+    use axum::{body::Body, http::Request};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+    use vllm_router_rs::server::{build_app, AppState};
+
+    let hold = HoldGate::hold_all();
+    let p = program_prefill(Some(hold.clone())).await;
+    let d = MockVllmRsServer::spawn().await;
+    let context = create_test_context(RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![(p.grpc_url.clone(), None)],
+            decode_urls: vec![d.grpc_url.clone()],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: None,
+        },
+        worker_startup_timeout_secs: 5,
+        ..Default::default()
+    });
+    let router = VllmPDRouter::new(
+        vec![(p.grpc_url.clone(), None)],
+        vec![d.grpc_url.clone()],
+        None,
+        &context,
+    )
+    .await
+    .unwrap();
+    router.pin_test_token_ids(vec![11, 12, 13]);
+    // Another model in the shared registry is served over HTTP.
+    context
+        .worker_registry
+        .register(Arc::new(vllm_router_rs::core::BasicWorker::new(
+            "http://other:8000".into(),
+            vllm_router_rs::core::WorkerType::Regular,
+        )));
+    let app = build_app(
+        Arc::new(AppState {
+            router: Arc::new(router),
+            context,
+            concurrency_queue_tx: None,
+            router_manager: None,
+        }),
+        1024,
+        vec![],
+        vec![],
+        false,
+    );
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let request = Request::post("/v1/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"test-model","prompt":[11,12,13],"max_tokens":5}"#,
+        ))
+        .unwrap();
+    let mut run = Box::pin(app.oneshot(request));
+    tokio::select! {
+        result = &mut run => panic!("request completed before prefill: {result:?}"),
+        _ = wait_for_prefill(&p) => {}
+    }
+    drop(run);
+    hold.release();
+    let scrape = recorder.handle().render();
+    assert!(
+        !scrape.contains("vllm_router_requests_cancelled_total{"),
+        "{scrape}"
+    );
+}
+
 /// A prompt the gRPC wire cannot carry is rejected before any worker is used.
 #[tokio::test]
 async fn grpc_pd_completion_rejects_text_prompts() {

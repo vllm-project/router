@@ -1743,6 +1743,7 @@ impl VllmPDRouter {
             Ok(workers) => workers,
             Err(response) => return *response,
         };
+        super::cancellation::complete();
         // Tokenize before admission so kv_aware and cache_aware score the
         // exact ids P will prefill. EPD keeps the media items so the encoder
         // stage can replace the markers before the pair is scored.
@@ -1797,6 +1798,7 @@ impl VllmPDRouter {
             Ok(workers) => workers,
             Err(response) => return *response,
         };
+        super::cancellation::complete();
         let prepared = match self
             .runtime
             .grpc_frontend
