@@ -3289,7 +3289,7 @@ async fn messages_cache_aware_routing_uses_prepared_prefixes() {
                 balance_rel_threshold: 10.0,
                 eviction_interval_secs: 0,
                 max_tree_size: 1 << 20,
-                cache_block_size: 64,
+                cache_block_size: None,
             },
         ));
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -4535,7 +4535,7 @@ fn test_cache_aware_registry() -> Arc<PolicyRegistry> {
             balance_rel_threshold: 1.5,
             eviction_interval_secs: 0,
             max_tree_size: 1 << 20,
-            cache_block_size: 64,
+            cache_block_size: None,
         },
     ))
 }

@@ -5,9 +5,10 @@
 /// All subsequent workers of the same model use the established policy.
 /// When the last worker of a model is removed, the policy mapping is cleaned up.
 use super::{
-    CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy, CostParams, KvAffinityTable,
-    KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy, PowerOfTwoPolicy, RandomPolicy,
-    RendezvousHashPolicy, RoundRobinPolicy, StickyLeastLoadedPolicy, TransferCredits,
+    cache_aware::cache_aware_policy, CacheAwareConfig, CacheAwarePolicy, ConsistentHashPolicy,
+    CostParams, KvAffinityTable, KvAwarePolicy, LeastLoadPolicy, LoadBalancingPolicy,
+    PowerOfTwoPolicy, RandomPolicy, RendezvousHashPolicy, RoundRobinPolicy,
+    StickyLeastLoadedPolicy, TransferCredits,
 };
 use crate::config::types::PolicyConfig;
 use crate::session_affinity::{SessionAffinity, StagePins};
@@ -239,7 +240,11 @@ impl PolicyRegistry {
         match policy_type {
             "round_robin" => Arc::new(RoundRobinPolicy::new()),
             "random" => Arc::new(RandomPolicy::new()),
-            "cache_aware" => Arc::new(CacheAwarePolicy::new()),
+            "cache_aware" => Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+                cache_block_size: cache_aware_policy(self.default_policy.as_ref())
+                    .and_then(CacheAwarePolicy::cache_block_size),
+                ..Default::default()
+            })),
             "kv_aware" => Arc::new(
                 KvAwarePolicy::default().with_shared_affinity(Arc::clone(&self.kv_affinity_table)),
             ),
@@ -407,6 +412,28 @@ impl std::fmt::Debug for PolicyRegistry {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labeled_cache_aware_policy_uses_the_configured_block_size() {
+        let cache_aware = PolicyConfig::CacheAware {
+            cache_threshold: 0.3,
+            balance_abs_threshold: 64,
+            balance_rel_threshold: 1.5,
+            eviction_interval_secs: 120,
+            max_tree_size: 1 << 20,
+            cache_block_size: Some(16),
+        };
+        for (default, expected) in [(cache_aware, Some(16)), (PolicyConfig::RoundRobin, None)] {
+            let policy =
+                PolicyRegistry::new(default).on_worker_added("labeled", Some("cache_aware"));
+            assert_eq!(
+                cache_aware_policy(policy.as_ref())
+                    .unwrap()
+                    .cache_block_size(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn test_policy_registry_basic() {

@@ -666,10 +666,10 @@ impl ConfigValidator {
                     });
                 }
 
-                if *cache_block_size == 0 {
+                if *cache_block_size == Some(0) {
                     return Err(ConfigError::InvalidValue {
                         field: "cache_block_size".to_string(),
-                        value: cache_block_size.to_string(),
+                        value: "0".to_string(),
                         reason: "Must be > 0".to_string(),
                     });
                 }
@@ -1882,7 +1882,7 @@ mod tests {
                 balance_rel_threshold: 1.1,
                 eviction_interval_secs: 60,
                 max_tree_size: 1000,
-                cache_block_size: 64,
+                cache_block_size: None,
             },
         );
 
@@ -1897,7 +1897,7 @@ mod tests {
             balance_rel_threshold: 1.5,
             eviction_interval_secs: 120,
             max_tree_size: 1_000_000,
-            cache_block_size: 64,
+            cache_block_size: None,
         };
         for (prefill_policy, decode_policy) in
             [(Some(invalid.clone()), None), (None, Some(invalid))]
@@ -1926,7 +1926,7 @@ mod tests {
                     balance_rel_threshold,
                     eviction_interval_secs: 60,
                     max_tree_size: 1000,
-                    cache_block_size: 64,
+                    cache_block_size: None,
                 },
             )
         };
@@ -1953,7 +1953,7 @@ mod tests {
                 balance_rel_threshold: 1.1,
                 eviction_interval_secs: 60,
                 max_tree_size: 1000,
-                cache_block_size: 64,
+                cache_block_size: None,
             },
         );
 
@@ -2051,7 +2051,7 @@ mod tests {
                 balance_rel_threshold: 1.1,
                 eviction_interval_secs: 60,
                 max_tree_size: 1000,
-                cache_block_size: 64,
+                cache_block_size: None,
             },
         );
 
@@ -2097,7 +2097,7 @@ mod tests {
                     balance_rel_threshold: 1.1,
                     eviction_interval_secs: 60,
                     max_tree_size: 1000,
-                    cache_block_size: 64,
+                    cache_block_size: None,
                 }),
                 decode_policy: Some(PolicyConfig::PowerOfTwo {
                     load_check_interval_secs: 60,
@@ -2624,7 +2624,7 @@ mod tests {
                     balance_rel_threshold: 1.1,
                     eviction_interval_secs: 60,
                     max_tree_size: 4096,
-                    cache_block_size: 64,
+                    cache_block_size: None,
                 };
                 if let RoutingMode::VllmPrefillDecode { decode_policy, .. } = &mut config.mode {
                     *decode_policy = Some(PolicyConfig::KvAware {
@@ -2816,7 +2816,7 @@ mod tests {
             balance_rel_threshold: 1.1,
             eviction_interval_secs: 60,
             max_tree_size: 4096,
-            cache_block_size: 64,
+            cache_block_size: None,
         };
         let err = ConfigValidator::validate(&config).unwrap_err().to_string();
         assert!(err.contains("policy is not kv_aware"), "{err}");

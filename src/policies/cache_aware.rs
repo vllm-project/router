@@ -26,10 +26,10 @@
     Process:
     a. For each request, find the worker with the highest prefix match
     b. If match rate > cache_threshold:
-    Token keys: route to the worker with the most matching full KV blocks
-    (likely has relevant data cached). Among equals, prefer the most tokens
-    of served prompts that this request continues, then the lowest load.
-    Text keys: route to the worker with the highest match
+    Route to the worker with highest match (likely has relevant data cached).
+    With cache_block_size and token keys, compare full KV blocks instead.
+    Among equals, prefer the most tokens of served prompts that this request
+    continues, then the lowest load
     c. If match rate ≤ cache_threshold:
     Route to the worker with the lowest load
     d. Background maintenance:
@@ -58,8 +58,9 @@
     4. eviction_interval_secs: (integer)
     Interval between LRU eviction cycles for the approximate trees.
 
-    5. cache_block_size: (integer)
+    5. cache_block_size: (integer, optional)
     Tokens per KV block that the workers reuse. vLLM reuses only full blocks.
+    Matches are ranked by token if it is not set.
 
     6. max_tree_size: (integer)
     Maximum characters per worker in each model tree, shared across LoRA and
@@ -190,6 +191,10 @@ impl CacheAwarePolicy {
             trees,
             eviction_handle,
         }
+    }
+
+    pub(crate) fn cache_block_size(&self) -> Option<usize> {
+        self.config.cache_block_size
     }
 
     /// Select by the product of text-prefix affinity and current KV headroom.
@@ -447,7 +452,11 @@ impl CacheAwarePolicy {
             let mut continued_tokens = 0usize;
             let mut input = 0usize;
             for key in &keys {
-                let (hit, continued) = tree.prefix_match_tenant_continuation(key, worker.url());
+                // Blocks and continued prompts only matter with a known size.
+                let (hit, continued) = match self.config.cache_block_size {
+                    Some(_) => tree.prefix_match_tenant_continuation(key, worker.url()),
+                    None => (tree.prefix_match_tenant_char_count(key, worker.url()), 0),
+                };
                 // The ASCII identity prefix isolates caches but earns no
                 // token credit, including partial matches between digests.
                 let count = |chars: usize| {
@@ -458,8 +467,10 @@ impl CacheAwarePolicy {
                 };
                 let (hit_tokens, input_tokens) = count(hit);
                 matched += hit_tokens;
-                // The engine always computes the last prompt token.
-                full_blocks += hit_tokens.min(input_tokens - 1) / self.config.cache_block_size;
+                if let Some(block) = self.config.cache_block_size {
+                    // The engine always computes the last prompt token.
+                    full_blocks += hit_tokens.min(input_tokens - 1) / block;
+                }
                 continued_tokens += count(continued).0;
                 input += input_tokens;
             }
@@ -530,7 +541,7 @@ impl CacheAwarePolicy {
             if best_reuse.0 > 0 {
                 reuse(m) == best_reuse
             } else {
-                // Matches too short to fill a block still rank by token.
+                // The block size is unknown, or no match fills a block.
                 m.rate == best_rate
             }
         };
@@ -1470,15 +1481,17 @@ mod tests {
         };
         // Worker 0 is idle and holds 128 tokens of each prompt.
         for (block, busy_match, tail, expected) in [
-            (64, [129, 128], &[9; 8][..], 0),
+            // Without a block size, one more token wins as before.
+            (None, [129, 128], &[9; 8][..], 1),
+            (Some(64), [129, 128], &[9; 8], 0),
             // 64 more tokens in total, but neither prompt gains a block.
-            (64, [160, 160], &[9; 8], 0),
-            (64, [192, 128], &[9; 8], 1),
-            (128, [192, 128], &[9; 8], 0),
-            (16, [144, 128], &[9; 8], 1),
+            (Some(64), [160, 160], &[9; 8], 0),
+            (Some(64), [192, 128], &[9; 8], 1),
+            (Some(128), [192, 128], &[9; 8], 0),
+            (Some(16), [144, 128], &[9; 8], 1),
             // The query continues these prompts, so worker 1 can also hold
             // blocks of the responses.
-            (64, [129, 129], &[], 1),
+            (Some(64), [129, 129], &[], 1),
         ] {
             let config = CacheAwareConfig {
                 cache_block_size: block,
@@ -1505,7 +1518,7 @@ mod tests {
             assert_eq!(
                 select(&workers, prompts([200, 200], &[])),
                 Some(expected),
-                "block {block}, {busy_match:?} {tail:?}"
+                "block {block:?}, {busy_match:?} {tail:?}"
             );
         }
     }
@@ -1518,7 +1531,7 @@ mod tests {
             balance_rel_threshold: 1.0,
             eviction_interval_secs: 0,
             max_tree_size: 100,
-            cache_block_size: 64,
+            cache_block_size: None,
         });
         let workers: Vec<Arc<dyn Worker>> = (0..3)
             .map(|index| {
@@ -1553,7 +1566,7 @@ mod tests {
             balance_rel_threshold: 1.0,
             eviction_interval_secs: 0,
             max_tree_size: 100,
-            cache_block_size: 64,
+            cache_block_size: None,
         });
         let workers: Vec<Arc<dyn Worker>> = (0..3)
             .map(|index| {
@@ -1813,7 +1826,7 @@ mod tests {
             balance_rel_threshold: 2.0,
             eviction_interval_secs: 0, // Disable eviction thread
             max_tree_size: 10000,
-            cache_block_size: 64,
+            cache_block_size: None,
         });
 
         let worker1 = BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular);

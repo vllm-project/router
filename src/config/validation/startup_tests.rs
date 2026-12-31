@@ -268,14 +268,18 @@ fn routing_policies_reject_zero_sized_resources() {
     for (field, invalid, valid) in [
         (
             "eviction_interval_secs",
-            cache_aware(0, 1, 1),
-            cache_aware(1, 1, 1),
+            cache_aware(0, 1, Some(1)),
+            cache_aware(1, 1, Some(1)),
         ),
-        ("max_tree_size", cache_aware(1, 0, 1), cache_aware(1, 1, 1)),
+        (
+            "max_tree_size",
+            cache_aware(1, 0, Some(1)),
+            cache_aware(1, 1, Some(1)),
+        ),
         (
             "cache_block_size",
-            cache_aware(1, 1, 0),
-            cache_aware(1, 1, 1),
+            cache_aware(1, 1, Some(0)),
+            cache_aware(1, 1, Some(1)),
         ),
         (
             "virtual_nodes",

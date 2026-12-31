@@ -127,7 +127,7 @@ mod tests {
                 balance_rel_threshold: 1.5,
                 eviction_interval_secs: 30,
                 max_tree_size: 1000,
-                cache_block_size: 64,
+                cache_block_size: None,
             },
             None,
         );

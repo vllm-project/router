@@ -98,7 +98,7 @@ struct Router {
     balance_rel_threshold: f32,
     eviction_interval_secs: u64,
     max_tree_size: usize,
-    cache_block_size: usize,
+    cache_block_size: Option<usize>,
     max_payload_size: usize,
     wasm_middleware: Option<String>,
     wasm_middleware_sha256: Option<String>,
@@ -485,7 +485,7 @@ impl Router {
         prefill_session_affinity_ttl_secs = None,
         decode_session_affinity_ttl_secs = None,
         epd_config = None,
-        cache_block_size = 64,
+        cache_block_size = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -586,7 +586,7 @@ impl Router {
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
         epd_config: Option<String>,
-        cache_block_size: usize,
+        cache_block_size: Option<usize>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)

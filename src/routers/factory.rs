@@ -220,7 +220,7 @@ mod tests {
                 balance_rel_threshold: 1.5,
                 eviction_interval_secs: 120,
                 max_tree_size: 1_000_000,
-                cache_block_size: 64,
+                cache_block_size: None,
             }),
             decode_policy: Some(PolicyConfig::ConsistentHash { virtual_nodes: 160 }),
             session_affinity: crate::config::SessionAffinityMode::Hard,

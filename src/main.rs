@@ -208,9 +208,10 @@ struct CliArgs {
     #[arg(long, default_value_t = 1 << 25)]
     max_tree_size: usize,
 
-    /// Tokens per KV block that the vLLM workers reuse, for cache_aware
-    #[arg(long, default_value_t = 64)]
-    cache_block_size: usize,
+    /// Tokens per KV block that the vLLM workers reuse. If set, cache_aware
+    /// ranks prefix matches by full blocks instead of tokens.
+    #[arg(long)]
+    cache_block_size: Option<usize>,
 
     /// Softmax temperature for kv_aware (0 selects the minimum cost).
     #[arg(long, default_value_t = 0.0)]
@@ -1320,7 +1321,7 @@ mod tests {
 
     #[test]
     fn cache_block_size_reaches_the_cache_aware_policy() {
-        for (extra, expected) in [(&[][..], 64), (&["--cache-block-size", "16"], 16)] {
+        for (extra, expected) in [(&[][..], None), (&["--cache-block-size", "16"], Some(16))] {
             let base = [
                 "vllm-router",
                 "--worker-urls",
