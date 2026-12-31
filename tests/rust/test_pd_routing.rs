@@ -157,6 +157,58 @@ mod test_pd_routing {
         (router, (context, server, base))
     }
 
+    #[tokio::test]
+    async fn active_follows_committed_decode_for_multiple_prompts() {
+        use tower::ServiceExt;
+        use vllm_router_rs::{
+            core::WorkerType,
+            server::{build_app, AppState},
+        };
+        let reply = |label: &'static str| {
+            post(move || async move { ([("x-test-model", label)], Json(json!({"choices":[]}))) })
+        };
+        let workers =
+            pd_app(reply("unknown"), false).route("/other/v1/completions", reply("mock-model"));
+        let (router, (context, server, base)) =
+            start_pd(workers, Some((&Case::Stock, &KvPublisher::bind()))).await;
+        let other = BasicWorker::new(format!("{base}/other"), WorkerType::Decode)
+            .with_labels([("model_id".into(), "mock-model".into())].into());
+        context.worker_registry.register(Arc::new(other));
+        let app = build_app(
+            Arc::new(AppState {
+                router: Arc::from(router),
+                context,
+                concurrency_queue_tx: None,
+                router_manager: None,
+            }),
+            1024,
+            vec![],
+            vec![],
+            true,
+        );
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        // Equal load rotates the committed Decode while the provisional worker stays the same.
+        for _ in 0..2 {
+            let req = axum::http::Request::post("/v1/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"mock-model","prompt":[[1,2],[3,4]],"max_tokens":8}"#,
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{resp:?}");
+            let model = resp.headers()["x-test-model"].to_str().unwrap();
+            let scrape = recorder.handle().render();
+            assert!(scrape.contains(&format!(
+                "vllm_router_active_requests{{model=\"{model}\"}} 1"
+            )));
+        }
+        let scrape = recorder.handle().render();
+        assert!(scrape.contains(r#"vllm_router_pd_decode_commit_total{result="changed"} 1"#));
+        server.abort();
+    }
+
     #[derive(Default)]
     struct MockCalls {
         stages: Mutex<Vec<&'static str>>,

@@ -33,6 +33,7 @@ impl PdRuntime {
         commit: Option<&DecodeCommitInput>,
     ) -> Result<Response, PdRequestError> {
         if program_prefill.is_none() {
+            request_metrics::worker(decode_worker.as_ref());
             let bypass_request = (&request, path, headers);
             let workers = (&prefill_worker, &decode_worker);
             let bypass = self.try_prefill_bypass(bypass_request, workers, &attempt, commit, None);

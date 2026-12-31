@@ -1078,19 +1078,8 @@ pub fn build_app_with_request_tracing(
     )
 }
 
-/// Build the Axum application with optional WASM OnRequest middleware.
-pub fn build_app_with_wasm_middleware(
-    app_state: Arc<AppState>,
-    max_payload_size: usize,
-    request_id_headers: Vec<String>,
-    cors_allowed_origins: Vec<String>,
-    enable_transparent_proxy: bool,
-    enable_request_tracing: bool,
-    wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
-) -> Router {
-    // Layer order on the request path (outer → inner):
-    //   concurrency_limit → optional WASM OnRequest → handler
-    let mut protected_routes = Router::new()
+fn generation_routes(app_state: &AppState) -> Router<Arc<AppState>> {
+    Router::new()
         .route("/generate", post(generate))
         .route("/inference/v1/generate", post(inference_generate))
         .route(
@@ -1110,11 +1099,15 @@ pub fn build_app_with_wasm_middleware(
             },
         )
         .route("/v1/completions", post(v1_completions))
+        .route("/v1/responses", post(v1_responses))
+        .route("/v1/messages", post(v1_messages))
+}
+
+fn non_generation_routes() -> Router<Arc<AppState>> {
+    Router::new()
         .route("/rerank", post(rerank))
         .route("/v1/rerank", post(v1_rerank))
-        .route("/v1/responses", post(v1_responses))
         .route("/v1/embeddings", post(v1_embeddings))
-        .route("/v1/messages", post(v1_messages))
         .route("/v1/responses/{response_id}", get(v1_responses_get))
         .route(
             "/v1/responses/{response_id}/cancel",
@@ -1124,7 +1117,20 @@ pub fn build_app_with_wasm_middleware(
         .route(
             "/v1/responses/{response_id}/input",
             get(v1_responses_list_input_items),
-        );
+        )
+}
+
+fn protect_routes(
+    generation: bool,
+    app_state: &Arc<AppState>,
+    max_payload_size: usize,
+    wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
+) -> Router<Arc<AppState>> {
+    let mut protected_routes = if generation {
+        generation_routes(app_state)
+    } else {
+        non_generation_routes()
+    };
 
     if let Some(runtime) = wasm_runtime {
         protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
@@ -1140,6 +1146,32 @@ pub fn build_app_with_wasm_middleware(
         app_state.clone(),
         middleware::concurrency_limit_middleware,
     ));
+
+    // Start the gauge before admission so it includes the queue wait.
+    if generation {
+        protected_routes.route_layer(axum::middleware::from_fn_with_state(
+            app_state.context.clone(),
+            crate::routers::http::request_metrics::middleware,
+        ))
+    } else {
+        protected_routes
+    }
+}
+
+/// Build the Axum application with optional WASM OnRequest middleware.
+pub fn build_app_with_wasm_middleware(
+    app_state: Arc<AppState>,
+    max_payload_size: usize,
+    request_id_headers: Vec<String>,
+    cors_allowed_origins: Vec<String>,
+    enable_transparent_proxy: bool,
+    enable_request_tracing: bool,
+    wasm_runtime: Option<Arc<crate::wasm_middleware::WasmMiddlewareRuntime>>,
+) -> Router {
+    let protected_routes =
+        protect_routes(true, &app_state, max_payload_size, wasm_runtime.clone()).merge(
+            protect_routes(false, &app_state, max_payload_size, wasm_runtime),
+        );
 
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
