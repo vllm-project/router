@@ -6,7 +6,7 @@ use super::{
         dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, OutcomeStream,
         WorkerAttempt,
     },
-    sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
+    sse_forward_channel, unsupported_grpc_route, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
 use crate::backend::stream_output::output_frame_tracking;
 use crate::core::worker_canary::UserTraffic;
@@ -68,11 +68,7 @@ impl Router {
             // endpoints. Treat all other routes as client errors so they do not
             // count against healthy workers in circuit-breaker accounting.
             if !matches!(route, "/v1/chat/completions" | "/v1/completions") {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("gRPC backend currently supports /v1/chat/completions and /v1/completions, not {route}"),
-                )
-                    .into_response();
+                return unsupported_grpc_route(route);
             }
             let Some(prepared) = prepared else {
                 return (
