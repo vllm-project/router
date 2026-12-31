@@ -86,12 +86,18 @@ async fn scrape(
     .map_err(|_| "metrics scrape timed out".to_string())?
 }
 
+/// Returns no result when the registration retired while waiting for a slot.
 async fn sample_worker(
-    client: reqwest::Client,
+    registry: &WorkerRegistry,
+    client: &reqwest::Client,
     worker: Arc<dyn Worker>,
-) -> (Arc<dyn Worker>, Instant, Result<isize, String>) {
+) -> (Arc<dyn Worker>, Instant, Option<Result<isize, String>>) {
     let observed_at = Instant::now();
-    let result = scrape(&client, worker.as_ref(), SCRAPE_TIMEOUT, MAX_METRICS_BYTES).await;
+    let result = if registry.is_current(&worker) {
+        Some(scrape(client, worker.as_ref(), SCRAPE_TIMEOUT, MAX_METRICS_BYTES).await)
+    } else {
+        None
+    };
     (worker, observed_at, result)
 }
 
@@ -127,7 +133,7 @@ pub(super) async fn monitor(
         policy.retain_scheduler_gauges(|url| loads.contains_key(url));
         let scrapes = workers
             .into_iter()
-            .map(|worker| sample_worker(client.clone(), worker))
+            .map(|worker| sample_worker(&registry, &client, worker))
             .collect::<Vec<_>>();
         let mut results = stream::iter(scrapes).buffer_unordered(SCRAPE_CONCURRENCY);
         // Publish each result as it arrives so slow workers in later scrape
@@ -140,18 +146,24 @@ pub(super) async fn monitor(
                     None => break,
                 },
             };
+            // The registration can also retire while its scrape is in flight.
+            let result = result.filter(|_| registry.is_current(&worker));
             let sample = match result {
-                Ok(load) => {
+                Some(Ok(load)) => {
                     loads.insert(worker.url().to_string(), load);
                     Some(SchedulerGaugeLoad::new(&worker, load, observed_at))
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     loads.remove(worker.url());
                     tracing::warn!(
                         worker_url = worker.url(),
                         %error,
                         "Scheduler-gauge scrape failed; using local in-flight load"
                     );
+                    None
+                }
+                None => {
+                    loads.remove(worker.url());
                     None
                 }
             };
@@ -394,5 +406,101 @@ mod tests {
         task.await.unwrap();
         busy_server.abort();
         slow_server.abort();
+    }
+
+    #[tokio::test]
+    async fn scheduler_gauges_skip_workers_retired_while_queued_or_in_flight() {
+        let hits = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let seen = hits.clone();
+        let (release, gate) = watch::channel(false);
+        let app = axum::Router::new().route(
+            "/{worker}/metrics",
+            get(
+                move |axum::extract::Path(worker): axum::extract::Path<usize>| {
+                    seen.lock().unwrap().insert(worker);
+                    let mut gate = gate.clone();
+                    async move {
+                        gate.wait_for(|open| *open).await.unwrap();
+                        VALID
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let registry = Arc::new(WorkerRegistry::new());
+        // Two more workers than scrape slots, so two stay queued.
+        let workers = (0..SCRAPE_CONCURRENCY + 2)
+            .map(|index| -> Arc<dyn Worker> {
+                Arc::new(BasicWorker::new(
+                    format!("http://{address}/{index}"),
+                    WorkerType::Regular,
+                ))
+            })
+            .collect::<Vec<_>>();
+        for worker in &workers {
+            registry.register(worker.clone());
+        }
+        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let (tx, mut rx) = watch::channel(HashMap::new());
+        let task = tokio::spawn(monitor(
+            registry.clone(),
+            policy.clone(),
+            reqwest::Client::new(),
+            Duration::from_secs(60),
+            tx,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while hits.lock().unwrap().len() < SCRAPE_CONCURRENCY {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("every scrape slot must be in use");
+
+        let started = hits.lock().unwrap().clone();
+        let (in_flight, queued): (Vec<_>, Vec<_>) =
+            (0..workers.len()).partition(|index| started.contains(index));
+        assert_eq!(queued.len(), 2);
+        let retired = [in_flight[0], in_flight[1], queued[0], queued[1]];
+        for pair in retired.chunks(2) {
+            let url = workers[pair[0]].url().to_string();
+            registry.register(Arc::new(BasicWorker::new(url, WorkerType::Regular)));
+            registry.remove_by_url(workers[pair[1]].url());
+        }
+        release.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            *hits.lock().unwrap(),
+            started,
+            "a retired queued registration must not be scraped"
+        );
+        // Unregistered, so it only has router-local load.
+        let local: Arc<dyn Worker> =
+            Arc::new(BasicWorker::new("http://local".into(), WorkerType::Regular));
+        local.increment_load();
+        let loads = rx.borrow().clone();
+        for (index, worker) in workers.iter().enumerate() {
+            let is_retired = retired.contains(&index);
+            assert_eq!(
+                loads.get(worker.url()),
+                (!is_retired).then_some(&8),
+                "published load for worker {index}"
+            );
+            // The retired object itself would match a sample published for it.
+            assert_eq!(
+                policy.select_worker(&[worker.clone(), local.clone()], None),
+                Some(if is_retired { 0 } else { 1 }),
+                "policy sample for worker {index}"
+            );
+        }
+        drop(rx);
+        task.await.unwrap();
+        server.abort();
     }
 }
