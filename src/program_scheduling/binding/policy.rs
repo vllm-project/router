@@ -13,7 +13,7 @@ pub(crate) fn initial_policy(
     hash_virtual_nodes: u32,
 ) -> Box<dyn ProgramBindingPolicy> {
     match strategy {
-        ProgramBindingStrategy::ConsistentHash => {
+        ProgramBindingStrategy::ConsistentHash | ProgramBindingStrategy::KvAware => {
             Box::new(ConsistentHashBinding::new(hash_virtual_nodes))
         }
         ProgramBindingStrategy::ProgramRoundRobin => Box::new(RoundRobinBinding::default()),

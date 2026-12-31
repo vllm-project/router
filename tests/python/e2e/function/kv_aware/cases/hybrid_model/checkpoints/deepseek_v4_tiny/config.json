@@ -31,9 +31,9 @@
   "max_position_embeddings": 1048576,
   "mlp_bias": false,
   "mlp_layer_types": [
-    "sparse",
-    "sparse",
-    "sparse"
+    "hash_moe",
+    "moe",
+    "moe"
   ],
   "model_type": "deepseek_v4",
   "moe_intermediate_size": 2048,

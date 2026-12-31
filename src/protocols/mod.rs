@@ -123,6 +123,7 @@ pub(crate) mod prometheus_text {
     }
 }
 
+pub mod media;
 pub mod spec;
 pub mod validation;
 pub mod worker_spec;

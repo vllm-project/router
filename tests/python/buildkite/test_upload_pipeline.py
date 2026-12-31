@@ -2,6 +2,7 @@
 
 import copy
 import importlib.util
+import json
 import shlex
 from pathlib import Path
 
@@ -13,8 +14,21 @@ HTTP_PD_JOB = "pd-disagg-smoke"
 GRPC_PD_JOB = "grpc-pd-disagg-smoke"
 L4_JOBS = {HTTP_PD_JOB, GRPC_PD_JOB}
 H100_JOB = "kv-aware-hybrid-smoke"
+MOONCAKE_JOB = "mooncake-store-smoke"
 
 pytestmark = [pytest.mark.ready, pytest.mark.cpu]
+
+
+@pytest.fixture(autouse=True)
+def clear_build_flags(monkeypatch):
+    for key in (
+        "NIGHTLY",
+        "BUILDKITE_SOURCE",
+        "ROCM_ONLY",
+        "RUN_ROCM_XGMI",
+        "RUN_ROCM_RDMA",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture
@@ -65,7 +79,8 @@ def upload_test_steps(monkeypatch, upload_pipeline):
 
         assert upload_pipeline.main(args) == 0
         (uploaded,) = uploads
-        steps = list(_leaf_steps(yaml.safe_load(uploaded)["steps"]))
+        pipeline = yaml.safe_load(uploaded)
+        steps = list(_leaf_steps(pipeline["steps"]))
         assert all("source_file_dependencies" not in step for step in steps)
         return path, steps
 
@@ -181,11 +196,188 @@ def test_ready_upload_filters_l4_jobs(
     path, steps = upload_test_steps("upload-ready-pipeline", changed_files)
     selected_l4_jobs = {step["key"] for step in steps if step.get("key") in L4_JOBS}
     full_steps = _leaf_steps(yaml.safe_load(upload_pipeline.render(path))["steps"])
-    filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB}
-    assert [step for step in steps if step.get("key") != H100_JOB] == [
-        step for step in full_steps if step.get("key") not in filtered_keys
-    ]
+    filtered_keys = (L4_JOBS - expected_l4_jobs) | {H100_JOB, MOONCAKE_JOB}
+    assert [
+        step for step in steps if step.get("key") not in {H100_JOB, MOONCAKE_JOB}
+    ] == [step for step in full_steps if step.get("key") not in filtered_keys]
     assert selected_l4_jobs == expected_l4_jobs
+
+
+AGENTX_JOBS = {f"router-{target}-perf-e2e" for target in ("program", "smg", "dynamo")}
+POLICY_JOBS = {
+    "router-policy-perf-e2e",
+    "router-policy-pd-disagg-perf-e2e",
+}
+PERF_JOBS = POLICY_JOBS | AGENTX_JOBS | {"grpc-perf-e2e"}
+MORI_JOBS = {"pd-disagg-moriio-test", "pd-disagg-moriio-rdma-test"}
+POWER_OF_TWO_JOBS = {"pd-disagg-test", "grpc-pd-disagg-test"}
+PD_JOBS = POWER_OF_TWO_JOBS | MORI_JOBS
+PD_ROUTER_JOBS = PD_JOBS | AGENTX_JOBS | {"router-policy-pd-disagg-perf-e2e"}
+PYTEST_GPU_JOBS = PERF_JOBS | {"grpc-pd-disagg-test"}
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        (None, PERF_JOBS | PD_JOBS),
+        (["src/main.rs"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml", "src/logging.rs"], PERF_JOBS | PD_JOBS),
+        ([".buildkite/test-nightly.yml", "src/policies/kv_aware.rs"], POLICY_JOBS),
+        (
+            [
+                ".buildkite/test-nightly.yml",
+                "tests/python/e2e/perf/router_policy/cases/pd_merge_new.json",
+            ],
+            {"router-policy-perf-e2e"},
+        ),
+        (["tests/python/unit/test_example.py"], set()),
+        (["wit/router-middleware.wit"], set()),
+        (["src/policies/random.rs"], set()),
+        (["src/logging.rs"], set()),
+        (["src/admission/scheduler_admission.rs"], AGENTX_JOBS),
+        (["tests/python/e2e/perf/router_policy/competitors/launch.py"], AGENTX_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/data/agentx-l4-pd-merge-c8.jsonl"],
+            AGENTX_JOBS,
+        ),
+        (["tests/python/e2e/perf/l1_encode/test_l1_encode.py"], set()),
+        ([".buildkite/ci_mirror_hardwares.yml"], PERF_JOBS | PD_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/cases/pd_merge_new.json"],
+            {"router-policy-perf-e2e"},
+        ),
+        (["src/policies/consistent_hash.rs"], MORI_JOBS),
+        (["src/policies/power_of_two.rs"], POWER_OF_TWO_JOBS),
+        (["src/policies/kv_aware.rs"], POLICY_JOBS | AGENTX_JOBS),
+        (["src/kv_index/routing_provider.rs"], POLICY_JOBS | AGENTX_JOBS),
+        (["src/policies/cache_aware.rs"], PERF_JOBS - AGENTX_JOBS),
+        (["src/backend/grpc.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
+        (["src/routers/factory.rs"], PERF_JOBS | PD_JOBS),
+        (["src/policies/registry.rs"], PERF_JOBS | PD_JOBS),
+        (["src/routers/http/dp_utils.rs"], PERF_JOBS | PD_JOBS),
+        (["src/policies/factory.rs"], PD_ROUTER_JOBS),
+        (["src/routers/http/vllm_pd_router.rs"], PD_ROUTER_JOBS),
+        (["src/routers/http/pd_request_error.rs"], PD_ROUTER_JOBS),
+        (["src/routers/http/producer_stream.rs"], PERF_JOBS | {"grpc-pd-disagg-test"}),
+        (
+            ["src/routers/http/pd_kv_state.rs"],
+            AGENTX_JOBS | {"router-policy-pd-disagg-perf-e2e"},
+        ),
+        (
+            ["src/routers/http/router.rs"],
+            AGENTX_JOBS | {"grpc-perf-e2e", "router-policy-perf-e2e"},
+        ),
+        (["docker/Dockerfile.ci"], PERF_JOBS | POWER_OF_TWO_JOBS),
+        ([".buildkite/ci_apt_packages.conf"], PERF_JOBS | POWER_OF_TWO_JOBS),
+        ([".buildkite/scripts/install_packages.sh"], PERF_JOBS | PD_JOBS),
+        (["pytest.ini"], PYTEST_GPU_JOBS),
+        (["conftest.py"], PYTEST_GPU_JOBS),
+        (["tests/python/conftest.py"], PYTEST_GPU_JOBS),
+        (["tests/python/integration/conftest.py"], {"grpc-pd-disagg-test"}),
+        (["tests/python/helpers/fixtures/hardware.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/worker_manager.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/client.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/mark.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/ports.py"], PYTEST_GPU_JOBS),
+        (["tests/python/helpers/process.py"], PYTEST_GPU_JOBS),
+        (
+            ["tests/python/helpers/completion_validation.py"],
+            PYTEST_GPU_JOBS | {"pd-disagg-moriio-rdma-test"},
+        ),
+        (
+            ["tests/python/e2e/perf/router_policy/data/extract_agentx_ci.py"],
+            POLICY_JOBS | AGENTX_JOBS,
+        ),
+        (
+            ["src/policies/consistent_hash.rs", "src/policies/kv_aware.rs"],
+            MORI_JOBS | POLICY_JOBS | AGENTX_JOBS,
+        ),
+        (["tests/python/e2e/pd_disagg_vllm/run_accuracy_test.sh"], {"pd-disagg-test"}),
+        (
+            ["tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh"],
+            {"grpc-pd-disagg-test"},
+        ),
+        (
+            ["tests/python/e2e/pd_disagg_vllm/run_moriio_accuracy_test.sh"],
+            {"pd-disagg-moriio-test"},
+        ),
+        (["tests/python/e2e/perf/baseline.py"], PERF_JOBS),
+        (
+            ["tests/python/e2e/perf/router_policy/stack_launcher.py"],
+            POLICY_JOBS | AGENTX_JOBS,
+        ),
+        (["tests/python/e2e/perf/grpc/conftest.py"], {"grpc-perf-e2e"}),
+        (["benches/backend/bench_prefix_kvhit.py"], {"grpc-perf-e2e"}),
+        (["tests/python/e2e/pd_disagg_vllm/test_lm_eval_accuracy.py"], PD_JOBS),
+        (
+            ["tests/python/e2e/pd_disagg_vllm/run_moriio_rdma_accuracy_test.sh"],
+            {"pd-disagg-moriio-rdma-test"},
+        ),
+    ],
+)
+def test_nightly_pr_upload(changes, expected, upload_test_steps):
+    _, steps = upload_test_steps("upload-nightly-pipeline", changes)
+    assert {step["key"] for step in steps if "key" in step} == expected | {
+        "l1-encode-perf-e2e"
+    }
+    assert len(steps) == len(expected) + 4  # CPU jobs keep their existing conditions.
+
+
+@pytest.mark.parametrize(
+    ("layout", "job"),
+    [
+        ("pd_merge", "router-policy-perf-e2e"),
+        ("pd_disagg", "router-policy-pd-disagg-perf-e2e"),
+    ],
+)
+def test_nightly_policy_inputs_follow_layout(layout, job, upload_test_steps):
+    cases = ROOT / "tests/python/e2e/perf/router_policy/cases"
+    manifests = list(cases.glob(f"{layout}_*.json"))
+    assert manifests
+    inputs = set()
+    for manifest in manifests:
+        inputs.add(manifest.relative_to(ROOT).as_posix())
+        case = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        if "workload_from" not in case:
+            inputs.add(case["runtime"]["trace_path"])
+    for path in sorted(inputs):
+        _, steps = upload_test_steps("upload-nightly-pipeline", [path])
+        expected = {"l1-encode-perf-e2e", job}
+        if path.endswith(
+            (
+                "_cache_aware.json",
+                "_competitors.json",
+                "_program_kv_aware.json",
+                "agentx-l4-pd-decode-c8.jsonl",
+            )
+        ):
+            expected |= AGENTX_JOBS
+        assert {step["key"] for step in steps if "key" in step} == expected, path
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("BUILDKITE_SOURCE", "schedule"),
+        ("NIGHTLY", "1"),
+        ("ROCM_ONLY", "1"),
+        ("RUN_ROCM_XGMI", "1"),
+        ("RUN_ROCM_RDMA", "1"),
+    ],
+)
+def test_full_nightly_upload(variable, value, monkeypatch, upload_pipeline, capsys):
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST", "639")
+    monkeypatch.setenv("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "main")
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(
+        upload_pipeline.subprocess,
+        "check_output",
+        lambda *a, **kw: pytest.fail("unexpected git diff"),
+    )
+    path = ROOT / ".buildkite/test-nightly.yml"
+    assert upload_pipeline.main(["--filter-pr-changes", str(path)]) == 0
+    assert capsys.readouterr().out == upload_pipeline.render(path)
 
 
 @pytest.mark.parametrize(
@@ -196,7 +388,12 @@ def test_source_file_dependency_paths_exist(name):
     source = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
     for step in _leaf_steps(source["steps"]):
         for dependency in step.get("source_file_dependencies", []):
+            if name == "test-nightly.yml":
+                assert dependency not in {"src/", "wit/"}
             path = ROOT / dependency
+            if "*" in dependency:
+                assert any(p.is_file() for p in path.parent.glob(path.name)), dependency
+                continue
             exists = path.is_dir() if dependency.endswith("/") else path.is_file()
             assert exists, f"{name}: {step.get('key')} lists missing {dependency}"
 
@@ -370,6 +567,75 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
             },
         }
     ]
+
+
+@pytest.mark.parametrize("target", ["program", "smg", "dynamo"])
+def test_nightly_agentx_job(upload_pipeline, target):
+    pipeline = yaml.safe_load(
+        upload_pipeline.render(ROOT / ".buildkite/test-nightly.yml")
+    )
+    (step,) = [
+        item
+        for item in _leaf_steps(pipeline["steps"])
+        if item.get("key") == f"router-{target}-perf-e2e"
+    ]
+    pd = next(
+        item
+        for item in _leaf_steps(pipeline["steps"])
+        if item.get("key") == "router-policy-pd-disagg-perf-e2e"
+    )
+    for key in ("AGENTX_CELL_GAP_SEC", "AGENTX_PORT_SETTLE_SEC"):
+        assert step["env"][key] == pd["env"][key]
+    pod = step["plugins"][0]["kubernetes"]["podSpec"]
+    assert pod["containers"][0]["resources"]["limits"]["nvidia.com/gpu"] == 4
+    assert pod["nodeSelector"]["vllm.ai/ci-pool"] == "l4-isolated"
+    assert step["if"] == 'build.env("ROCM_ONLY") != "1"'
+    assert "image-build" in step["depends_on"]
+    command = "\n".join(step["command"])
+    if target == "program":
+        assert "test_router_policy_scenarios.py --program" in command
+        assert "competitors/install.sh" not in command
+    else:
+        assert command.index(f"competitors/install.sh {target}") < command.index(
+            f"test_router_policy_scenarios.py --competitor {target}"
+        )
+    assert "tests/python/e2e/results/perf/router_policy/**/*" in step["artifact_paths"]
+    assert "tests/python/e2e/run/perf/router_policy/c*-*/**/*" in step["artifact_paths"]
+
+
+@pytest.mark.parametrize(
+    "changed_files,selected",
+    [
+        (None, True),
+        (["src/kv_index/source/events/mooncake_store.rs"], True),
+        (["tests/python/e2e/function/mooncake_store/real_worker.py"], True),
+        (["tests/python/e2e/helpers/kv_runtime.py"], True),
+        (["docker/Dockerfile.ci"], True),
+        ([".buildkite/ci_apt_packages.conf"], True),
+        ([".buildkite/test-ready.yml"], False),
+        (
+            [
+                ".buildkite/test-ready.yml",
+                "tests/python/e2e/function/mooncake_store/real_worker.py",
+            ],
+            True,
+        ),
+        ([".buildkite/ci_mirror_hardwares.yml"], True),
+        ([".buildkite/scripts/upload_pipeline.py"], False),
+        (["tests/python/e2e/perf/baseline.py"], False),
+    ],
+)
+def test_ready_upload_selects_mooncake_smoke(
+    changed_files, selected, upload_test_steps
+):
+    _, steps = upload_test_steps("upload-ready-pipeline", changed_files)
+    jobs = [step for step in steps if step.get("key") == MOONCAKE_JOB]
+    assert bool(jobs) is selected
+    if jobs:
+        (job,) = jobs
+        assert job["depends_on"] == ["upload-ready-pipeline", "image-build"]
+        assert job["if"] == 'build.env("ROCM_ONLY") != "1"'
+        assert job["agents"]["queue"] == "l4-k8s"
 
 
 def test_l1_encode_uses_cpu_and_downloads_mock_build_artifact(upload_pipeline):

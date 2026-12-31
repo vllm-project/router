@@ -2,15 +2,17 @@
 //! resolves the live policy, target and exclusions after admission.
 use super::{placement::Destination, Router};
 use crate::backend::preprocess::{
-    http_cache_read_fallback, prepare_completion_direct_inputs, prepare_http_kv_inputs,
+    chat_render_endpoints_missing, http_cache_read_fallback, prepare_completion_direct_inputs,
+    prepare_http_kv_inputs,
 };
 use crate::core::Worker;
 use crate::kv_index::discovery::inferred_lora_name;
 use crate::metrics::RouterMetrics;
 use crate::policies::{
-    kv_aware_ops,
-    regular::{RegularRequest, SelectedWorker},
-    CompletionHistoryRequest, KvRequestTokens, LoadBalancingPolicy, WorkerTokenInputs,
+    cache_aware_policy, kv_aware_ops,
+    regular::{LegacyText, RegularRequest, SelectedWorker},
+    CompletionHistoryRequest, KvRequestTokens, LoadBalancingPolicy, ToolChatPrefix,
+    WorkerTokenInputs,
 };
 use crate::protocols::spec::{GenerationRequest, GrpcRequestRef};
 use crate::request_identity::{resolve_affinity_identity, StableIdentity};
@@ -32,11 +34,13 @@ pub(super) struct TypedPlacement<'a, T> {
     route: &'a str,
     model_id: Option<&'a str>,
     grpc_tokens: Option<&'a [u32]>,
+    cache_tokens: Option<&'a [u32]>,
     completion: Option<&'a CompletionRoute>,
     identity: OnceLock<Option<StableIdentity>>,
     cache_read_fallback: OnceLock<Option<&'static str>>,
     routing_text: OnceLock<String>,
     cache_key: OnceLock<String>,
+    tool_chat_fallback: OnceLock<Option<ConfirmedToolChat>>,
     http_inputs: Mutex<Option<Arc<PreparedHttpInputs>>>,
 }
 
@@ -46,7 +50,13 @@ struct PreparedHttpInputs {
     inputs: Option<Arc<WorkerTokenInputs>>,
 }
 
+struct ConfirmedToolChat {
+    key: Arc<str>,
+    workers: Mutex<HashMap<String, Arc<dyn Worker>>>,
+}
+
 impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         router: &'a Router,
         request: &'a T,
@@ -54,6 +64,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         route: &'a str,
         model_id: Option<&'a str>,
         grpc_tokens: Option<&'a [u32]>,
+        cache_tokens: Option<&'a [u32]>,
         completion: Option<&'a CompletionRoute>,
     ) -> Self {
         Self {
@@ -63,11 +74,13 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             route,
             model_id,
             grpc_tokens,
+            cache_tokens,
             completion,
             identity: OnceLock::new(),
             cache_read_fallback: OnceLock::new(),
             routing_text: OnceLock::new(),
             cache_key: OnceLock::new(),
+            tool_chat_fallback: OnceLock::new(),
             http_inputs: Mutex::new(None),
         }
     }
@@ -106,6 +119,41 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             }
             self.request.extract_text_for_routing()
         }))
+    }
+
+    fn confirm_tool_chat_fallback(
+        &self,
+        workers: &[Arc<dyn Worker>],
+    ) -> Option<&ConfirmedToolChat> {
+        let Some(GrpcRequestRef::Chat(chat)) = self.request.grpc_request() else {
+            return None;
+        };
+        if self.route != "/v1/chat/completions"
+            || chat.tools.as_ref().is_none_or(Vec::is_empty)
+            || !chat_render_endpoints_missing(
+                &self.router.worker_registry,
+                workers,
+                self.headers,
+                self.router.api_key.as_deref(),
+            )
+        {
+            return None;
+        }
+        let confirmed = self
+            .tool_chat_fallback
+            .get_or_init(|| {
+                Some(ConfirmedToolChat {
+                    key: Arc::from(chat.tool_chat_fallback_key()?),
+                    workers: Mutex::default(),
+                })
+            })
+            .as_ref()?;
+        confirmed.workers.lock().extend(
+            workers
+                .iter()
+                .map(|worker| (worker.url().to_owned(), worker.clone())),
+        );
+        Some(confirmed)
     }
 
     async fn http_tokens(
@@ -150,6 +198,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             Some(
                 prepare_http_kv_inputs(
                     &self.router.client,
+                    &self.router.worker_registry,
                     &pending,
                     self.headers,
                     &body,
@@ -190,11 +239,11 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         &self,
         policy: &dyn LoadBalancingPolicy,
         pin: Option<&SessionAffinity>,
-        target: Option<&str>,
+        target: Option<(&str, Option<&str>)>,
         excluded: &[String],
         attempt: u32,
         history: Option<&CompletionHistoryRequest>,
-    ) -> Option<SelectedWorker> {
+    ) -> Option<(SelectedWorker, Option<ToolChatPrefix>)> {
         let workers = self.router.available_workers(self.model_id);
         let kv = kv_aware_ops(policy);
         let keys = self.router.placement_keys(
@@ -221,7 +270,12 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             inferred_lora_name(&workers, self.request.get_model()?)
         });
         let http_inputs;
-        let tokens = if let Some(ids) = self.grpc_tokens {
+        let grpc_tokens = if policy.needs_cache_routing_key() {
+            self.cache_tokens.or(self.grpc_tokens)
+        } else {
+            self.grpc_tokens
+        };
+        let tokens = if let Some(ids) = grpc_tokens {
             // Only gRPC already owns the token IDs it sends. HTTP exact-token
             // facts are for admission and do not replace worker preparation.
             if kv.is_some() {
@@ -242,9 +296,9 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             KvRequestTokens::Shared(None)
         };
         let destination = match target {
-            Some(target) => Destination::Program {
+            Some((target, expected_model)) => Destination::Program {
                 target,
-                expected_model: self.model_id,
+                expected_model,
             },
             None => Destination::Native {
                 workers: &workers,
@@ -253,6 +307,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 session: keys.session.as_deref(),
             },
         };
+        let mut tool_chat = None;
         let selection = self.router.place(
             RegularRequest {
                 policy,
@@ -268,9 +323,38 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             self.request.get_model(),
             self.headers,
             self.request.session_affinity_key(),
-            // Typed requests use the same prepared text on both selection paths.
-            |_| self.legacy_text(policy).map(Cow::Borrowed),
+            |text| match text {
+                LegacyText::ToolChatFallback => {
+                    if let Some(confirmed) = self.confirm_tool_chat_fallback(&workers) {
+                        tool_chat = Some(confirmed);
+                        return (attempt == 0).then_some(Cow::Borrowed(confirmed.key.as_ref()));
+                    }
+                    if attempt != 0 {
+                        // An availability change invalidates the shared render
+                        // cache. The original proof can still credit a retry
+                        // served by one of those exact worker registrations.
+                        tool_chat = self.tool_chat_fallback.get().and_then(Option::as_ref);
+                    }
+                    None
+                }
+                _ => self.legacy_text(policy).map(Cow::Borrowed),
+            },
         )?;
+        let tool_chat_prefix = tool_chat.and_then(|confirmed| {
+            let is_confirmed = confirmed
+                .workers
+                .lock()
+                .get(selection.worker.url())
+                .is_some_and(|worker| Arc::ptr_eq(worker, &selection.worker));
+            if !is_confirmed {
+                return None;
+            }
+            cache_aware_policy(policy)?.tool_chat_prefix(
+                &workers,
+                confirmed.key.clone(),
+                self.model_id,
+            )
+        });
         if let Some((receipt, _, _)) = &selection.kv_receipt {
             let input_tokens = match tokens {
                 KvRequestTokens::Shared(ids) => ids.map(<[u32]>::len),
@@ -283,6 +367,6 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 input_tokens, "KV request selected"
             );
         }
-        Some(selection)
+        Some((selection, tool_chat_prefix))
     }
 }
