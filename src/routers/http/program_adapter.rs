@@ -3,6 +3,7 @@
 //! This module handles transport envelopes. Identity parsing and admission
 //! decisions happen before dispatch.
 
+use super::completion_output::is_failed_completion as is_error_frame;
 use super::sse::{sse_lines, FrameScanner};
 use crate::backend::EngineOutcomeObserver;
 use crate::program_core::{ProgramDispatch, ProgramUsageObservation};
@@ -327,7 +328,7 @@ impl SseUsageStripper {
                 // immediately. Retain their event type for error handling.
                 self.prefix_ends_cr = self.pending.ends_with(b"\r");
                 if let Some(name) = sse_event_name(&self.pending[..self.pending.len() - 1]) {
-                    self.error_event = name == b"error";
+                    self.error_event = matches!(name, b"error" | b"abort");
                 }
                 out.append(&mut self.pending);
             }
@@ -339,7 +340,7 @@ impl SseUsageStripper {
         let mut data = Vec::new();
         for (line, _) in sse_lines(&self.pending) {
             if let Some(name) = sse_event_name(line) {
-                self.error_event = name == b"error";
+                self.error_event = matches!(name, b"error" | b"abort");
             }
             if let Some(value) = data_field(line) {
                 data.extend_from_slice(value);
@@ -395,11 +396,6 @@ fn sse_event_name(line: &[u8]) -> Option<&[u8]> {
     }
     let value = line.strip_prefix(b"event:")?;
     Some(value.strip_prefix(b" ").unwrap_or(value))
-}
-
-fn is_error_frame(value: &Value) -> bool {
-    value.get("error").is_some_and(|error| !error.is_null())
-        || value.get("object").and_then(Value::as_str) == Some("error")
 }
 
 fn top_level_usage(value: &Value) -> Option<&Value> {
@@ -813,7 +809,12 @@ mod tests {
     fn usage_filter_joins_data_fields_and_preserves_other_events() {
         for eol in ["\n", "\r\n", "\r"] {
             let text = "data\ndata: {\"choices\":[{\"text\":\"hi\"}],\ndata: \"usage\":null}\n\n";
-            let error = "event: error\ndata: {\"usage\":{\"prompt_tokens\":3}}\n\n";
+            let error = concat!(
+                "event: error\ndata: {\"usage\":{\"prompt_tokens\":3}}\n\n",
+                "event: abort\ndata: {\"choices\":[],\"usage\":{}}\n\n",
+                "data: {\"type\":\"error\",\ndata: \"usage\":{}}\n\n",
+                "data: {\"usage\":{}}\nevent: abort\n\n",
+            );
             let usage = "id: 3\ndata\ndata: {\"choices\":[],\ndata\ndata: \"usage\":{\"prompt_tokens\":3}}\n\n";
             let done = "data: [DONE]\n\n";
             let wire = format!("{text}{error}{usage}{done}").replace('\n', eol);
