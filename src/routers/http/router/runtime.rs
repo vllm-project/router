@@ -7,11 +7,16 @@ use crate::core::{Worker, WorkerRegistry, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::policies::{
-    regular::SelectedWorker, HistoryObservation, KvRequestSlot, LoadBalancingPolicy,
+    regular::SelectedWorker, HistoryObservation, KvRequestSlot, LoadBalancingPolicy, ToolChatPrefix,
 };
+use crate::routers::http::completion_output::{is_failed_completion, OpenAiSseOutcome};
 use crate::routers::http::producer_stream::ProducerStream;
 use crate::routers::http::response_usage::observe_unavailable;
-use axum::{body::Body, http::StatusCode, response::Response};
+use axum::{
+    body::{Body, Bytes},
+    http::StatusCode,
+    response::Response,
+};
 use std::{
     pin::Pin,
     sync::{
@@ -69,23 +74,55 @@ impl Router {
             times_opened: worker.circuit_breaker().times_opened(),
             worker,
             registry: self.worker_registry.clone(),
+            tool_chat_prefix: None,
         }
     }
 }
 
-/// Reports one attempt to the worker's circuit breaker. Consumed on use, so an
-/// attempt is counted once.
+/// Reports one attempt to the worker's circuit breaker and records any tool-chat
+/// prefix from a successful response. Consumed on use, so an attempt is counted once.
 pub(super) struct WorkerOutcome {
     worker: Arc<dyn Worker>,
     registry: Arc<WorkerRegistry>,
+    tool_chat_prefix: Option<ToolChatPrefix>,
     /// How often the circuit had opened when the attempt was sent.
     times_opened: u64,
 }
 
 impl WorkerOutcome {
+    pub(super) fn with_tool_chat_prefix(mut self, prefix: Option<ToolChatPrefix>) -> Self {
+        self.tool_chat_prefix = prefix;
+        self
+    }
+
+    pub(super) fn observe_tool_chat_json(&mut self, status: StatusCode, body: &[u8]) {
+        if status.is_success() && self.tool_chat_prefix.is_some() {
+            let succeeded =
+                serde_json::from_slice(body).is_ok_and(|value| !is_failed_completion(&value));
+            if !succeeded {
+                self.tool_chat_prefix = None;
+            }
+        }
+    }
+
     /// A client error leaves a healthy worker available.
     pub(super) fn record_status(self, status: StatusCode) {
-        self.record(status.is_success() || status.is_client_error());
+        if status.is_success() {
+            self.record_successful_response();
+        } else {
+            self.record(status.is_client_error());
+        }
+    }
+
+    fn record_successful_response(mut self) {
+        if let Some(prefix) = self
+            .tool_chat_prefix
+            .take()
+            .filter(|_| self.registry.is_current(&self.worker))
+        {
+            prefix.record(self.worker.url());
+        }
+        self.record(true);
     }
 
     /// Only transitions invalidate the cached membership used for Program
@@ -107,6 +144,7 @@ impl WorkerOutcome {
 pub(super) struct OutcomeStream<S> {
     body: S,
     outcome: Option<WorkerOutcome>,
+    tool_chat_sse: Option<OpenAiSseOutcome>,
     /// The last poll had to wait, so everything the worker sent has been read.
     /// A slow client can't hold up the next poll: readers stop only after a chunk
     /// they can't pass on yet.
@@ -115,19 +153,24 @@ pub(super) struct OutcomeStream<S> {
 
 impl<S> OutcomeStream<S> {
     pub(super) fn new(body: S, outcome: Option<WorkerOutcome>) -> Self {
+        let tool_chat_sse = outcome
+            .as_ref()
+            .filter(|attempt| attempt.tool_chat_prefix.is_some())
+            .map(|_| OpenAiSseOutcome::new());
         Self {
             body,
             outcome,
+            tool_chat_sse,
             waiting_for_worker: false,
         }
     }
 }
 
-impl<S, T> futures_util::Stream for OutcomeStream<S>
+impl<S> futures_util::Stream for OutcomeStream<S>
 where
-    S: futures_util::Stream<Item = reqwest::Result<T>> + Unpin,
+    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Unpin,
 {
-    type Item = reqwest::Result<T>;
+    type Item = reqwest::Result<Bytes>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let item = Pin::new(&mut self.body).poll_next(cx);
@@ -138,10 +181,25 @@ where
             // The timeout is the worker's fault if it expired while waiting for the
             // worker. Otherwise it expired while a slow client held up the reads.
             Poll::Ready(Some(Err(error))) => error.is_timeout() && !was_waiting_for_worker,
-            _ => return item,
+            Poll::Ready(Some(Ok(bytes))) => {
+                if let Some(observer) = &mut self.tool_chat_sse {
+                    observer.observe_chunk(bytes);
+                }
+                return item;
+            }
+            Poll::Pending => return item,
         };
         if let Some(outcome) = self.outcome.take() {
-            outcome.record(success);
+            if matches!(&item, Poll::Ready(None))
+                && self
+                    .tool_chat_sse
+                    .take()
+                    .is_some_and(OpenAiSseOutcome::finish)
+            {
+                outcome.record_successful_response();
+            } else {
+                outcome.record(success);
+            }
         }
         item
     }
@@ -377,11 +435,12 @@ mod tests {
     use super::*;
     use crate::core::BasicWorker;
     use crate::policies::{
-        regular::RegularRequest, KvAwarePolicy, KvRequestTokens, RoundRobinPolicy,
+        regular::RegularRequest, CacheAwareConfig, CacheAwarePolicy, KvAwarePolicy,
+        KvRequestTokens, RoundRobinPolicy,
     };
 
     type TestBody =
-        OutcomeStream<futures_util::stream::Iter<std::vec::IntoIter<reqwest::Result<()>>>>;
+        OutcomeStream<futures_util::stream::Iter<std::vec::IntoIter<reqwest::Result<Bytes>>>>;
 
     /// A worker whose open circuit becomes half-open at once.
     fn worker_with_breaker(failure_threshold: u32) -> Arc<dyn Worker> {
@@ -401,6 +460,7 @@ mod tests {
             times_opened: worker.circuit_breaker().times_opened(),
             worker: worker.clone(),
             registry: Arc::new(WorkerRegistry::new()),
+            tool_chat_prefix: None,
         };
         let error = || reqwest::Client::new().get("https://").build().unwrap_err();
         let items = if broken { vec![Err(error())] } else { vec![] };
@@ -409,6 +469,47 @@ mod tests {
 
     fn finish_body(body: TestBody) {
         futures::executor::block_on(futures_util::StreamExt::count(body));
+    }
+
+    #[test]
+    fn tool_chat_prefix_requires_a_successful_attempt() {
+        let worker = worker_with_breaker(3);
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(worker.clone());
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..CacheAwareConfig::default()
+        });
+        let outcome = |key: &str| WorkerOutcome {
+            times_opened: worker.circuit_breaker().times_opened(),
+            worker: worker.clone(),
+            registry: registry.clone(),
+            tool_chat_prefix: policy.tool_chat_prefix(
+                std::slice::from_ref(&worker),
+                Arc::from(key),
+                None,
+            ),
+        };
+        let stream = |key, items: Vec<reqwest::Result<Bytes>>| {
+            OutcomeStream::new(futures_util::stream::iter(items), Some(outcome(key)))
+        };
+        let error = reqwest::Client::new().get("https://").build().unwrap_err();
+
+        outcome("rejected").record_status(StatusCode::TOO_MANY_REQUESTS);
+        drop(stream(
+            "abandoned",
+            vec![Ok(Bytes::from_static(b"data: [DONE]\n\n"))],
+        ));
+        finish_body(stream("broken", vec![Err(error)]));
+        finish_body(stream(
+            "completed",
+            vec![Ok(Bytes::from_static(b"data: [DONE]\n\n"))],
+        ));
+
+        for key in ["rejected", "abandoned", "broken"] {
+            assert_eq!(policy.tenant_prefix_credit(key, worker.url()), 0, "{key}");
+        }
+        assert_eq!(policy.tenant_prefix_credit("completed", worker.url()), 9);
     }
 
     /// Streams that started before the circuit opened must not decide whether the

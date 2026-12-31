@@ -604,10 +604,22 @@ def launch_worker(
 
     ``log_path`` also copies stdout into that file. Callers that omit it only
     stream to stderr.
+
+    Default ``MIMALLOC_ALLOW_THP=0`` unless the caller or the parent already
+    set it. mimalloc (and fastokens tables) otherwise advise transparent huge
+    pages; on a fragmented CI host a page fault can stall the Rust frontend
+    for tens of seconds (vllm-project/vllm#77484, vllm-project/router#847).
+    vLLM's own default only covers ``RemoteOpenAIServer``. Router PD jobs
+    start workers here, so they did not inherit it. Set ``MIMALLOC_ALLOW_THP=1``
+    to compare.
     """
     log_fp = _open_log(log_path)
+    worker_env = dict(env) if env else {}
+    worker_env.setdefault(
+        "MIMALLOC_ALLOW_THP", os.environ.get("MIMALLOC_ALLOW_THP", "0")
+    )
     try:
-        proc = _popen(cmd, env, prefix=log_prefix)
+        proc = _popen(cmd, worker_env, prefix=log_prefix)
     except BaseException:
         if log_fp is not None:
             log_fp.close()

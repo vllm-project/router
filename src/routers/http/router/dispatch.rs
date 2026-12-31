@@ -350,6 +350,9 @@ impl Router {
 
             let response = match res.bytes().await {
                 Ok(body) => {
+                    if let Some(outcome) = outcome.as_mut() {
+                        outcome.observe_tool_chat_json(status, &body);
+                    }
                     if let Some(attempt) = &kv_attempt {
                         observe_json_response(attempt, status, &body);
                     }
