@@ -4,7 +4,7 @@ use super::super::pd_request_error::{capture_upstream_error, PdPhase, PdRequestE
 use super::super::pd_types::{Loads, ProgramWork, Stage};
 use super::super::stage_metrics;
 use super::{
-    dp_utils, grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
+    grpc_decode_outcome, header_utils, otel_http, own_grpc_decode, pd_error_description,
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
     DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, PdAttempt, PdEndpoint,
     PdRequestContext, PdRuntime, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType,
@@ -329,6 +329,15 @@ impl PdRuntime {
         if !confirmed {
             return None;
         }
+        // Check only D before repricing and revalidating the registration.
+        // A refused attempt must leave the split retry free to check its own pair.
+        let mut local = prepared.clone();
+        if let Err(response) = self
+            .preflight_grpc(&mut local, None, decode.url(), Some(deadline))
+            .await
+        {
+            return Some(response);
+        }
         let prices = state.reprice_grpc_prefill(Stage::Decode, decode, request, prompts)?;
         let mut worker_limit = 0;
         let attempt = self.pd_router.pd_load.admit_program_if(
@@ -391,7 +400,7 @@ impl PdRuntime {
         RouterMetrics::record_pd_decode_request(decode.base_url());
         let rpc = self.grpc_frontend.dispatch_decode_observed(
             decode.url(),
-            prepared.clone(),
+            local,
             uuid::Uuid::new_v4().to_string(),
             Some(serde_json::json!({
                 "do_remote_prefill": false,
@@ -424,11 +433,26 @@ impl PdRuntime {
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
     ) -> reqwest::Result<reqwest::Response> {
         let _stage = stage_metrics::stage(stage_metrics::Stage::DecodeDispatch);
-        let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-        let builder = self.pd_router.client.post(url).bearer_auth(key);
-        let builder = builder.header("X-Request-Id", request_id).json(request);
+        let worker_api_key = self.worker_api_key();
+        let builder = self
+            .pd_router
+            .client
+            .post(url)
+            .header("X-Request-Id", request_id)
+            .json(request);
+        let builder = header_utils::apply_forwarded_request_headers(
+            builder,
+            headers,
+            header_utils::ForwardedRequestHeaders {
+                api_key: worker_api_key.as_deref(),
+                dp_rank: rank,
+                identity_encoding: true,
+                body_reencoded: true,
+                router_owned: &["x-request-id"],
+            },
+        );
         otel_http::prepare_client_request(
-            dp_utils::add_dp_rank_header(builder, rank),
+            builder,
             headers,
             ClientRequestOptions {
                 method: "POST",
@@ -458,6 +482,7 @@ impl PdRuntime {
             return skip_bypass("ineligible");
         }
         let config = feature.config;
+        let (prefill, own) = attempt.bypass_prefill_load(prefill);
         let capacity = || {
             config.p_busy_token_ratio?;
             let budgets = feature.budgets.read();
@@ -466,7 +491,7 @@ impl PdRuntime {
                 sample.owners.iter().all(|w| w.strong_count() > 0)
             } else {
                 sample.revision == self.pd_router.worker_registry.revision()
-                    && state.is_current_worker(prefill)
+                    && state.is_current_worker(&prefill)
             };
             (live && sample.observed.elapsed() <= REFRESH * 2).then_some(sample.tokens)?
         };
@@ -513,8 +538,6 @@ impl PdRuntime {
         }
 
         let p_key = (Stage::Prefill, PdEndpoint::for_worker(prefill.as_ref()));
-        // No prefill has been sent yet. Read the charge before the reservation locks.
-        let own = attempt.prefill_token_charge();
         let allows = |loads: &Loads| {
             if !idle(loads) || state.local_prefill_revision(decode.as_ref()) != revision {
                 return false;

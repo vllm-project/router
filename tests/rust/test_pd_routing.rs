@@ -497,6 +497,95 @@ mod test_pd_routing {
     }
 
     #[tokio::test]
+    async fn test_pd_decode_receives_continuous_usage_stats() {
+        let (bodies, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let decode = move |Json(body): Json<Value>| async move {
+            bodies.send(body).unwrap();
+            "data: [DONE]\n\n"
+        };
+        let (router, server) = mock_pd_router_with_mode(post(decode), false).await;
+        let options = json!({"include_usage": true, "continuous_usage_stats": true});
+        let request = serde_json::from_value(json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true,
+            "stream_options": options
+        }))
+        .unwrap();
+
+        let response = router.route_chat(None, &request, None).await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(received.recv().await.unwrap()["stream_options"], options);
+        server.abort();
+    }
+
+    /// Content frames count one prompt and the final frame counts the batch, as
+    /// in vLLM. Prefill reports 70 prompt tokens, 4 of them cached.
+    #[tokio::test]
+    async fn test_pd_batched_completion_keeps_per_prompt_continuous_usage() {
+        use axum::{http::Method, response::IntoResponse};
+
+        let decode = |Json(_): Json<Value>| async {
+            let frames = [
+                json!({"choices": [{"index": 0, "text": "a"}],
+                       "usage": {"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31}}),
+                json!({"choices": [{"index": 1, "text": "b"}],
+                       "usage": {"prompt_tokens": 40, "completion_tokens": 1, "total_tokens": 41}}),
+                json!({"choices": [],
+                       "usage": {"prompt_tokens": 70, "completion_tokens": 2, "total_tokens": 72}}),
+            ];
+            let body: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
+            (
+                [("content-type", "text/event-stream")],
+                body + "data: [DONE]\n\n",
+            )
+                .into_response()
+        };
+        let (router, server) = mock_pd_router_with_mode(post(decode), true).await;
+        let send = |prompt: Value| {
+            let request = json!({
+                "model": "test", "prompt": prompt, "stream": true, "max_tokens": 1,
+                "stream_options": {"include_usage": true, "continuous_usage_stats": true}
+            });
+            let router = &router;
+            async move {
+                let response = router
+                    .route_transparent(None, "/v1/completions", &Method::POST, request)
+                    .await;
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .split("\n\n")
+                    .filter_map(|frame| frame.strip_prefix("data: "))
+                    .filter(|data| *data != "[DONE]")
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap()["usage"].clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+        // A batch uses Prefill only after one request has learned the NIXL push identity.
+        send(json!("warm up")).await;
+        for prompt in [
+            json!(["first", "second"]),
+            json!([vec![1; 30], vec![2; 40]]),
+        ] {
+            assert_eq!(
+                send(prompt).await,
+                [
+                    json!({"prompt_tokens": 30, "completion_tokens": 1, "total_tokens": 31}),
+                    json!({"prompt_tokens": 40, "completion_tokens": 1, "total_tokens": 41}),
+                    // The cached count comes from Prefill, so both stages ran.
+                    json!({"prompt_tokens": 70, "completion_tokens": 2, "total_tokens": 72,
+                           "prompt_tokens_details": {"cached_tokens": 4}}),
+                ]
+            );
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn test_pd_usage_through_sequential_and_nixl_push_router() {
         use axum::{
             http::{Method, StatusCode, Uri},

@@ -1,0 +1,19 @@
+{
+  "id": "pd_merge_program_kv_aware",
+  "workload_from": "pd_merge_competitors.json",
+  "router_params": {
+    "protocol": "grpc",
+    "policy": "program_ttl_kv_aware_capacity_first",
+    "balance_abs_threshold": 5,
+    "retention_seconds": 2.0,
+    "program_scheduling": {
+      "binding_strategy": "kv_aware",
+      "token_capacity_per_dp_rank": 87376,
+      "max_active_programs_per_target": 2,
+      "metrics_interval_seconds": 0.1,
+      "enable_batch_gain_admission": false,
+      "max_acting_ttl_seconds": 2.0,
+      "capacity_first_binding": true
+    }
+  }
+}

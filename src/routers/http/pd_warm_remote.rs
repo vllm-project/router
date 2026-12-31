@@ -2,7 +2,6 @@
 //! Metadata is engine-owned and single-use. Neither leases nor cost estimates grant capacity.
 use super::stage_metrics::{self, Stage};
 use super::{
-    dp_utils,
     pd_program_adapter::{check_queue_deadline, PdObservations, PdProgramExecution},
     pd_types::PendingPrefill,
     program_adapter::ProgramCompletion,
@@ -85,6 +84,7 @@ struct WarmRemoteState {
 #[derive(Debug)]
 pub(super) struct PdWarmRemoteRuntime {
     pub config: PdProgramSchedulingConfig,
+    worker_api_key: Option<String>,
     state: Mutex<WarmRemoteState>,
     loss_epoch: std::sync::atomic::AtomicU64,
     event_tracking: std::sync::atomic::AtomicBool,
@@ -93,10 +93,22 @@ impl PdWarmRemoteRuntime {
     pub fn new(config: PdProgramSchedulingConfig) -> Self {
         Self {
             config,
+            worker_api_key: None,
             state: Mutex::new(WarmRemoteState::default()),
             loss_epoch: std::sync::atomic::AtomicU64::new(crate::kv_index::signal_loss_epoch()),
             event_tracking: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    pub fn with_worker_api_key(mut self, worker_api_key: Option<String>) -> Self {
+        self.worker_api_key = worker_api_key;
+        self
+    }
+    fn engine_api_key(&self) -> Option<String> {
+        self.worker_api_key.clone().or_else(|| {
+            std::env::var("OPENAI_API_KEY")
+                .ok()
+                .filter(|key| !key.is_empty())
+        })
     }
     pub fn set_event_tracking(&self, enabled: bool) {
         self.event_tracking
@@ -148,7 +160,15 @@ impl PdWarmRemoteRuntime {
                 return Ok(identity);
             }
         }
-        let identity = identify_uncached(client, target, headers, &self.config).await?;
+        let worker_api_key = self.engine_api_key();
+        let identity = identify_uncached(
+            client,
+            target,
+            headers,
+            worker_api_key.as_deref(),
+            &self.config,
+        )
+        .await?;
         {
             let mut state = self.state.lock();
             state
@@ -407,58 +427,50 @@ fn bounded_metadata(params: &Value, max: usize) -> bool {
 /// back to the cold path, so do not stall a turn for the engine-core queue.
 const CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Resolve the Authorization header for engine calls: the operator key wins,
-/// and the client's own header is the fallback.
-fn engine_authorization(
-    headers: Option<&HeaderMap>,
-    operator_key: Option<&str>,
-) -> Option<axum::http::HeaderValue> {
-    operator_key
-        .filter(|key| !key.is_empty())
-        .and_then(|key| axum::http::HeaderValue::from_str(&format!("Bearer {key}")).ok())
-        .or_else(|| {
-            headers
-                .and_then(|h| h.get(axum::http::header::AUTHORIZATION))
-                .cloned()
-        })
-}
-
 fn builder(
     client: &reqwest::Client,
     target: &ProgramTarget,
     path: &str,
     headers: Option<&HeaderMap>,
+    worker_api_key: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    let mut b = dp_utils::add_dp_rank_header(
-        client.post(format!("{}{path}", target.base_url)),
-        target.dp_rank,
-    )
-    .header("X-Request-Id", uuid::Uuid::new_v4().to_string());
-    // The native two-stage path authenticates to the engines with the
-    // operator's OPENAI_API_KEY. Match it when configured, and otherwise
-    // fall back to the client's Authorization so client-key deployments
-    // keep working.
-    let operator_key = std::env::var("OPENAI_API_KEY").ok();
-    if let Some(auth) = engine_authorization(headers, operator_key.as_deref()) {
-        b = b.header(axum::http::header::AUTHORIZATION, auth);
-    }
+    let b = client
+        .post(format!("{}{path}", target.base_url))
+        .header("X-Request-Id", uuid::Uuid::new_v4().to_string());
+    let b = header_utils::apply_forwarded_request_headers(
+        b,
+        headers,
+        header_utils::ForwardedRequestHeaders {
+            api_key: worker_api_key,
+            dp_rank: target.dp_rank,
+            identity_encoding: true,
+            body_reencoded: true,
+            router_owned: &["x-request-id"],
+        },
+    );
     header_utils::propagate_trace_headers(b, headers)
 }
 async fn identify_uncached(
     client: &reqwest::Client,
     target: &ProgramTarget,
     headers: Option<&HeaderMap>,
+    worker_api_key: Option<&str>,
     config: &PdProgramSchedulingConfig,
 ) -> Result<EngineIdentity, String> {
-    let mut b = dp_utils::add_dp_rank_header(
-        client.get(format!("{}/pd_capabilities", target.base_url)),
-        target.dp_rank,
-    )
-    .timeout(CAPABILITY_PROBE_TIMEOUT);
-    let operator_key = std::env::var("OPENAI_API_KEY").ok();
-    if let Some(auth) = engine_authorization(headers, operator_key.as_deref()) {
-        b = b.header(axum::http::header::AUTHORIZATION, auth);
-    }
+    let b = client
+        .get(format!("{}/pd_capabilities", target.base_url))
+        .timeout(CAPABILITY_PROBE_TIMEOUT);
+    let b = header_utils::apply_forwarded_request_headers(
+        b,
+        headers,
+        header_utils::ForwardedRequestHeaders {
+            api_key: worker_api_key,
+            dp_rank: target.dp_rank,
+            identity_encoding: true,
+            body_reencoded: true,
+            router_owned: &["x-request-id"],
+        },
+    );
     let response = crate::otel_http::send_request(b)
         .await
         .map_err(|_| "PD capability endpoint unavailable")?;
@@ -549,11 +561,13 @@ async fn read_bounded(
     Ok(bytes)
 }
 #[allow(clippy::result_large_err)]
+#[allow(clippy::too_many_arguments)]
 async fn prefill(
     client: &reqwest::Client,
     p: &ProgramTarget,
     request: &Value,
     headers: Option<&HeaderMap>,
+    worker_api_key: Option<&str>,
     params: Option<&Value>,
     config: &PdProgramSchedulingConfig,
     deadline: tokio::time::Instant,
@@ -572,7 +586,7 @@ async fn prefill(
     r["kv_transfer_params"] = params
         .cloned()
         .unwrap_or_else(|| json!({"do_remote_prefill":false,"do_remote_decode":true}));
-    let request = builder(client, p, "/v1/completions", headers).json(&r);
+    let request = builder(client, p, "/v1/completions", headers, worker_api_key).json(&r);
     // Retry admission and request preparation can consume the remaining budget.
     check_queue_deadline(deadline).map_err(|_| PrefillError::QueueTimeout)?;
     let prefill_stage = stage_metrics::stage(Stage::PrefillDispatch);
@@ -605,6 +619,7 @@ async fn local_prefix(
     d: &ProgramTarget,
     request: &Value,
     headers: Option<&HeaderMap>,
+    worker_api_key: Option<&str>,
     engine: &EngineIdentity,
     max: usize,
 ) -> Option<usize> {
@@ -619,7 +634,7 @@ async fn local_prefix(
     r["kv_transfer_params"] =
         json!({"pd_probe_only":true,"do_remote_decode":false,"do_remote_prefill":false});
     let response = crate::otel_http::send_request(
-        builder(client, d, "/v1/completions", headers)
+        builder(client, d, "/v1/completions", headers, worker_api_key)
             .timeout(Duration::from_secs(2))
             .json(&r),
     )
@@ -1190,24 +1205,52 @@ mod tests {
         }
     }
     #[test]
-    fn engine_authorization_prefers_operator_key_then_client_header() {
-        use axum::http::{header::AUTHORIZATION, HeaderValue};
+    fn builder_forwards_client_headers_with_router_key_precedence() {
+        use axum::http::HeaderValue;
+        let target = ProgramTarget {
+            id: "d@1".into(),
+            base_url: "https://decode.invalid".into(),
+            dp_rank: Some(1),
+        };
+        let client = reqwest::Client::new();
         let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer client-key"));
-        assert_eq!(
-            engine_authorization(Some(&headers), Some("op-key")),
-            Some(HeaderValue::from_static("Bearer op-key"))
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer client-key"),
         );
-        assert_eq!(
-            engine_authorization(Some(&headers), None),
-            Some(HeaderValue::from_static("Bearer client-key"))
-        );
-        assert_eq!(
-            engine_authorization(None, Some("op-key")),
-            Some(HeaderValue::from_static("Bearer op-key"))
-        );
-        assert_eq!(engine_authorization(None, None), None);
-        assert_eq!(engine_authorization(None, Some("")), None);
+        headers.insert("x-data-parallel-rank", HeaderValue::from_static("0"));
+        headers.insert("x-request-id", HeaderValue::from_static("client-id"));
+        headers.insert("x-tenant", HeaderValue::from_static("acme"));
+        headers.insert("content-encoding", HeaderValue::from_static("gzip"));
+        headers.insert("content-digest", HeaderValue::from_static("sha-256=stale"));
+
+        let request = builder(
+            &client,
+            &target,
+            "/v1/completions",
+            Some(&headers),
+            Some("router-key"),
+        )
+        .build()
+        .unwrap();
+        let sent = request.headers();
+        assert_eq!(sent["authorization"], "Bearer router-key");
+        assert_eq!(sent["x-data-parallel-rank"], "1");
+        assert_eq!(sent["accept-encoding"], "identity");
+        assert_eq!(sent["x-tenant"], "acme");
+        assert_eq!(sent.get_all("x-request-id").iter().count(), 1);
+        assert_ne!(sent["x-request-id"], "client-id");
+        for dropped in ["content-encoding", "content-digest", "host"] {
+            assert!(
+                !sent.contains_key(dropped),
+                "{dropped} must not be forwarded"
+            );
+        }
+
+        let fallback = builder(&client, &target, "/v1/completions", Some(&headers), None)
+            .build()
+            .unwrap();
+        assert_eq!(fallback.headers()["authorization"], "Bearer client-key");
     }
     #[test]
     fn invalidate_target_without_rank_clears_all_cached_identities_for_base() {

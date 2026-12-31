@@ -7,12 +7,19 @@ use super::worker_canary::RetiredTraffic;
 use crate::config::WorkerMetricLabel;
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
+use lru::LruCache;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, RwLock,
 };
+use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
+
+const MISSING_PREPARATION_TTL: Duration = Duration::from_secs(60);
+const MISSING_PREPARATION_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
 /// Registration checks and execution permits must use the same endpoint identity.
 pub(crate) fn pd_base_url(base: &str) -> String {
@@ -125,6 +132,7 @@ pub struct WorkerRegistry {
 
     /// Monotonic topology and availability revision for read-side caches.
     revision: Arc<AtomicU64>,
+    missing_preparation_endpoints: parking_lot::Mutex<LruCache<String, (u64, Instant)>>,
     canary: parking_lot::Mutex<Option<RetiredTraffic>>,
 
     /// Serialize ownership transfers, including concurrent first registration
@@ -159,6 +167,9 @@ impl WorkerRegistry {
             registration_order: Arc::new(RwLock::new(Vec::new())),
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
+            missing_preparation_endpoints: parking_lot::Mutex::new(LruCache::new(
+                MISSING_PREPARATION_CAPACITY,
+            )),
             canary: parking_lot::Mutex::new(None),
             mutation_lock: parking_lot::Mutex::new(WorkerLoadSlots {
                 label,
@@ -461,6 +472,24 @@ impl WorkerRegistry {
     /// Current worker topology and availability revision.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn preparation_endpoint_missing(&self, endpoint: &str, revision: u64) -> bool {
+        self.missing_preparation_endpoints
+            .lock()
+            .get(endpoint)
+            .is_some_and(|&(recorded, expires)| recorded == revision && Instant::now() < expires)
+    }
+
+    pub(crate) fn remember_missing_preparation_endpoint(&self, endpoint: String, revision: u64) {
+        let mut missing = self.missing_preparation_endpoints.lock();
+        // A probe started before a registration change cannot mark its replacement.
+        if self.revision() == revision {
+            missing.put(
+                endpoint,
+                (revision, Instant::now() + MISSING_PREPARATION_TTL),
+            );
+        }
     }
 
     /// Invalidate target caches after topology or availability changes.

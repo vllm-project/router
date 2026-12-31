@@ -82,6 +82,7 @@ impl AuthorizationCheck {
 }
 
 type GenerateReply = Result<Vec<Result<GenerateResponse, Status>>, Status>;
+type ReplyFor = fn(&GenerateRequest) -> Result<GenerateResponse, tonic::Code>;
 
 #[derive(Clone)]
 pub struct MockVllmRs {
@@ -109,6 +110,8 @@ pub struct MockVllmRs {
     pub abort_gate: Option<Arc<tokio::sync::Semaphore>>,
     /// After `hold_after` recorded requests, wait until [`HoldGate::release`].
     pub hold: Option<HoldGate>,
+    /// Restrict the gate to a prompt so later requests can still complete.
+    pub hold_prompt_token: Option<u32>,
     /// Credential gate applied to Health, Inference and Control RPCs.
     /// Default accepts everything.
     pub authorization: AuthorizationCheck,
@@ -118,10 +121,15 @@ pub struct MockVllmRs {
     /// Transient GetServerInfo failures before a successful reply. Health
     /// still reports SERVING so startup can pass the shared host probe.
     pub server_info_failures_remaining: Arc<AtomicUsize>,
+    /// Install after startup to hold subsequent GetModelInfo calls.
+    pub model_info_gate: Arc<std::sync::OnceLock<HoldGate>>,
     pub served_model_name: String,
+    pub reasoning_parser: String,
     pub served_model_aliases: Vec<String>,
     pub supports_token_ids_input: bool,
     pub next_generate: Arc<Mutex<Option<GenerateReply>>>,
+    /// Build a response from this call's payload, independent of arrival order.
+    pub reply_for: Option<ReplyFor>,
     /// Keep answering with `next_generate` instead of using it once.
     pub repeat_generate: bool,
     /// Remaining prefill tokens to stream before the output frames.
@@ -161,6 +169,11 @@ impl HoldGate {
         self.released.send_replace(true);
     }
 
+    /// Start another hold wave after all previously blocked requests have finished.
+    pub fn rearm(&self) {
+        self.released.send_replace(false);
+    }
+
     pub async fn wait(&self) {
         let seen = self.seen.fetch_add(1, Ordering::SeqCst);
         if self.hold_after == 0 || seen < self.hold_after {
@@ -193,17 +206,22 @@ impl Default for MockVllmRs {
             progress: Vec::new(),
             progress_gate: None,
             hold: None,
+            hold_prompt_token: None,
             authorization: AuthorizationCheck::default(),
             control_calls: Default::default(),
             server_info: pb::ServerInfo {
                 engine_version: "0.30.0".into(),
+                proto_version: "0.6.0".into(),
                 ..Default::default()
             },
             server_info_failures_remaining: Arc::new(AtomicUsize::new(0)),
+            model_info_gate: Default::default(),
             served_model_name: String::new(),
+            reasoning_parser: "qwen3".into(),
             served_model_aliases: Vec::new(),
             supports_token_ids_input: true,
             next_generate: Default::default(),
+            reply_for: None,
             repeat_generate: false,
         }
     }
@@ -247,6 +265,16 @@ pub struct MockVllmRsServer {
 }
 
 impl MockVllmRsServer {
+    pub fn control_count(&self, method: &str) -> usize {
+        self.state
+            .control_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| *name == method)
+            .count()
+    }
+
     pub fn assert_control_authorization(&self, expected: &[&str]) {
         let calls = self.state.control_calls.lock().unwrap();
         for (method, authorized) in calls.iter() {
@@ -414,6 +442,7 @@ impl Inference for MockVllmRs {
             .map(str::to_string);
         self.authorization.verify(&request)?;
         let req = request.into_inner();
+        let custom = self.reply_for.map(|reply| reply(&req));
         let request = req.clone();
         let (token_ids, had_text_prompt) = match req.prompt {
             Some(generate_request::Prompt::TokenIds(TokenIds { ids })) => (ids, false),
@@ -469,8 +498,15 @@ impl Inference for MockVllmRs {
         if let Some(reply) = reply {
             return Ok(Response::new(Box::pin(tokio_stream::iter(reply?))));
         }
-        if let Some(hold) = &self.hold {
+        if let Some(hold) = self.hold.as_ref().filter(|_| {
+            self.hold_prompt_token
+                .is_none_or(|id| token_ids.first() == Some(&id))
+        }) {
             hold.wait().await;
+        }
+        if let Some(result) = custom {
+            let frame = result.map_err(|code| Status::new(code, "mock worker rejection"))?;
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(frame)]))));
         }
 
         let (tx, rx) = mpsc::channel(4);
@@ -573,6 +609,12 @@ impl Inference for MockVllmRs {
 }
 
 impl MockVllmRs {
+    pub fn with_proto_version(version: &str) -> Self {
+        let mut state = Self::default();
+        state.server_info.proto_version = version.into();
+        state
+    }
+
     fn verify_control<T>(&self, method: &'static str, request: &Request<T>) -> Result<(), Status> {
         let result = self.authorization.verify(request);
         self.control_calls
@@ -607,9 +649,13 @@ macro_rules! mock_control {
                 request: Request<pb::GetModelInfoRequest>,
             ) -> Result<Response<pb::ModelInfo>, Status> {
                 self.verify_control("GetModelInfo", &request)?;
+                if let Some(gate) = self.model_info_gate.get() {
+                    gate.wait().await;
+                }
                 Ok(Response::new(pb::ModelInfo {
                     model_id: "mock-model".into(),
                     served_model_name: self.served_model_name.clone(),
+                    reasoning_parser: self.reasoning_parser.clone(),
                     served_model_aliases: self.served_model_aliases.clone(),
                     supports_token_ids_input: self.supports_token_ids_input,
                     ..Default::default()

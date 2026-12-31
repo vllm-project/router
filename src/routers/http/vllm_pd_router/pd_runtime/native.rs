@@ -318,6 +318,9 @@ impl PdRuntime {
         } else {
             let routing_stage = stage_metrics::stage(MetricStage::Route);
             // Direct URL mode - use worker registry, filtered by availability
+            if let Some(state) = &self.pd_router.kv_state {
+                state.start_prefill_observer();
+            }
             let all_prefill = self.pd_router.worker_registry.get_prefill_workers();
             let prefill_workers: Vec<Arc<dyn Worker>> = all_prefill
                 .iter()
