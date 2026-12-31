@@ -1,5 +1,5 @@
 //! Router-side time to first output, including time in the admission queue.
-use super::completion_output::CompletionOutputObserver;
+use super::completion_output::{is_failed_completion, CompletionOutputObserver};
 use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use std::{cell::Cell, ops::ControlFlow, time::Instant};
@@ -38,12 +38,17 @@ pub(crate) async fn observe_response(request: Request, next: Next) -> Response {
             {
                 return response;
             }
+            let remaining = response
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse().ok());
             response.map(|body| {
                 Body::new(FirstOutput {
                     body,
                     route,
                     started,
                     output: CompletionOutputObserver::new(false),
+                    remaining,
                 })
             })
         })
@@ -55,6 +60,7 @@ struct FirstOutput {
     route: &'static str,
     started: Instant,
     output: CompletionOutputObserver,
+    remaining: Option<u64>,
 }
 
 impl CompletionOutputObserver {
@@ -85,7 +91,7 @@ impl CompletionOutputObserver {
                 return ControlFlow::Break(false);
             };
             let kind = value["type"].as_str().unwrap_or_default();
-            if terminal(kind) || super::response_usage::is_failed_response(&value) {
+            if terminal(kind) || is_failed_completion(&value) {
                 return ControlFlow::Break(false);
             }
             let text = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.is_empty());
@@ -100,9 +106,6 @@ impl CompletionOutputObserver {
                 ) && text(&value["delta"])
             } else {
                 let choices = value["choices"].as_array().map_or(&[][..], Vec::as_slice);
-                if choices.iter().any(|c| c["finish_reason"] == "error") {
-                    return ControlFlow::Break(false);
-                }
                 choices.iter().any(|choice| {
                     if route == "/v1/completions" {
                         return text(&choice["text"]);
@@ -138,10 +141,19 @@ impl HttpBody for FirstOutput {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         let route = self.route;
         let output = match &frame {
-            Poll::Ready(Some(Ok(f))) => f
-                .data_ref()
-                .is_some_and(|data| self.output.observe_ttft(route, Some(data))),
-            Poll::Ready(None) => self.output.observe_ttft(route, None),
+            Poll::Ready(Some(Ok(f))) => f.data_ref().is_some_and(|data| {
+                // Hyper can stop polling at Content-Length. Resolve a pending CR on that byte.
+                let last = match self.remaining {
+                    Some(n) => {
+                        self.remaining = n.checked_sub(data.len() as u64);
+                        self.remaining == Some(0)
+                    }
+                    None => self.body.is_end_stream(),
+                };
+                self.output.observe_ttft(route, Some(data))
+                    || (last && self.output.observe_ttft(route, None))
+            }),
+            Poll::Ready(None) if self.remaining.is_none() => self.output.observe_ttft(route, None),
             _ => false,
         };
         if output {
@@ -261,6 +273,46 @@ mod tests {
                 )
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn fixed_length_stream_resolves_the_last_cr_without_an_eof_poll() {
+        let mut event = br#"data: {"choices":[{"delta":{"content":"ok"}}]}"#.to_vec();
+        event.resize(1024 * 1024 - 2, b' ');
+        event.extend_from_slice(b"\r\r");
+        let len = event.len();
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let app = Router::new()
+            .route(
+                CHAT,
+                post(move || async move {
+                    http_stream(false);
+                    let chunk = Ok::<_, std::io::Error>(bytes::Bytes::from(event));
+                    Response::builder()
+                        .header(http::header::CONTENT_LENGTH, len)
+                        .body(Body::from_stream(futures_util::stream::iter([chunk])))
+                        .unwrap()
+                }),
+            )
+            .route_layer(axum::middleware::from_fn(observe_response));
+        let req = Request::post(CHAT).body(Body::empty()).unwrap();
+        let mut body = app.oneshot(req).await.unwrap().into_body();
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .data_ref()
+                .unwrap()
+                .len(),
+            len
+        );
+        drop(body);
+        assert!(recorder
+            .handle()
+            .render()
+            .contains("vllm_router_ttft_seconds_count"));
     }
 
     #[tokio::test]

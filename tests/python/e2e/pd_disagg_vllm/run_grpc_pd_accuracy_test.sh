@@ -11,6 +11,13 @@
 #     bash tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
 set -euo pipefail
 
+# Keep the Rust frontend off transparent huge pages. On CI hosts with
+# fragmented memory, faulting them in can stall the process for tens of
+# seconds (vllm-project/vllm#77484, vllm-project/router#847). These scripts
+# do not go through vLLM's RemoteOpenAIServer, so they do not inherit that
+# default. Override with MIMALLOC_ALLOW_THP=1 to compare.
+export MIMALLOC_ALLOW_THP="${MIMALLOC_ALLOW_THP:-0}"
+
 MODEL_NAMES=${MODEL_NAMES:-meta-llama/Llama-3.2-1B-Instruct}
 # Name the client sends. Defaults to MODEL_NAMES. Set this when the weights
 # live in a local directory but the accuracy baseline is keyed by a hub id.

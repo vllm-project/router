@@ -114,6 +114,63 @@ impl CompletionOutputObserver {
     }
 }
 
+/// Observe the protocol outcome of a Chat Completions SSE body. Use the same
+/// bounded event framing as output observation and leave forwarding to the caller.
+pub(super) struct OpenAiSseOutcome {
+    events: CompletionOutputObserver,
+    saw_done: bool,
+}
+
+impl OpenAiSseOutcome {
+    pub(super) fn new() -> Self {
+        Self {
+            events: CompletionOutputObserver::new(false),
+            saw_done: false,
+        }
+    }
+
+    pub(super) fn observe_chunk(&mut self, chunk: &[u8]) {
+        self.observe(Some(chunk));
+    }
+
+    pub(super) fn finish(mut self) -> bool {
+        // A wire error or an event exceeding the observation bound stopped
+        // the observer before EOF, so it cannot certify this stream.
+        if self.events.stopped {
+            return false;
+        }
+        self.observe(None);
+        self.saw_done
+    }
+
+    fn observe(&mut self, chunk: Option<&[u8]>) {
+        self.events.observe_with(chunk, |event_type, data| {
+            if event_type == Some(b"error".as_slice()) || event_type == Some(b"abort".as_slice()) {
+                self.saw_done = false;
+                return ControlFlow::Break(false);
+            }
+            if data.trim_ascii() == b"[DONE]" {
+                self.saw_done = true;
+            } else if serde_json::from_slice::<Value>(data)
+                .is_ok_and(|value| is_failed_completion(&value))
+            {
+                self.saw_done = false;
+                return ControlFlow::Break(false);
+            }
+            ControlFlow::Continue(())
+        });
+    }
+}
+
+pub(super) fn is_failed_completion(value: &Value) -> bool {
+    super::response_usage::is_failed_response(value)
+        || value["choices"].as_array().is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice.get("finish_reason").and_then(Value::as_str) == Some("error"))
+        })
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum OutputRoute {
     Completion,
@@ -136,7 +193,7 @@ pub(super) fn inspect_output(
     let mut generated = false;
     let mut load = false;
     if let Ok(value) = serde_json::from_slice::<Value>(data) {
-        terminal |= route.is_some() && super::response_usage::is_failed_response(&value);
+        terminal |= route.is_some() && is_failed_completion(&value);
         let choices = value.get("choices").and_then(Value::as_array);
         for choice in choices.into_iter().flatten() {
             let text = match route {
@@ -147,9 +204,7 @@ pub(super) fn inspect_output(
                 }
             };
             generated |= text.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-            if route.is_some() {
-                terminal |= choice.get("finish_reason").and_then(Value::as_str) == Some("error");
-            } else if generated {
+            if route.is_none() && generated {
                 break;
             }
         }

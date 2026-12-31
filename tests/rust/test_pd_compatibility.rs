@@ -11,6 +11,33 @@ use serde_json::json;
 use std::time::Duration;
 
 #[tokio::test]
+async fn discovery_rejects_an_occupied_listener_address_at_startup() {
+    use vllm_router_rs::config::{RouterConfig, RoutingMode};
+    use vllm_router_rs::routers::RouterFactory;
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = occupied.local_addr().unwrap().to_string();
+    let context = common::create_test_context(RouterConfig {
+        mode: RoutingMode::VllmPrefillDecode {
+            prefill_urls: vec![],
+            decode_urls: vec![],
+            prefill_policy: None,
+            decode_policy: None,
+            discovery_address: Some(address.clone()),
+        },
+        ..Default::default()
+    });
+
+    let Err(error) = RouterFactory::create_router(&context).await else {
+        panic!("router started with an occupied discovery address {address}");
+    };
+    assert!(
+        error.contains("bind") && error.contains(&address),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn decode_body_timeout_stops_profile_once() {
     use std::sync::atomic::Ordering;
     let f = Fixture::profiled(Duration::from_millis(400)).await;
