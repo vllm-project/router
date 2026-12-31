@@ -25,11 +25,9 @@ impl SessionRankScorer for ProgramPlacement<'_> {
             .iter()
             .filter_map(|rank| self.router.program_worker(&rank.target_id, registry_model))
             .collect();
-        // A new Program would be refused by a worker whose half-open probe is
-        // in flight, so prefer another candidate if one can take it now.
-        if workers.iter().any(|worker| worker.can_accept_new_request()) {
-            workers.retain(|worker| worker.can_accept_new_request());
-        }
+        // A worker whose half-open probe is in flight would refuse a new
+        // Program, so do not bind one there: the binding outlives the probe.
+        workers.retain(|worker| worker.can_accept_new_request());
         if workers.is_empty() {
             return Err(ScheduleError::NoTargets);
         }

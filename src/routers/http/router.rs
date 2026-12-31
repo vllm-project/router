@@ -1861,6 +1861,18 @@ impl Router {
                             .insert(ScheduleError::QueueTimeout);
                         return response;
                     }
+                    // A new Program is not bound to a worker whose half-open
+                    // probe is in flight.
+                    Err(ScheduleError::NoTargets)
+                        if kv_program
+                            && self
+                                .available_workers(expected_model)
+                                .iter()
+                                .any(|worker| !worker.can_accept_new_request()) =>
+                    {
+                        RouterMetrics::record_request_error(route, "circuit_probe_in_flight");
+                        return Self::circuit_probe_in_flight_response();
+                    }
                     Err(error) => return Self::schedule_error_response(error),
                 };
                 let forced_worker_url = program_completion

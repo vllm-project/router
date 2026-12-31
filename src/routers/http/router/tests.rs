@@ -10478,10 +10478,13 @@ async fn program_pinned_request_is_refused_while_its_worker_probes() {
 }
 
 /// A new KV-aware Program is bound to a worker that can take it. If every
-/// worker is probing, it is still bound, and dispatch answers a retryable 503.
+/// worker is probing, it is refused unbound, so its next attempt can go to
+/// whichever worker recovers first.
 #[tokio::test]
 async fn kv_program_binding_avoids_a_worker_that_is_probing() {
     let mut router = create_test_regular_router();
+    router.retry_config.max_retries = 1;
+    router.pin_test_token_ids(vec![9]);
     router.worker_registry = Arc::new(WorkerRegistry::new());
     router.policy_registry = Arc::new(PolicyRegistry::new(
         crate::config::types::PolicyConfig::KvAware {
@@ -10492,9 +10495,11 @@ async fn kv_program_binding_avoids_a_worker_that_is_probing() {
             static_kv_event_sources: Default::default(),
         },
     ));
-    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(
-        ProgramSchedulerConfig::default(),
-    )));
+    router.program_scheduler = Some(Arc::new(ProgramScheduler::new(ProgramSchedulerConfig {
+        capacity_first_binding: true,
+        binding_strategy: crate::program_scheduling::ProgramBindingStrategy::KvAware,
+        ..Default::default()
+    })));
     let urls = ["grpc://probing", "grpc://closed"];
     let workers = urls.map(|url| half_open_worker(url.to_string()));
     for worker in &workers {
@@ -10527,12 +10532,52 @@ async fn kv_program_binding_avoids_a_worker_that_is_probing() {
     let chosen = placement.recommend(&candidates).await.unwrap().unwrap();
     assert_eq!(chosen.target, "grpc://closed");
 
-    let only_probing = placement
-        .recommend(&candidates[..1])
+    let only_probing = placement.recommend(&candidates[..1]).await;
+    assert_eq!(only_probing.err(), Some(ScheduleError::NoTargets));
+
+    // The same through admission: refused while both workers probe, then
+    // bound to the one whose probe ends first.
+    workers[1].circuit_breaker().force_half_open_for_test();
+    let other_probe = workers[1].circuit_breaker().try_admit().unwrap();
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "prompt": [1, 2, 3],
+        "vllm_xargs": {"agentic_context": {"program_id": "p"}}
+    }))
+    .unwrap();
+    let endpoint = "/v1/completions";
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let refused = {
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        router
+            .route_typed_request(None, &request, endpoint, None)
+            .await
+    };
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&body),
+        "Worker circuit is half-open with a probe in flight"
+    );
+    assert!(handle.render().contains("circuit_probe_in_flight"));
+
+    workers[1].record_admitted_outcome(other_probe, true);
+    let pool = router.resolved_program_model_pool(Some("m"));
+    let arrival = ProgramArrival {
+        model_pool: &pool,
+        grpc_tokens: Some(&[1, 2, 3]),
+        identity: ProgramIdentityLookup::ResolveOnAdmission,
+        tokens: ProgramTokenEvidence {
+            prepared: None,
+            observable: true,
+        },
+    };
+    let bound = router
+        .acquire_program_completion(None, &request, None, endpoint, &arrival)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(only_probing.target, "grpc://probing");
+    assert_eq!(bound.dispatch().target_id, "grpc://closed");
 }
 
 /// How a streaming probe ends, with the breaker state it must leave behind.
