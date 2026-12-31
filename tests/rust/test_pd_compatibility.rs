@@ -38,6 +38,24 @@ async fn discovery_rejects_an_occupied_listener_address_at_startup() {
 }
 
 #[tokio::test]
+async fn readiness_reports_static_and_discovered_workers() {
+    for discovery in [false, true] {
+        let f = Fixture::new(Duration::from_secs(5), discovery).await;
+        let url = format!("{}/readiness", f.gateway.url);
+        let response = f.client.get(url).send().await.unwrap();
+        assert_eq!(response.status(), 200, "discovery={discovery}");
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap(),
+            json!({
+                "status": "ready",
+                "prefill": {"healthy": 1, "total": 1},
+                "decode": {"healthy": 1, "total": 1},
+            })
+        );
+    }
+}
+
+#[tokio::test]
 async fn decode_body_timeout_stops_profile_once() {
     use std::sync::atomic::Ordering;
     let f = Fixture::profiled(Duration::from_millis(400)).await;
