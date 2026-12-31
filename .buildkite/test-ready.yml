@@ -213,7 +213,6 @@ steps:
     source_file_dependencies:
       - .buildkite/test-ready.yml
       - .buildkite/ci_mirror_hardwares.yml
-      - .buildkite/scripts/upload_pipeline.py
       - src/
       - wit/
       - Cargo.toml

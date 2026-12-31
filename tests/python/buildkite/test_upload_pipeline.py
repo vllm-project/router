@@ -559,7 +559,7 @@ def test_isolated_cuda_jobs_use_scoped_hf_token(name, cards, upload_pipeline):
         ([".buildkite/ci_apt_packages.conf"], True),
         ([".buildkite/test-ready.yml"], True),
         ([".buildkite/ci_mirror_hardwares.yml"], True),
-        ([".buildkite/scripts/upload_pipeline.py"], True),
+        ([".buildkite/scripts/upload_pipeline.py"], False),
         (["tests/python/e2e/perf/baseline.py"], False),
     ],
 )
