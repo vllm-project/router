@@ -8,7 +8,7 @@ Each **scenario JSON** under `cases/` is one routing scenario. `benchmark_params
 - **`router_params`** — policy, gRPC, penalties, balance thresholds
 - **`benchmark_params`** — `max-concurrency`, task-num, and the rest of the replay settings. pytest requires **all** replay requests to succeed and match the complete replay plan.
 
-The merged cases run eight sessions, with serial requests within each session.
+The merged TraceLab cases run eight sessions, with serial requests within each session.
 The original cache-aware and KV-aware PD cases replay 16 distinct AgentX sessions in two waves. Each wave starts
 one long fan-out session and seven short serial sessions together. The second
 wave starts as soon as all eight sessions in the first wave finish. The `c`
@@ -285,7 +285,7 @@ merged cases use `max_model_len=32768`, while PD cases use
 `max_model_len=65536` and `max_num_seqs=8`. Both jobs run on four L4 GPUs. No
 case uses CPU offload.
 
-The CI image supplies `agentinfer==0.2.0`, vLLM 0.30.0, NIXL, and the Rust
+The CI image supplies `agentinfer==0.2.0`, vLLM 0.36.0, NIXL, and the Rust
 router. Merged cases use `data/tracelab-ci-uniform-28.jsonl` (eight sessions,
 28 requests). The original PD cases share `data/agentx-l4-pd-decode-c8.jsonl` (16
 source sessions, 34 source requests) with `trace_type=agentX`, `/v1/completions`,
@@ -321,3 +321,75 @@ failed in the test container. The original PD slice writes `c8_t16.json` under t
 existing `pd_disagg_*` scenarios. The earlier
 [AgentX results](https://github.com/vllm-project/router/pull/615#issuecomment-7270981617)
 used `c6_t6` and represent a different workload.
+
+## Independent AgentX runs
+
+Nightly runs `router-program-perf-e2e`, `router-smg-perf-e2e` and
+`router-dynamo-perf-e2e` in separate four-L4 jobs. Filtered PR builds select
+all three for changes to their shared inputs and admission code. Each runs both layouts with
+Qwen3-4B-Instruct-2507, the CI image?s vLLM version and 12 GiB of GPU KV per worker.
+The default pytest selection keeps the seven existing Router cases.
+
+Run Router with Program admission and KV-aware binding using
+`python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --program`.
+The [merged](cases/pd_merge_program_kv_aware.json) and
+[disaggregated](cases/pd_disagg_program_kv_aware.json) cases reuse the
+competitor workloads. Capacity-first binding limits each target to two active
+programs in merged mode and four in split mode. Each returning actor requests
+two seconds of KV retention between turns and releases its seat on its last turn.
+Calibration checks dispatch counts, retention, stored KV events and placement lookups.
+
+Run from the repository root in a fresh NVIDIA CI container with four GPUs.
+Set `competitor` to `smg` or `dynamo` before installing the corresponding packages.
+
+```bash
+competitor=smg
+bash tests/python/e2e/perf/router_policy/competitors/install.sh "$competitor"
+python -m pytest -sv tests/python/e2e/perf/router_policy/test_router_policy_scenarios.py --competitor "$competitor"
+```
+
+Each layout has one workload for all three implementations. The manifest inherits the
+runtime, benchmark and workers from `workload_from`. The `competitors` map sets
+the dashboard policy label for the selected competitor.
+
+- [Merged](cases/pd_merge_competitors.json) replays 64 requests on four workers
+  with a 65,536-token context. The existing merged Router series uses
+  TraceLab and is a different workload.
+- [Disaggregated](cases/pd_disagg_competitors.json) uses the existing Router
+  AgentX trace with 34 requests on two prefill and two decode workers using NIXL.
+  All three implementations use eager execution and 16-token blocks in both
+  layouts. The original Router cases keep their own worker settings.
+
+Both run two waves of eight sessions. SMG uses its Python vLLM gRPC servicer
+and native generation API. The worker exposes vLLM's Prometheus registry
+on loopback. SMG's worker silence threshold is 120 seconds to accommodate
+long prefills and cold NIXL transfers without an extra warmup. Dynamo attaches
+sidecars to the usual vLLM Rust workers.
+The result reports two rates with the same numerator, generated trace tokens.
+`throughput_tok_s` uses the window from the first generation start to the
+last generation response. This includes time spent waiting between waves.
+`replay_throughput_tok_s` uses `replay_seconds`, extending the window through
+the last Dynamo session-final response. `control_requests` counts those extra
+calls. Router and SMG send none, so its two rates match. Dynamo requires one successful
+session-final per distinct session and actor pair. Missing, duplicate, failed
+or unexpected controls leave the control count and full replay rate null.
+Incomplete timing also leaves the full rate null. The generation rate remains
+independent of the control log.
+
+For SMG, `cache_hit_rate` and `prefill.prefix_cache_hit_rate` divide summed
+`vllm:prefix_cache_hits_total` deltas by summed `vllm:prefix_cache_queries_total`
+deltas across prefill workers (all workers when merged).
+
+`worker_requests` measures successful completions at each worker, including
+control traffic and retries that reached the engine. All three AgentX jobs
+exclude attempts with `finished_reason` set to `abort` or `error`. A missing
+counter yields null for that worker.
+
+Each successful cell publishes its own JSON to
+`tests/python/e2e/results/perf/router_policy/`. Compare the series on the
+dashboard by topology and policy. Check the trace SHA-256, worker settings
+and replay parameters before comparing results from different runs.
+
+The merged slice uses four consecutive requests per session from the same
+[pinned AgentX source](data/README.md) as the disaggregated slice.
+Regenerate it with `python tests/python/e2e/perf/router_policy/data/extract_agentx_merge_ci.py traces.jsonl`.

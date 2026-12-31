@@ -24,7 +24,7 @@ use tracing::{debug, info};
 /// Demand belongs to the FIFO head and is independent of a candidate rank.
 pub(super) struct CapacityDemand {
     context_tokens: usize,
-    required_tokens: f64,
+    pub(super) required_tokens: f64,
     shared_prefix_tokens: usize,
     forced: bool,
 }
@@ -872,7 +872,15 @@ impl Admission {
         }
         let demand = context_override
             .map(|tokens| self.capacity_demand(state, program, decision, Some(tokens), now));
-        self.capacity_plan(state, program, target_id, now, demand)
+        let plan = self.capacity_plan(state, program, target_id, now, demand)?;
+        // Unbound heads are checked by the binding path.
+        if decision.last_target.is_some()
+            && runtime.placement.as_deref() != Some(target_id)
+            && !self.binding_reservation_fits(state, target_id, now, plan.required_tokens)
+        {
+            return None;
+        }
+        Some(plan)
     }
 
     /// A partial prefill sample cannot fund another turn. Check the floor
@@ -883,6 +891,27 @@ impl Admission {
             .get(target)
             .filter(|s| !self.config.pd_mode && self.observation_is_fresh(s, now))
             .map_or(0.0, |s| s.reserved_at_sample + s.active_program_token_delta)
+    }
+
+    /// A Program taking a seat must also fit alongside reservations that a
+    /// partial prefill sample does not yet reflect.
+    pub(super) fn binding_reservation_fits(
+        &self,
+        state: &ProgramSchedulerState,
+        target: &str,
+        now: Instant,
+        required_tokens: f64,
+    ) -> bool {
+        !self.capacity_first()
+            || self.config.pd_mode
+            || self
+                .config
+                .progress_ttl
+                .token_capacity
+                .is_none_or(|capacity| {
+                    self.reservation_floor(state, target, now) + required_tokens
+                        <= capacity as f64 * self.config.progress_ttl.low_watermark_ratio
+                })
     }
 
     /// Read-only gate shared by local and migration decisions. The caller

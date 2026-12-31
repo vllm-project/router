@@ -27,9 +27,8 @@ Support status of the OpenAI HTTP surface when the worker pool is `grpc://`:
 | `/v1/models`, `/health` | Supported | Answered through the gRPC control/health services. |
 | `/health_generate` | Not supported | Returns `501`; use `/health` for gRPC readiness. |
 
-Chat-level gaps (tool calling, `reasoning_effort`, and multimodal content
-without `--epd-config`) are listed under
-[Capability Boundaries](#capability-boundaries).
+See [Capability Boundaries](#capability-boundaries) for tools, reasoning
+and multimodal requests.
 
 ### `/v1/completions` on a gRPC pool
 
@@ -138,10 +137,6 @@ pool returns `501`.
 `vllm-tokenizer` objects per model key. The load key is a valid local
 `VLLM_ROUTER_TOKENIZER`, then `VLLM_ROUTER_MODEL`, then the request `model`.
 The request `model` remains the protobuf model name sent to the worker.
-
-The lowering in `src/backend/vllm_frontend.rs` tracks vLLM 0.29's private
-`prepare_chat_request` conversion. Replace the local adapter if vLLM exposes a
-public frontend-only lowering API.
 
 Omitted temperature is resolved from the loaded model's `generation_config.json`
 and then falls back to OpenAI's `1.0`; protobuf omission is not used because
@@ -264,16 +259,24 @@ are not affected.
 
 ## Capability Boundaries
 
-Reasoning/tool history, tool definitions, tool choice, template kwargs,
-documents, and response format are preserved while rendering.
-
-Active tool calling and `reasoning_effort` currently return 400 on the gRPC
-path. vLLM HTTP works because its OpenAI server owns the model-specific
-tool-call parser and response shaping. The current vLLM gRPC/proto path does
-not expose structured tool-call output from `GenerateStream`, so returning raw
-text as `content` would silently violate OpenAI tool/reasoning semantics.
-Full support needs vLLM gRPC/proto support for structured tool-call output, or
-an equivalent parser/response adapter in this router.
+- Use `tools` or `reasoning_effort` for parsed `tool_calls` and `reasoning` in
+  JSON and SSE. Parser selection uses the model source name. Unknown parsers return 400. Harmony models do not support
+  parsed tools or reasoning on this path.
+- For parsed output, set `include_reasoning=false` to hide reasoning in both formats or
+  `stream_reasoning=false` for SSE only. Tool calls and usage counts are preserved.
+- To combine tools with `response_format` or `structured_outputs`, use
+  `tool_choice: "auto"` for a constrained answer or a tool call.
+  Required, named and strict tools need a compatible parser. Required or named
+  tools with an answer constraint, custom structural tags with tools, and
+  unsupported combinations return 400.
+- For parser-generated structural tags, use workers with
+  [vLLM #61892](https://github.com/vllm-project/vllm/pull/61892). Constraints
+  covering the first token or combined with reasoning require schema 0.6.0+
+  on each gRPC worker. For constraints applied after reasoning, configure a
+  matching reasoning parser on the worker. An incompatible schema or parser
+  returns 502.
+- Send `documents` as objects with string values in an array. Non-string
+  values return 400.
 
 Without `--epd-config`, multimodal content returns 400 on the gRPC path. With
 `--epd-config` and `grpc://` workers, Rust gRPC EPD with `Prompt.Media` sends
@@ -321,6 +324,16 @@ dropped before it finishes, for example on client disconnect or a failed
 sibling leg, the router sends that worker `Control.Abort` for the engine
 request id, and repeats it once shortly after if the worker had not yet
 answered the RPC.
+
+Plain and parsed gRPC streams start timing a full client queue on the first
+client body poll. Parsed streams use `--sse-forward-stall-timeout-secs`
+(default 120), plain streams use the request timeout. A stalled stream drains
+queued data before an error and has no `[DONE]`.
+
+While Prefill is pending, the router can stage a parsed Decode prefix (256 KiB
+plus at most one frame) to detect a failed Decode. This read does not start
+the client timer. If the prefix fills, the same parsed timeout limits the
+remaining wait for Prefill and expiry returns 504 before headers.
 
 The info endpoints behave as in colocated gRPC mode: `/v1/models`,
 `/get_model_info`, and `/get_server_info` are answered from the first prefill
