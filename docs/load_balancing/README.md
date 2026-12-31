@@ -268,6 +268,14 @@ With `--session-affinity hard` or `soft`, a returning session stays on the worke
 
 HTTP workers that have not prepared token IDs within the shared deadline are routed by load. If busy workers prepare slowly, raise it, for example `--prefix-preparation-timeout-ms 2000`; see the [CLI reference](../cli_reference.md).
 
+For native HTTP `POST /v1/chat/completions` with function tools, `cache_aware` can
+keep text-prefix affinity for text-only conversations when workers cannot provide
+prompt tokens. This fallback is disabled when session affinity is on, when a
+client `Authorization` header is forwarded, or when `--api-key` is configured.
+It does not apply to transparent-proxy or Responses traffic, LoRA, multimodal
+inputs, or prompt modifiers such as `truncate_prompt_tokens`. Affinity is learned
+only after a successful response, including a successful retry.
+
 ### Best For
 
 - Workloads with repeated prompt prefixes (system prompts, few-shot examples)
