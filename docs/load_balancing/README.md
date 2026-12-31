@@ -255,14 +255,14 @@ Trees are trimmed to `max_tree_size` during periodic eviction and may grow beyon
 
 1. **Balanced mode** (when load is even):
    - Find worker with highest prefix match for the request
-   - If match rate > `cache_threshold`: route to that worker (cache hit)
+   - If match rate > `cache_threshold`: prefer the best-matching worker
    - Otherwise: route to worker with lowest load
 
 2. **Imbalanced mode** (when load is skewed):
    - Route to worker with lowest load (shortest queue)
    - Still updates the tree to maintain cache state
 
-If several candidate workers have the same lowest load, the policy picks one of them uniformly at random.
+After scale-out, regular requests with long shared prefixes may move to newer workers. The first request may incur a cold prefill. Equal best matches prefer the least loaded worker, and a fixed hash may break a remaining tie. Other lowest-load ties are random.
 
 With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds, even when a later prompt's prefix lives on another worker. The sticky hit records that prompt in the cache tree and does not rerank. A new session is still placed by prefix match and load.
 

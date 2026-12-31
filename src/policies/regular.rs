@@ -79,6 +79,26 @@ impl RegularRequest<'_> {
             return None;
         }
 
+        // Pins and KV-aware selection handle their own exclusions. For a
+        // plain cache-aware retry, rank only untried workers until every
+        // available worker has failed this request.
+        let untried;
+        let available =
+            if !excluded.is_empty() && pin.is_none() && cache_aware_policy(self.policy).is_some() {
+                untried = available
+                    .iter()
+                    .filter(|worker| !excluded.iter().any(|url| url == worker.url()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if untried.iter().any(|worker| worker.is_available()) {
+                    untried.as_slice()
+                } else {
+                    available
+                }
+            } else {
+                available
+            };
+
         let index = if let Some(affinity) = pin {
             // Prepare the cache-aware prompt once so a sticky hit can record
             // it without ranking again. Bind and miss still go through first_pick.
@@ -319,6 +339,54 @@ mod tests {
             })
             .unwrap();
         assert_eq!(hit.worker.url(), workers[1].url());
+    }
+
+    #[test]
+    fn cache_retry_excludes_failed_worker_until_exhaustion() {
+        let policy =
+            crate::policies::CacheAwarePolicy::with_config(crate::policies::CacheAwareConfig {
+                eviction_interval_secs: 0,
+                ..Default::default()
+            });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let request = RegularRequest {
+            history: None,
+            policy: &policy,
+            model_id: Some("model"),
+            tokens: KvRequestTokens::Shared(Some(&[42; 1024])),
+            lora_name: None,
+            cache_salt: None,
+            affinity_key: None,
+            cache_read_fallback: None,
+        };
+        let pick = |pool: &[Arc<dyn Worker>], excluded: &[String]| {
+            request
+                .select(pool, None, excluded, None, None, |_| unreachable!())
+                .unwrap()
+                .worker
+        };
+        for w in &workers {
+            pick(std::slice::from_ref(w), &[]);
+        }
+        // Without retry exclusion, both picks must prefer the less loaded worker.
+        workers[1].increment_load();
+        let first = pick(&workers, &[]);
+        assert_eq!(first.url(), workers[0].url());
+        let second = pick(&workers, &[first.url().to_owned()]);
+        assert_eq!(second.url(), workers[1].url());
+        let all = [first.url().to_owned(), second.url().to_owned()];
+        let retried = pick(&workers, &all);
+        assert!(all.iter().any(|url| url == retried.url()));
+
+        second.set_healthy(false);
+        assert_eq!(pick(&workers, &all[..1]).url(), first.url());
     }
 
     #[test]
