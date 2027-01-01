@@ -1,0 +1,45 @@
+{
+  "model": "Qwen/Qwen3-0.6B",
+  "local_model_env": "KV_AWARE_ROCM_MODEL",
+  "worker_count": 1,
+  "protocols": [
+    "grpc"
+  ],
+  "deployments": [
+    "merge"
+  ],
+  "prefix_blocks": {
+    "warm": 8,
+    "partial": 4
+  },
+  "worker_params": {
+    "enable_prefix_caching": true,
+    "prefix_caching_hash_algo": "sha256_cbor",
+    "block_size": 16,
+    "enforce_eager": true,
+    "gpu_memory_utilization": 0.4,
+    "max_model_len": 4096,
+    "max_num_seqs": 8
+  },
+  "router_params": {
+    "--kv-hybrid-layout": {
+      "ranks": [
+        {
+          "rank": 0,
+          "hash_seed": "0",
+          "hash_block_size": 16,
+          "declared_groups": 1,
+          "speculative_tokens": 0,
+          "groups": [
+            {
+              "kind": "full_attention"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "hardware": {
+    "rocm": "MI300"
+  }
+}
