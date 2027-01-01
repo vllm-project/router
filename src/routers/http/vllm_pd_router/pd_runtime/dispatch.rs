@@ -14,6 +14,22 @@ async fn prepare_before_dispatch<T>(
         .map_err(|_| PdRequestError::ProgramQueueTimeout)
 }
 
+// A 2xx Prefill only succeeds once its required handoff has been validated.
+fn record_prefill<T>(outcome: Option<WorkerOutcome>, result: &Result<T, PdDispatchError>) {
+    if let Some(outcome) = outcome {
+        match result {
+            Ok(_) => outcome.record(true),
+            Err(PdDispatchError::Http { response, .. }) => {
+                outcome.record(response.status().is_client_error())
+            }
+            Err(PdDispatchError::Classified(
+                PdRequestError::Internal(_) | PdRequestError::ProgramQueueTimeout,
+            )) => {}
+            Err(_) => outcome.record(false),
+        }
+    }
+}
+
 impl PdRuntime {
     /// Two-stage request processing for vLLM disaggregated mode
     ///
@@ -333,6 +349,7 @@ impl PdRuntime {
             })
         })
         .await;
+        let prefill_outcome = self.stage_outcome(prefill_worker.clone());
         let prefill_response = match prepared {
             Ok(prepared) => prepared.send().instrument(dispatch).await,
             Err(error) => {
@@ -341,7 +358,7 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
-        let prefill_bytes = self
+        let prefill_result = self
             .finish_prefill_response(
                 prefill_response,
                 &prefill_base_url,
@@ -349,25 +366,35 @@ impl PdRuntime {
                 &mut profiling.prefill,
                 program_prefill.and_then(|program| program.permit),
             )
-            .await?;
-        let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
-            .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
-        if self.missing_mooncake_v2_handoff(&prefill_response_json) {
+            .await
+            .and_then(|bytes| {
+                let json: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
+                if self.missing_mooncake_v2_handoff(&json) {
+                    return Err(PdRequestError::InvalidMooncakeHandoff.into());
+                }
+                if self.epd.is_some()
+                    && !matches!(self.kv_connector, KvConnector::Mooncake)
+                    && !matches!(self.moriio_transfer_mode(), Some(MoriIOTransferMode::Write))
+                    && !json.get("kv_transfer_params").is_some_and(Value::is_object)
+                {
+                    return Err(PdRequestError::protocol(PdPhase::Prefill).into());
+                }
+                Ok(json)
+            });
+        record_prefill(prefill_outcome, &prefill_result);
+        if matches!(
+            prefill_result,
+            Err(PdDispatchError::Classified(
+                PdRequestError::InvalidMooncakeHandoff
+            ))
+        ) {
             // Keep the existing backend-error observation and skip Decode.
             request_metrics.record();
             RouterMetrics::record_pd_prefill_error(&prefill_base_url);
             return Ok(PdRequestError::InvalidMooncakeHandoff.into_response());
         }
-
-        if self.epd.is_some()
-            && !matches!(self.kv_connector, KvConnector::Mooncake)
-            && !matches!(self.moriio_transfer_mode(), Some(MoriIOTransferMode::Write))
-            && !prefill_response_json
-                .get("kv_transfer_params")
-                .is_some_and(Value::is_object)
-        {
-            return Err(PdRequestError::protocol(PdPhase::Prefill).into());
-        }
+        let prefill_response_json = prefill_result?;
 
         // The Prefill response is the first point where a deferred decode
         // target can be chosen against live state without delaying dispatch:
@@ -455,7 +482,7 @@ impl PdRuntime {
         profiling.decode = self.profiler.start(&decode_base_url).await;
 
         attempt.begin_decode();
-        let target = (decode_url.as_str(), decode_dp_rank);
+        let target = (decode_worker, decode_url.as_str());
         let sent = self.send_http_decode(target, &request_id, (&decode_request, path, headers));
         let decode_response = match sent
             .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
@@ -568,7 +595,7 @@ impl PdRuntime {
         let url = decode_worker.endpoint_url(path);
         attempt.begin_decode();
         let id = Uuid::new_v4().to_string();
-        let target = (url.as_str(), decode_worker.dp_rank());
+        let target = (decode_worker, url.as_str());
         let response = self
             .send_http_decode(target, &id, (&request, path, headers))
             .instrument(attempt.dispatch_span(KvDecisionStage::Decode))
@@ -589,7 +616,7 @@ impl PdRuntime {
         let mut response_headers = header_utils::preserve_response_headers(response.headers());
         response_headers.remove(http::header::CONTENT_LENGTH);
         let body = if request["stream"] == true {
-            Body::from_stream(decode_stream(response.bytes_stream()))
+            Body::from_stream(decode_stream(WorkerOutcome::decode_body(response)))
         } else {
             match read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES)
                 .await
@@ -610,6 +637,7 @@ impl PdRuntime {
     async fn overlap_mooncake<F>(
         &self,
         (prefill, prefill_base, prefill_permit): (F, &str, Option<OwnedSemaphorePermit>),
+        prefill_outcome: Option<WorkerOutcome>,
         (decode, decode_base): (F, &str),
         merge_logprobs: bool,
         attempt: &PdAttempt,
@@ -647,6 +675,7 @@ impl PdRuntime {
             mooncake_prefill_fields(&bytes, merge_logprobs)
                 .map_err(|_| PdRequestError::protocol(PdPhase::Prefill).into())
         });
+        record_prefill(prefill_outcome, &validated);
         let decode_result = async move {
             match early_decode {
                 Some(response) => response,
@@ -770,11 +799,14 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
+        let prefill_outcome = self.stage_outcome(prefill_worker);
+        let decode_outcome = self.stage_outcome(decode_worker);
         attempt.begin_decode();
         let prefill_permit = program_prefill.and_then(|program| program.permit);
-        let result = if self.kv_connector == KvConnector::Mooncake {
+        let mut result = if self.kv_connector == KvConnector::Mooncake {
             self.overlap_mooncake(
                 (prefill, &prefill_base_url, prefill_permit),
+                prefill_outcome,
                 (decode, &decode_base_url),
                 decode_request.get("stream").and_then(Value::as_bool) != Some(true)
                     && needs_logprobs_merge(&decode_request),
@@ -784,14 +816,17 @@ impl PdRuntime {
             .await
         } else {
             let prefill_fut = async {
-                self.finish_prefill_response(
-                    prefill.await,
-                    &prefill_base_url,
-                    &attempt,
-                    &mut profiling.prefill,
-                    prefill_permit,
-                )
-                .await
+                let result = self
+                    .finish_prefill_response(
+                        prefill.await,
+                        &prefill_base_url,
+                        &attempt,
+                        &mut profiling.prefill,
+                        prefill_permit,
+                    )
+                    .await;
+                record_prefill(prefill_outcome, &result);
+                result
             };
             // Only expand the optional JSON once both legs have completed.
             prefill_first(prefill_fut, decode)
@@ -800,6 +835,17 @@ impl PdRuntime {
         };
         // E/P/D always gates Decode errors on Prefill. Mooncake overlap is static only.
         let decode_failed = matches!(&result, Err(PdDispatchError::Classified(e)) if matches!(e.phase(), Some(PdPhase::Decode)));
+        // A failed Prefill can itself break a pending Decode. Ignore the
+        // discarded peer rather than opening both circuits for one failure.
+        if let Some(outcome) = decode_outcome {
+            match &mut result {
+                Ok((_, response)) => outcome.decode_response(response),
+                Err(PdDispatchError::Classified(PdRequestError::Transport(_))) if decode_failed => {
+                    outcome.record(false)
+                }
+                _ => {}
+            }
+        }
         // Disarm only after the join: a client that leaves while Decode has
         // not answered still cancels the EC transfers.
         if result.is_ok() || decode_failed {

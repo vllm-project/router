@@ -70,18 +70,13 @@ impl WorkerAttempt {
 
 impl Router {
     pub(super) fn worker_outcome(&self, worker: Arc<dyn Worker>) -> WorkerOutcome {
-        WorkerOutcome {
-            times_opened: worker.circuit_breaker().times_opened(),
-            worker,
-            registry: self.worker_registry.clone(),
-            tool_chat_prefix: None,
-        }
+        WorkerOutcome::new(worker, self.worker_registry.clone())
     }
 }
 
 /// Reports one attempt to the worker's circuit breaker and records any tool-chat
 /// prefix from a successful response. Consumed on use, so an attempt is counted once.
-pub(super) struct WorkerOutcome {
+pub(in crate::routers::http) struct WorkerOutcome {
     worker: Arc<dyn Worker>,
     registry: Arc<WorkerRegistry>,
     tool_chat_prefix: Option<ToolChatPrefix>,
@@ -90,6 +85,39 @@ pub(super) struct WorkerOutcome {
 }
 
 impl WorkerOutcome {
+    pub(in crate::routers::http) fn new(
+        worker: Arc<dyn Worker>,
+        registry: Arc<WorkerRegistry>,
+    ) -> Self {
+        Self {
+            times_opened: worker.circuit_breaker().times_opened(),
+            worker,
+            registry,
+            tool_chat_prefix: None,
+        }
+    }
+
+    /// A successful Decode is still under the upstream timeout. Let the
+    /// eventual body reader settle the attempt just as in regular routing.
+    pub(in crate::routers::http) fn decode_response(self, response: &mut reqwest::Response) {
+        if response.status().is_success() {
+            // Extensions require Clone, but the outcome must be consumed only once.
+            response.extensions_mut().insert(Arc::new(self));
+        } else {
+            self.record_status(response.status());
+        }
+    }
+
+    pub(in crate::routers::http) fn decode_body(
+        mut response: reqwest::Response,
+    ) -> impl futures_util::Stream<Item = reqwest::Result<Bytes>> {
+        let outcome = response
+            .extensions_mut()
+            .remove::<Arc<Self>>()
+            .and_then(Arc::into_inner);
+        OutcomeStream::new(response.bytes_stream(), outcome)
+    }
+
     pub(super) fn with_tool_chat_prefix(mut self, prefix: Option<ToolChatPrefix>) -> Self {
         self.tool_chat_prefix = prefix;
         self
@@ -127,7 +155,7 @@ impl WorkerOutcome {
 
     /// Only transitions invalidate the cached membership used for Program
     /// admission.
-    pub(super) fn record(self, success: bool) {
+    pub(in crate::routers::http) fn record(self, success: bool) {
         let was_available = self.worker.is_available();
         self.worker.record_outcome_from(self.times_opened, success);
         if was_available != self.worker.is_available() {

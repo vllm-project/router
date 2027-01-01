@@ -7,7 +7,7 @@ use super::{
     read_response_body, record_grpc_decode_stream_failure, Body, ClientRequestOptions,
     DecodeCommitInput, HeaderMap, IntoResponse, KvConnector, PdAttempt, PdEndpoint,
     PdRequestContext, PdRuntime, Response, ResponseBody, RouterMetrics, RouterTrait, ServiceType,
-    UnavailableReason, VllmPDRouter, Worker, PD_BUFFERED_BODY_LIMIT_BYTES,
+    UnavailableReason, VllmPDRouter, Worker, WorkerOutcome, PD_BUFFERED_BODY_LIMIT_BYTES,
 };
 use crate::backend::preprocess::http_cache_read_fallback;
 use crate::backend::{control::get_grpc_server_info_with_auth, is_grpc_url, PreparedRequest};
@@ -427,7 +427,7 @@ impl PdRuntime {
     /// Use the same HTTP Decode request setup for bypass and split dispatch.
     pub(super) async fn send_http_decode(
         &self,
-        (url, rank): (&str, Option<usize>),
+        (worker, url): (Arc<dyn Worker>, &str),
         request_id: &str,
         (request, path, headers): (&Value, &str, Option<&HeaderMap>),
     ) -> reqwest::Result<reqwest::Response> {
@@ -443,13 +443,13 @@ impl PdRuntime {
             headers,
             header_utils::ForwardedRequestHeaders {
                 api_key: worker_api_key.as_deref(),
-                dp_rank: rank,
+                dp_rank: worker.dp_rank(),
                 identity_encoding: true,
                 body_reencoded: true,
                 router_owned: &["x-request-id"],
             },
         );
-        otel_http::prepare_client_request(
+        let prepared = otel_http::prepare_client_request(
             builder,
             headers,
             ClientRequestOptions {
@@ -459,9 +459,17 @@ impl PdRuntime {
                 request_phase: Some("decode"),
             },
         )
-        .with_error_description(pd_error_description)
-        .send()
-        .await
+        .with_error_description(pd_error_description);
+        let outcome = self.stage_outcome(worker);
+        let mut result = prepared.send().await;
+        if let Some(outcome) = outcome {
+            match &mut result {
+                Ok(response) => outcome.decode_response(response),
+                Err(error) if !error.is_builder() => outcome.record(false),
+                Err(_) => {}
+            }
+        }
+        result
     }
 
     pub(super) async fn try_prefill_bypass(
@@ -592,7 +600,7 @@ impl PdRuntime {
         } else {
             let profiling = self.profiler.start(base).await;
             let url = decode.endpoint_url(path);
-            let target = (url.as_str(), decode.dp_rank());
+            let target = (decode.clone(), url.as_str());
             let sent = self.send_http_decode(target, &id, (request, path, headers));
             let response = sent.instrument(dispatch).await;
             // A 2xx body is still unread under the upstream timeout; see PdProfiler::stop_detached.
@@ -656,7 +664,7 @@ async fn local_http_response(
     let mut headers = header_utils::preserve_response_headers(response.headers());
     headers.remove(http::header::CONTENT_LENGTH);
     let body = if streaming {
-        ResponseBody::Passthrough(Body::from_stream(response.bytes_stream()))
+        ResponseBody::Passthrough(Body::from_stream(WorkerOutcome::decode_body(response)))
     } else {
         read_response_body(response, PD_BUFFERED_BODY_LIMIT_BYTES).await?
     };

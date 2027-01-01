@@ -64,6 +64,7 @@ use reqwest::Client;
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
 use runtime::hold_load_until_body_done;
 use runtime::WorkerAttempt;
+pub(super) use runtime::WorkerOutcome;
 use runtime::{hold_request_load_until_body_done, RequestLoadGuard};
 use std::borrow::Cow;
 use std::collections::HashMap;

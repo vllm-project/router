@@ -17,7 +17,7 @@ use super::pd_types::{
 use super::response_usage::{
     is_failed_response, observe_unavailable, pd_prefill_cache, SseUsageObservation,
 };
-use super::router::prepare_error_status;
+use super::router::{prepare_error_status, WorkerOutcome};
 use super::usage_merge;
 use super::usage_stream;
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
@@ -441,11 +441,11 @@ async fn read_response_body(
         .is_some_and(|length| length > limit as u64)
     {
         return Ok(ResponseBody::Passthrough(Body::from_stream(decode_stream(
-            response.bytes_stream(),
+            WorkerOutcome::decode_body(response),
         ))));
     }
     let mut buffered = Vec::new();
-    let mut source = response.bytes_stream();
+    let mut source = WorkerOutcome::decode_body(response);
     while let Some(chunk) = source.next().await {
         let chunk = chunk?;
         if chunk.len() > limit - buffered.len() {
@@ -553,7 +553,7 @@ fn finalize_decode_stream(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split(';').next())
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"));
-    let stream = decode_stream(decode_response.bytes_stream());
+    let stream = decode_stream(WorkerOutcome::decode_body(decode_response));
     let body =
         if status.is_success() && usage_stream::is_supported_path(path) && is_sse && !is_encoded {
             let cached = prefill_response_json.and_then(usage_merge::prefill_cached_tokens);
@@ -4013,6 +4013,8 @@ mod tests {
                 );
                 server.await.unwrap();
                 drop(observer);
+                assert_eq!(decode.circuit_breaker().total_failures(), 1);
+                assert_eq!(prefill.circuit_breaker().total_failures(), 0);
                 assert_eq!((prefill.load(), decode.load()), (0, 0));
                 assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
                 let metrics = handle.render();
@@ -5856,6 +5858,10 @@ mod tests {
             }
             drop(response); // Covers the never-polled response-body path.
             assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
+            let decoder = router.worker_registry().get_decode_workers().pop().unwrap();
+            let breaker = decoder.circuit_breaker();
+            assert_eq!(breaker.total_failures(), 0);
+            assert_eq!(breaker.total_successes(), u64::from(!discovered));
 
             if mooncake_overlap {
                 // HTTP gates the response on P without buffering the D stream.
@@ -5887,6 +5893,8 @@ mod tests {
                 })
                 .await
                 .unwrap();
+                assert_eq!(breaker.total_failures(), 1);
+                assert_eq!(breaker.total_successes(), 1);
             }
             for (prompt, failed, status) in [
                 (
@@ -5965,6 +5973,12 @@ mod tests {
                     })
                     .await
                     .expect("the peer must release its charge on completion");
+                    // Draining a peer after Prefill failed must not reset Decode.
+                    assert_eq!(breaker.total_failures(), 1);
+                    assert_eq!(
+                        breaker.total_successes(),
+                        if failed == Stage::Decode { 2 } else { 1 }
+                    );
                 } else {
                     assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
                 }
@@ -8296,7 +8310,11 @@ mod tests {
         let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(decode_url, WorkerType::Decode));
         let mut router = test_vllm_pd_router().await;
         router.runtime.kv_connector = KvConnector::MooncakeV2;
-        router.runtime.pd_router.worker_registry.register(prefill);
+        router
+            .runtime
+            .pd_router
+            .worker_registry
+            .register(prefill.clone());
         router
             .runtime
             .pd_router
@@ -8319,6 +8337,10 @@ mod tests {
             assert_eq!(decode.load(), 0);
         }
         assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(prefill.circuit_breaker().total_failures(), 3);
+        assert_eq!(prefill.circuit_breaker().total_successes(), 0);
+        assert_eq!(decode.circuit_breaker().total_failures(), 0);
+        assert_eq!(decode.circuit_breaker().total_successes(), 0);
     }
 
     #[tokio::test]
@@ -9013,6 +9035,75 @@ mod tests {
             .unwrap();
         assert_eq!(idx, warm_idx);
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn http_pd_excludes_only_the_stopped_decoder_after_its_threshold() {
+        let mut router = test_vllm_pd_router().await;
+        let prefill_url = spawn_test_server(
+            axum::Router::new()
+                .fallback(|| async { axum::Json(json!({"kv_transfer_params": {}})) }),
+        )
+        .await;
+        router.runtime.kv_connector = KvConnector::Mooncake;
+        router.runtime.mooncake_prefill_info = Arc::new(HashMap::from([(
+            MOONCAKE_DEFAULT_BOOTSTRAP_PORT,
+            HashMap::from([(
+                prefill_url.clone(),
+                MooncakePrefillInfo {
+                    bootstrap_addr: prefill_url.clone(),
+                    dp_engine_ids: HashMap::from([(0, "P".to_string())]),
+                    fallback_warning: Arc::new(Once::new()),
+                },
+            )]),
+        )]));
+        let prefill = Arc::new(BasicWorker::new(
+            prefill_url,
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let healthy_url = spawn_test_server(axum::Router::new().fallback(|| async { "ok" })).await;
+        let healthy = Arc::new(BasicWorker::new(healthy_url, WorkerType::Decode));
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let stopped = Arc::new(
+            BasicWorker::new(
+                format!("http://{}", socket.local_addr().unwrap()),
+                WorkerType::Decode,
+            )
+            .with_circuit_breaker_config(crate::core::CircuitBreakerConfig {
+                failure_threshold: 2,
+                ..Default::default()
+            }),
+        );
+        let registry = router.worker_registry();
+        registry.register(prefill.clone());
+        registry.register(healthy.clone());
+        registry.register(stopped.clone());
+        let revision = registry.revision();
+        let mut failures = 0;
+        for _ in 0..8 {
+            let response = dispatch_reservation_test_request(&router, "/v1/completions").await;
+            if response.status() == StatusCode::BAD_GATEWAY {
+                failures += 1;
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 1024)
+                        .await
+                        .unwrap(),
+                    "ok"
+                );
+            }
+        }
+        assert_eq!(failures, 2);
+        assert_eq!(stopped.circuit_breaker().total_failures(), 2);
+        assert!(!stopped.is_available());
+        assert!(stopped.is_healthy());
+        assert_eq!(registry.revision(), revision + 1);
+        assert_eq!(healthy.circuit_breaker().total_successes(), 6);
+        assert_eq!(prefill.circuit_breaker().total_failures(), 0);
     }
 
     #[tokio::test]
