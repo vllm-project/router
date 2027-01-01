@@ -5858,7 +5858,15 @@ mod tests {
             }
             drop(response); // Covers the never-polled response-body path.
             assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
-            let decoder = router.worker_registry().get_decode_workers().pop().unwrap();
+            let mut decoders = if discovered {
+                router
+                    .runtime
+                    .native_discovery_candidates(ServiceType::Decode)
+                    .unwrap()
+            } else {
+                router.worker_registry().get_decode_workers()
+            };
+            let decoder = decoders.pop().unwrap();
             let breaker = decoder.circuit_breaker();
             assert_eq!(breaker.total_failures(), 0);
             assert_eq!(breaker.total_successes(), u64::from(!discovered));
@@ -5982,6 +5990,17 @@ mod tests {
                 } else {
                     assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());
                 }
+            }
+
+            if mooncake_overlap {
+                let prefill = router
+                    .worker_registry()
+                    .get_prefill_workers()
+                    .pop()
+                    .unwrap();
+                // Both malformed responses failed. The 4xx left Prefill healthy.
+                assert_eq!(prefill.circuit_breaker().total_failures(), 2);
+                assert_eq!(prefill.circuit_breaker().total_successes(), 3);
             }
 
             // Aborting an admitted attempt during HTTP work releases both
