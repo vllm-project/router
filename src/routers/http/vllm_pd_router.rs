@@ -136,6 +136,7 @@ struct PdRuntime {
     policy_registry: Arc<PolicyRegistry>,
     /// Whether this router uses service discovery (true) or direct URLs (false)
     use_discovery: bool,
+    enable_igw: bool,
     /// Native discovery workers, one allocation per live registration.
     discovery_workers: DiscoveredWorkerCache,
     /// Opt-in profiling sessions on vLLM workers
@@ -2028,6 +2029,7 @@ impl VllmPDRouter {
                     http_client,
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: true,
+                    enable_igw: ctx.router_config.is_igw_mode(),
                     discovery_workers: DiscoveredWorkerCache::default(),
                     sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
@@ -2146,6 +2148,7 @@ impl VllmPDRouter {
                     http_client,
                     policy_registry: ctx.policy_registry.clone(),
                     use_discovery: false,
+                    enable_igw: ctx.router_config.is_igw_mode(),
                     discovery_workers: DiscoveredWorkerCache::default(),
                     sse_forward_stall_timeout,
                     intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
@@ -9057,8 +9060,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn igw_pd_respects_disabled_breaker_for_registered_workers() {
+        let config = crate::config::RouterConfig {
+            enable_igw: true,
+            disable_circuit_breaker: true,
+            policy: crate::config::PolicyConfig::RoundRobin,
+            ..Default::default()
+        };
+        let ctx = Arc::new(
+            crate::server::AppContext::new(config, reqwest::Client::new(), 64, None, vec![])
+                .unwrap(),
+        );
+        let router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+        let manager = crate::routers::router_manager::RouterManager::new(
+            ctx.router_config.clone(),
+            ctx.client.clone(),
+            ctx.worker_registry.clone(),
+            ctx.policy_registry.clone(),
+        );
+        let prefill = spawn_test_server(
+            axum::Router::new()
+                .fallback(|| async { axum::Json(json!({"kv_transfer_params": {}})) }),
+        )
+        .await;
+        let decode = spawn_test_server(
+            axum::Router::new().fallback(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        )
+        .await;
+        for (role, url) in [("prefill", &prefill), ("decode", &decode)] {
+            let request = serde_json::from_value(json!({
+                "url": url, "model_id": "test", "worker_type": role
+            }))
+            .unwrap();
+            manager.add_worker(request).await.unwrap();
+        }
+
+        // Go past the default threshold of the dynamically registered decoder.
+        for _ in 0..6 {
+            let response = dispatch_reservation_test_request(&router, "/v1/completions").await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        let worker = ctx.worker_registry.get_by_url(&decode).unwrap();
+        assert_eq!(worker.circuit_breaker().total_failures(), 0);
+    }
+
+    #[tokio::test]
     async fn http_pd_excludes_only_the_stopped_decoder_after_its_threshold() {
         let mut router = test_vllm_pd_router().await;
+        router
+            .runtime
+            .policy_registry
+            .set_decode_policy(Arc::new(crate::policies::RoundRobinPolicy::new()));
         let prefill_url = spawn_test_server(
             axum::Router::new()
                 .fallback(|| async { axum::Json(json!({"kv_transfer_params": {}})) }),

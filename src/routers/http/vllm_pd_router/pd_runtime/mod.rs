@@ -37,8 +37,8 @@ pub(super) enum PdStart<'a> {
 
 impl PdRuntime {
     pub(super) fn stage_outcome(&self, worker: Arc<dyn Worker>) -> Option<WorkerOutcome> {
-        // Discovery builds its own workers without the configured breaker settings.
-        (!self.use_discovery)
+        // Discovery and IGW create workers without the configured breaker settings.
+        (!self.use_discovery && !self.enable_igw)
             .then(|| WorkerOutcome::new(worker, self.pd_router.worker_registry.clone()))
     }
 

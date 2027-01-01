@@ -378,7 +378,7 @@ vllm-router --vllm-pd-disaggregation \
 
 - With `--enable-igw`, the same flags cover both routers: `--session-affinity` pins regular models, and P/D models follow the stage rules above.
 - [`--pd-pair`](kv_aware.md) requires `kv_aware` prefill, which does not take the pin. A decode pin moves when the pinned worker is not a peer of the chosen prefill worker.
-- P/D does not retry a failed turn on another worker. With static HTTP P/D workers, the router tracks Prefill and Decode outcomes separately. While a worker's circuit is open, later turns skip it even for a pinned session. The router also skips unhealthy and removed workers. Workers found through `--vllm-discovery-address` have no periodic router health checks and retain their pins until expiry or removal.
+- P/D does not retry a failed turn on another worker. For static HTTP P/D, the router tracks Prefill and Decode outcomes separately. This tracking does not apply to IGW or service discovery. While a worker's circuit is open, later turns skip it even for a pinned session. The router also skips unhealthy and removed workers. Workers found through `--vllm-discovery-address` have no periodic router health checks and retain their pins until expiry or removal.
 - A turn that Program scheduling takes is never pinned.
 - Encoder requests are never pinned.
 - [Prefill bypass](kv_aware.md#prefill-bypass) requires `kv_aware` decode, which keeps its own decode affinity.
