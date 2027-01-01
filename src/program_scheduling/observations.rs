@@ -58,6 +58,8 @@ pub struct VllmMetricsObservationProvider {
     client: reqwest::Client,
     api_key: Option<String>,
     request_timeout: Duration,
+    /// Discovered frontend size by target ID, only for native P routing.
+    prefill_dp_sizes: Option<HashMap<String, usize>>,
     /// Metrics endpoint override keyed by Program target base URL.
     ///
     /// A gRPC target's base URL is not an HTTP address, so deployments must map
@@ -74,6 +76,7 @@ impl VllmMetricsObservationProvider {
             client,
             api_key,
             request_timeout: Duration::from_secs(2),
+            prefill_dp_sizes: None,
             metrics_base_urls: BTreeMap::new(),
         }
     }
@@ -107,6 +110,12 @@ impl VllmMetricsObservationProvider {
     /// Override the per-scrape timeout, primarily for controlled deployments.
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Prefer capacity waits for P routing. Program admission still uses all waits.
+    pub(crate) fn for_prefill_pressure(mut self, dp_sizes: HashMap<String, usize>) -> Self {
+        self.prefill_dp_sizes = Some(dp_sizes);
         self
     }
 }
@@ -161,9 +170,12 @@ impl BackendObservationProvider for VllmMetricsObservationProvider {
         let mut failures = unresolved;
         for (base_url, targets, result) in join_all(scrapes).await {
             match result {
-                Ok((text, observed_at)) => {
-                    observations.extend(observations_from_metrics(&targets, &text, observed_at))
-                }
+                Ok((text, observed_at)) => observations.extend(observations_from_metrics(
+                    &targets,
+                    &text,
+                    observed_at,
+                    self.prefill_dp_sizes.as_ref(),
+                )),
                 Err(error) => failures.push(BackendObservationFailure { base_url, error }),
             }
         }
@@ -178,18 +190,41 @@ struct VllmEngineMetrics {
     num_gpu_blocks: Option<usize>,
     running_requests: Option<usize>,
     waiting_requests: Option<usize>,
+    capacity_waiting: Option<usize>,
 }
 
 fn observations_from_metrics(
     targets: &[ProgramTarget],
     text: &str,
     observed_at: Instant,
+    prefill_dp_sizes: Option<&HashMap<String, usize>>,
 ) -> Vec<BackendObservation> {
-    let parsed = parse_vllm_metrics(text);
+    let prefill_pressure = prefill_dp_sizes.is_some();
+    let parsed = parse_vllm_metrics(text, prefill_pressure.then_some(targets));
+    // Hybrid vLLM accepts local indices into a contiguous range of global
+    // engine IDs. Verify the entire range, even for a single pinned target.
+    let first = if prefill_pressure {
+        let Some(&first) = parsed.keys().min() else {
+            return Vec::new();
+        };
+        if parsed.keys().any(|&id| id - first >= parsed.len()) {
+            return Vec::new();
+        }
+        first
+    } else {
+        0
+    };
     targets
         .iter()
         .filter_map(|target| {
-            let engine = target.dp_rank.unwrap_or(0);
+            if let Some(sizes) = prefill_dp_sizes {
+                if sizes.get(&target.id) != Some(&parsed.len())
+                    || (target.dp_rank.is_none() && parsed.len() > 1)
+                {
+                    return None;
+                }
+            }
+            let engine = first.checked_add(target.dp_rank.unwrap_or(0))?;
             let metrics = parsed.get(&engine)?;
             Some(BackendObservation {
                 target_id: target.id.clone(),
@@ -199,7 +234,16 @@ fn observations_from_metrics(
                 token_capacity: metrics.token_capacity,
                 num_gpu_blocks: metrics.num_gpu_blocks,
                 running_requests: metrics.running_requests,
-                waiting_requests: metrics.waiting_requests,
+                waiting_requests: if prefill_pressure {
+                    // Deferred work alone proves neither spare capacity nor a backlog.
+                    match (metrics.capacity_waiting, metrics.waiting_requests) {
+                        (Some(0), Some(0)) => Some(0),
+                        (Some(0), _) => None,
+                        (capacity, total) => capacity.or(total),
+                    }
+                } else {
+                    metrics.waiting_requests
+                },
                 observed_at,
             })
         })
@@ -207,7 +251,11 @@ fn observations_from_metrics(
 }
 
 /// Parse only the stable vLLM metric families consumed by Program scheduling.
-fn parse_vllm_metrics(text: &str) -> HashMap<usize, VllmEngineMetrics> {
+fn parse_vllm_metrics(
+    text: &str,
+    prefill: Option<&[ProgramTarget]>,
+) -> HashMap<usize, VllmEngineMetrics> {
+    let require_rank = prefill.is_some_and(|targets| targets.iter().any(|t| t.dp_rank.is_some()));
     let mut engines: HashMap<usize, VllmEngineMetrics> = HashMap::new();
     let mut seen = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();
@@ -220,25 +268,44 @@ fn parse_vllm_metrics(text: &str) -> HashMap<usize, VllmEngineMetrics> {
             continue;
         };
         let (name, labels) = parse_series(series);
-        if !matches!(
-            name,
-            "vllm:kv_cache_usage_perc"
-                | "vllm:num_requests_running"
-                | "vllm:num_requests_waiting"
-                | "vllm:cache_config_info"
-        ) {
+        if prefill.is_some() && !name.starts_with("vllm:") {
             continue;
         }
-        let engine = match labels.get("engine") {
-            Some(raw) => match raw.parse::<usize>() {
-                Ok(rank) => rank,
-                Err(_) => continue,
-            },
+        if prefill.is_none()
+            && !matches!(
+                name,
+                "vllm:kv_cache_usage_perc"
+                    | "vllm:num_requests_running"
+                    | "vllm:num_requests_waiting"
+                    | "vllm:cache_config_info"
+            )
+        {
+            continue;
+        }
+        let engine = match labels.get("engine").and_then(|v| v.parse().ok()) {
+            Some(rank) => rank,
+            // Unlabelled process gauges must not invent engine zero on an
+            // external DP frontend. Accept unlabelled counts only when unpinned.
+            None if prefill.is_some()
+                && (require_rank
+                    || labels.contains_key("engine")
+                    || !name.starts_with("vllm:num_requests_")) =>
+            {
+                continue
+            }
+            None if prefill.is_none() && labels.contains_key("engine") => continue,
             None => 0,
         };
-        if !seen.insert((engine, name.to_string())) {
+        if prefill.is_none() && !seen.insert((engine, name.to_string())) {
             ambiguous.insert(engine);
         }
+        let count = || {
+            value
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0)
+                .map(|n| n as usize)
+        };
         let entry = engines.entry(engine).or_default();
         match name {
             "vllm:kv_cache_usage_perc" => {
@@ -247,8 +314,13 @@ fn parse_vllm_metrics(text: &str) -> HashMap<usize, VllmEngineMetrics> {
                     .ok()
                     .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
             }
-            "vllm:num_requests_running" => entry.running_requests = parse_count(value),
-            "vllm:num_requests_waiting" => entry.waiting_requests = parse_count(value),
+            "vllm:num_requests_running" => entry.running_requests = count(),
+            "vllm:num_requests_waiting" => entry.waiting_requests = count(),
+            "vllm:num_requests_waiting_by_reason"
+                if prefill.is_some() && labels.get("reason").is_some_and(|r| r == "capacity") =>
+            {
+                entry.capacity_waiting = count()
+            }
             "vllm:cache_config_info" if value.parse::<f64>().ok() == Some(1.0) => {
                 entry.token_capacity = labels
                     .get("kv_cache_size_tokens")
@@ -344,7 +416,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
 
     #[test]
     fn parses_only_required_series_per_engine() {
-        let parsed = parse_vllm_metrics(METRICS);
+        let parsed = parse_vllm_metrics(METRICS, None);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[&0].kv_cache_usage, Some(0.25));
         assert_eq!(parsed[&0].running_requests, Some(2));
@@ -396,12 +468,15 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
             .unwrap()
             .observed_at;
         scheduler.apply_observations(epoch, samples);
-        let state = scheduler.state.lock();
-        assert_eq!(scheduler.tao_token_capacity(&state, "fast", now), None);
-        assert_eq!(
-            scheduler.tao_token_capacity(&state, "slow", now),
-            Some(1000)
-        );
+        let diag = scheduler.diagnostics();
+        let cap = |id: &str| {
+            diag.ranks
+                .iter()
+                .find(|r| r.target_id == id)
+                .and_then(|r| r.effective_token_capacity)
+        };
+        assert_eq!(cap("fast"), None);
+        assert_eq!(cap("slow"), Some(1000));
     }
 
     #[test]
@@ -418,13 +493,119 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
                 dp_rank: Some(1),
             },
         ];
-        let observations = observations_from_metrics(&targets, METRICS, Instant::now());
+        let observations = observations_from_metrics(&targets, METRICS, Instant::now(), None);
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].target_id, "worker@0");
         assert_eq!(observations[0].kv_cache_usage, Some(0.25));
         assert_eq!(observations[1].target_id, "worker@1");
         assert_eq!(observations[1].waiting_requests, Some(3));
         assert_eq!(observations[0].observed_at, observations[1].observed_at);
+
+        let by_reason = r#"
+vllm:num_requests_waiting_by_reason{engine="1",reason="capacity"} 0
+vllm:num_requests_waiting_by_reason{engine="1",reason="deferred"} 3
+"#;
+        let text = format!("{by_reason}{METRICS}");
+        let sizes = HashMap::from([("worker@0".into(), 2), ("worker@1".into(), 2)]);
+        let prefill = observations_from_metrics(&targets, &text, Instant::now(), Some(&sizes));
+        assert_eq!(prefill[0].waiting_requests, Some(1));
+        assert_eq!(prefill[1].waiting_requests, None);
+        let program = observations_from_metrics(&targets, &text, Instant::now(), None);
+        assert_eq!(program[1].waiting_requests, Some(3));
+    }
+
+    #[test]
+    fn prefill_maps_local_indices_only_with_a_complete_global_range() {
+        let targets = [0, 1].map(|rank| ProgramTarget {
+            id: format!("worker@{rank}"),
+            base_url: "http://worker".into(),
+            dp_rank: Some(rank),
+        });
+        let sizes = HashMap::from([("worker@0".into(), 2), ("worker@1".into(), 2)]);
+        let idle = r#"vllm:num_requests_running{engine="1"} 0
+vllm:num_requests_waiting{engine="1"} 0"#;
+        let busy = r#"vllm:num_requests_running{engine="2"} 8
+vllm:num_requests_waiting{engine="2"} 4"#;
+        let scrape = format!("{busy}\n{idle}");
+        let samples = observations_from_metrics(&targets, &scrape, Instant::now(), Some(&sizes));
+        assert_eq!(samples[0].running_requests, Some(0));
+        assert_eq!(samples[1].target_id, "worker@1");
+        assert_eq!(samples[1].dp_rank, Some(1));
+        assert_eq!(samples[1].running_requests, Some(8));
+        assert_eq!(samples[1].waiting_requests, Some(4));
+
+        // Only @1 is a candidate. Its sibling's sample alone proves nothing.
+        let pinned = &targets[1..];
+        assert_eq!(
+            observations_from_metrics(pinned, &scrape, Instant::now(), Some(&sizes))[0]
+                .running_requests,
+            Some(8)
+        );
+        assert!(observations_from_metrics(pinned, idle, Instant::now(), Some(&sizes)).is_empty());
+        let gap = scrape.replace("engine=\"2\"", "engine=\"3\"");
+        assert!(observations_from_metrics(pinned, &gap, Instant::now(), Some(&sizes)).is_empty());
+        assert!(observations_from_metrics(
+            pinned,
+            &scrape,
+            Instant::now(),
+            Some(&HashMap::new())
+        )
+        .is_empty());
+        // Program targets retain their existing direct engine lookup.
+        assert_eq!(
+            observations_from_metrics(pinned, &scrape, Instant::now(), None)[0].running_requests,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn prefill_maps_a_single_external_engine_to_the_only_local_slot() {
+        let mut targets = [ProgramTarget {
+            id: "worker".into(),
+            base_url: "http://worker".into(),
+            dp_rank: None,
+        }];
+        let sizes = HashMap::from([("worker".into(), 1)]);
+        let scrape = r#"process_cpu_seconds_total 100
+vllm:cache_config_info 1
+vllm:num_requests_running{engine="3"} 2
+vllm:num_requests_waiting{engine="3"} 1"#;
+        for rank in [None, Some(0)] {
+            targets[0].dp_rank = rank;
+            let samples = observations_from_metrics(&targets, scrape, Instant::now(), Some(&sizes));
+            assert_eq!(samples[0].running_requests, Some(2));
+            assert_eq!(samples[0].waiting_requests, Some(1));
+        }
+    }
+
+    #[test]
+    fn prefill_never_attributes_aggregate_load_to_rank_zero() {
+        let mut targets = [ProgramTarget {
+            id: "worker@0".into(),
+            base_url: "http://worker".into(),
+            dp_rank: Some(0),
+        }];
+        let aggregate = "vllm:num_requests_waiting 10";
+        let sizes = HashMap::from([("worker@0".into(), 1)]);
+        assert!(
+            observations_from_metrics(&targets, aggregate, Instant::now(), Some(&sizes)).is_empty()
+        );
+        let invalid = "vllm:num_requests_running{engine=\"0\"} NaN";
+        assert_eq!(
+            observations_from_metrics(&targets, invalid, Instant::now(), Some(&sizes))[0]
+                .running_requests,
+            None
+        );
+        targets[0].dp_rank = None;
+        assert_eq!(
+            observations_from_metrics(&targets, aggregate, Instant::now(), Some(&sizes))[0]
+                .waiting_requests,
+            Some(10)
+        );
+        let sizes = HashMap::from([("worker@0".into(), 2)]);
+        assert!(
+            observations_from_metrics(&targets, METRICS, Instant::now(), Some(&sizes)).is_empty()
+        );
     }
 
     #[test]
@@ -448,7 +629,7 @@ unrelated_metric{engine="1",label="escaped\"comma,value"} 99
             base_url: "http://worker".into(),
             dp_rank: Some(2),
         }];
-        assert!(observations_from_metrics(&targets, METRICS, Instant::now()).is_empty());
+        assert!(observations_from_metrics(&targets, METRICS, Instant::now(), None).is_empty());
     }
 
     #[test]
@@ -497,6 +678,7 @@ vllm:cache_config_info{engine="1",kv_cache_size_tokens="2000",num_gpu_blocks="20
 vllm:kv_cache_usage_perc{engine="0"} 0.25 123
 vllm:kv_cache_usage_perc{engine="1"} 0.5
 "#,
+            None,
         );
         assert_eq!(metrics[&0].token_capacity, Some(1000));
         assert_eq!(metrics[&1].token_capacity, Some(2000));
@@ -506,15 +688,18 @@ vllm:kv_cache_usage_perc{engine="1"} 0.5
     #[test]
     fn malformed_or_ambiguous_capacity_never_invents_a_budget() {
         for value in ["NaN", "inf", "-1", "1.5", "None"] {
-            let parsed = parse_vllm_metrics(&format!("vllm:cache_config_info{{kv_cache_size_tokens=\"{value}\",num_gpu_blocks=\"100\"}} 1"));
+            let parsed = parse_vllm_metrics(
+                &format!("vllm:cache_config_info{{kv_cache_size_tokens=\"{value}\",num_gpu_blocks=\"100\"}} 1"),
+                None,
+            );
             assert_eq!(parsed[&0].token_capacity, None);
         }
         for value in ["NaN", "inf", "-0.1", "1.1"] {
-            let parsed = parse_vllm_metrics(&format!("vllm:kv_cache_usage_perc {value}"));
+            let parsed = parse_vllm_metrics(&format!("vllm:kv_cache_usage_perc {value}"), None);
             assert_eq!(parsed[&0].kv_cache_usage, None);
         }
-        let parsed = parse_vllm_metrics("vllm:cache_config_info{engine=\"0\",model_name=\"a\",kv_cache_size_tokens=\"1000\",num_gpu_blocks=\"100\"} 1\nvllm:cache_config_info{engine=\"0\",model_name=\"b\",kv_cache_size_tokens=\"2000\",num_gpu_blocks=\"100\"} 1");
+        let parsed = parse_vllm_metrics("vllm:cache_config_info{engine=\"0\",model_name=\"a\",kv_cache_size_tokens=\"1000\",num_gpu_blocks=\"100\"} 1\nvllm:cache_config_info{engine=\"0\",model_name=\"b\",kv_cache_size_tokens=\"2000\",num_gpu_blocks=\"100\"} 1", None);
         assert_eq!(parsed[&0].token_capacity, None);
-        assert!(parse_vllm_metrics("vllm:kv_cache_usage_perc{engine=\"bad\"} 0.2").is_empty());
+        assert!(parse_vllm_metrics("vllm:kv_cache_usage_perc{engine=\"bad\"} 0.2", None).is_empty());
     }
 }

@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from benches.backend.bench_prefix_kvhit import wave_result_id
+from tests.python.e2e.perf.baseline import BaselineConfig
+from tests.python.e2e.perf.waves import WaveSpec, parse_waves
+
 CASES_DIR = Path(__file__).resolve().parent / "cases"
 
 PERF_MODEL_ENV = "MODEL"
@@ -34,19 +38,13 @@ class StackConfig:
 
 
 @dataclass(frozen=True)
-class WaveSpec:
-    concurrency: int
-    requests: int
-
-
-@dataclass(frozen=True)
 class BackendCaseFile:
     backend: str
-    hit_rates: tuple[float, ...]
     waves: tuple[WaveSpec, ...]
     path: Path
     stack: StackConfig
     worker_cli: tuple[str, ...]
+    baseline: BaselineConfig
     model: str | None = None
     model_dir: str | None = None
     bench_tokens: int = 131072
@@ -63,39 +61,6 @@ def _section(data: dict[str, Any], name: str, path: Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"{path}: {name} must be an object")
     return raw
-
-
-def _parse_hit_rates(raw: Any, *, where: str) -> tuple[float, ...]:
-    if not isinstance(raw, list) or not raw:
-        raise ValueError(f"{where}: bench.hit_rates must be a non-empty array")
-    rates: list[float] = []
-    for item in raw:
-        try:
-            hit_rate = float(item)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"invalid hit rate in {where}: {item!r}") from exc
-        if not 0.0 <= hit_rate <= 1.0:
-            raise ValueError(f"invalid hit rate in {where}: {item!r}")
-        rates.append(hit_rate)
-    return tuple(rates)
-
-
-def _parse_wave(raw: dict[str, Any], *, where: str) -> WaveSpec:
-    try:
-        concurrency = int(raw["concurrency"])
-        requests = int(raw.get("requests", raw.get("tasks")))
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"invalid wave in {where}: {raw!r}") from exc
-    if concurrency < 1 or requests < 1:
-        raise ValueError(f"invalid wave in {where}: {raw!r}")
-    return WaveSpec(concurrency=concurrency, requests=requests)
-
-
-def _parse_waves(bench: dict[str, Any], path: Path) -> tuple[WaveSpec, ...]:
-    block = bench.get("waves")
-    if not isinstance(block, list) or not block:
-        raise ValueError(f"{path}: bench.waves must be a non-empty array")
-    return tuple(_parse_wave(item, where=f"{path.name}:bench.waves") for item in block)
 
 
 def _parse_stack(
@@ -193,13 +158,16 @@ def load_case_file(path: Path) -> BackendCaseFile:
     worker = _section(data, "worker", path)
     bench = _section(data, "bench", path)
     model, model_dir = _parse_model_fields(data, worker)
+    baseline = BaselineConfig.from_case(data, where=path)
     return BackendCaseFile(
         backend=backend,
-        hit_rates=_parse_hit_rates(bench.get("hit_rates"), where=path.name),
-        waves=_parse_waves(bench, path),
+        waves=parse_waves(
+            bench, retry=baseline.retry, where=path, artifact_id=wave_result_id
+        ),
         path=path,
         stack=_parse_stack(env, router, worker, backend),
         worker_cli=_parse_worker_cli(worker, path=path),
+        baseline=baseline,
         model=model,
         model_dir=model_dir,
         bench_tokens=int(bench.get("tokens", 131072)),

@@ -9,6 +9,7 @@ use axum::{
 };
 use std::fmt::Debug;
 
+use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
     InferenceGenerateRequest, RerankRequest, ResponsesRequest,
@@ -17,11 +18,22 @@ use crate::protocols::spec::{
 pub mod factory;
 pub mod header_utils;
 pub mod http;
+pub(crate) mod program;
 pub mod router_manager;
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod test_support;
 
 pub use factory::RouterFactory;
 // Re-export HTTP routers for convenience (keeps routers::openai_router path working)
 pub use http::{openai_router, pd_router, pd_types, router};
+
+/// Response extension set on responses that came from a worker (or from a
+/// transparent proxy path). `/v1/messages` rewrites only responses without it
+/// into the anthropic error shape, so worker errors always pass through as
+/// sent, whatever their content type or size.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerResponse;
 
 /// Worker management trait for administrative operations
 ///
@@ -37,6 +49,11 @@ pub trait WorkerManagement: Send + Sync {
 
     /// Get all worker URLs
     fn get_worker_urls(&self) -> Vec<String>;
+
+    /// Registry-backed routers override this to snapshot both fields atomically.
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        (self.get_worker_urls(), Default::default())
+    }
 }
 
 /// Core trait for all router implementations
@@ -47,6 +64,11 @@ pub trait WorkerManagement: Send + Sync {
 pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
     /// Get a reference to self as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Whether this router consumes vLLM KV events for placement.
+    fn monitors_kv_events(&self) -> bool {
+        false
+    }
 
     /// Return an operator snapshot when this Router owns Program scheduling.
     fn scheduling_diagnostics(&self) -> Option<serde_json::Value> {
@@ -165,6 +187,35 @@ pub trait RouterTrait: Send + Sync + Debug + WorkerManagement {
         model_id: Option<&str>,
     ) -> Response;
 
+    /// Route an anthropic messages request (`POST /v1/messages`).
+    ///
+    /// Routers without a typed implementation keep today's behavior and pass
+    /// the request to `route_transparent`, which returns 404 when the
+    /// transparent proxy is not supported.
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &MessagesRequest,
+        _model_id: Option<&str>,
+    ) -> Response {
+        match serde_json::to_value(body) {
+            Ok(value) => {
+                // The transparent path does not separate its own errors from
+                // worker responses, so keep its responses untouched as before.
+                let mut response = self
+                    .route_transparent(headers, "/v1/messages", &Method::POST, value)
+                    .await;
+                response.extensions_mut().insert(WorkerResponse);
+                response
+            }
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid request body: {e}"),
+            )
+                .into_response(),
+        }
+    }
+
     /// Flush cache on all workers
     async fn flush_cache(&self) -> Response;
 
@@ -217,6 +268,10 @@ mod tests {
     struct LegacyRouter {
         request: Arc<CompletionRequest>,
         calls: AtomicUsize,
+        monitored: bool,
+        worker_urls: Vec<String>,
+        check_identity: bool,
+        pd: bool,
     }
 
     #[async_trait]
@@ -226,7 +281,7 @@ mod tests {
         }
         fn remove_worker(&self, _: &str) {}
         fn get_worker_urls(&self) -> Vec<String> {
-            vec![]
+            self.worker_urls.clone()
         }
     }
 
@@ -234,6 +289,9 @@ mod tests {
     impl RouterTrait for LegacyRouter {
         fn as_any(&self) -> &dyn std::any::Any {
             self
+        }
+        fn monitors_kv_events(&self) -> bool {
+            self.monitored
         }
         async fn health(&self, _: Request<Body>) -> Response {
             unreachable!()
@@ -264,7 +322,8 @@ mod tests {
             _: &InferenceGenerateRequest,
             _: Option<&str>,
         ) -> Response {
-            unreachable!()
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            StatusCode::ACCEPTED.into_response()
         }
         async fn route_chat(
             &self,
@@ -272,7 +331,8 @@ mod tests {
             _: &ChatCompletionRequest,
             _: Option<&str>,
         ) -> Response {
-            unreachable!()
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            StatusCode::ACCEPTED.into_response()
         }
         async fn route_completion(
             &self,
@@ -280,9 +340,11 @@ mod tests {
             body: &CompletionRequest,
             model_id: Option<&str>,
         ) -> Response {
-            assert!(std::ptr::eq(body, self.request.as_ref()));
-            assert_eq!(headers.unwrap()["x-legacy-test"], "preserved");
-            assert_eq!(model_id, Some("legacy"));
+            if self.check_identity {
+                assert!(std::ptr::eq(body, self.request.as_ref()));
+                assert_eq!(headers.unwrap()["x-legacy-test"], "preserved");
+                assert_eq!(model_id, Some("legacy"));
+            }
             self.calls.fetch_add(1, Ordering::Relaxed);
             StatusCode::ACCEPTED.into_response()
         }
@@ -323,11 +385,166 @@ mod tests {
             unreachable!()
         }
         fn router_type(&self) -> &'static str {
-            "legacy"
+            if self.pd {
+                "pd"
+            } else {
+                "legacy"
+            }
+        }
+        async fn route_transparent(
+            &self,
+            _: Option<&HeaderMap>,
+            _: &str,
+            _: &Method,
+            _: serde_json::Value,
+        ) -> Response {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            StatusCode::ACCEPTED.into_response()
         }
         fn readiness(&self) -> Response {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn manager_blocks_full_for_shared_publishers_but_not_non_kv_deployments() {
+        use router_manager::{RouterId, RouterManager};
+        use serde_json::json;
+        fn manager() -> RouterManager {
+            RouterManager::new(
+                crate::config::RouterConfig::default(),
+                reqwest::Client::new(),
+                Arc::new(crate::core::WorkerRegistry::new()),
+                Arc::new(crate::policies::PolicyRegistry::new(
+                    crate::config::PolicyConfig::RoundRobin,
+                )),
+            )
+        }
+        let full =
+            json!({"model":"legacy", "prompt":"hi", "vllm_xargs":{"kv_cache_report_mode":"full"}});
+        let typed: Arc<CompletionRequest> = Arc::new(serde_json::from_value(full.clone()).unwrap());
+        let regular = Arc::new(LegacyRouter {
+            request: typed.clone(),
+            calls: AtomicUsize::new(0),
+            monitored: false,
+            worker_urls: vec!["http://shared:8000@2".into()],
+            check_identity: false,
+            pd: false,
+        });
+        let pd = Arc::new(LegacyRouter {
+            request: typed.clone(),
+            calls: AtomicUsize::new(0),
+            monitored: true,
+            worker_urls: vec!["http://shared:8000@1".into()],
+            check_identity: false,
+            pd: true,
+        });
+        let shared = manager();
+        shared.register_router(RouterId::new("regular".into()), regular.clone());
+        shared.register_router(RouterId::new("pd".into()), pd.clone());
+        assert_eq!(
+            shared.route_completion(None, &typed, None).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let raw = axum::body::Bytes::from(serde_json::to_vec(&full).unwrap());
+        assert_eq!(
+            shared
+                .route_completion_raw(None, typed.clone(), raw.clone(), None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Raw bytes win even if a library caller passes an inconsistent typed request.
+        let incremental = Arc::new(serde_json::from_value(json!({"prompt":"hi"})).unwrap());
+        assert_eq!(
+            shared
+                .route_completion_raw(None, incremental, raw.clone(), None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let chat = serde_json::from_value(
+            json!({"messages":[], "vllm_xargs":{"kv_cache_report_mode":"full"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            shared.route_chat(None, &chat, None).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let inference = serde_json::from_value(
+            json!({"token_ids":[1,2], "vllm_xargs":{"kv_cache_report_mode":"full"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            shared
+                .route_inference_generate(None, &inference, None)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            shared
+                .route_transparent(None, "/v1/responses", &Method::POST, full.clone())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(regular.calls.load(Ordering::Relaxed), 0);
+        assert_eq!(pd.calls.load(Ordering::Relaxed), 0);
+
+        let disjoint = manager();
+        disjoint.register_router(
+            RouterId::new("regular".into()),
+            Arc::new(LegacyRouter {
+                request: typed.clone(),
+                calls: AtomicUsize::new(0),
+                monitored: false,
+                worker_urls: vec!["http://non-kv:8000".into()],
+                check_identity: false,
+                pd: false,
+            }),
+        );
+        disjoint.register_router(RouterId::new("pd".into()), pd.clone());
+        assert_eq!(
+            disjoint.route_completion(None, &typed, None).await.status(),
+            StatusCode::ACCEPTED
+        );
+
+        let unmonitored = manager();
+        unmonitored.register_router(RouterId::new("regular".into()), regular.clone());
+        assert_eq!(
+            unmonitored
+                .route_completion(None, &typed, None)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            unmonitored
+                .route_completion_raw(None, typed.clone(), raw, None)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            unmonitored.route_chat(None, &chat, None).await.status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            unmonitored
+                .route_inference_generate(None, &inference, None)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            unmonitored
+                .route_transparent(None, "/v1/responses", &Method::POST, full)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(regular.calls.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -337,6 +554,10 @@ mod tests {
         let legacy = Arc::new(LegacyRouter {
             request: request.clone(),
             calls: AtomicUsize::new(0),
+            monitored: false,
+            worker_urls: vec!["http://shared:8000@2".into()],
+            check_identity: true,
+            pd: false,
         });
         let router: Arc<dyn RouterTrait> = legacy.clone();
         let mut headers = HeaderMap::new();

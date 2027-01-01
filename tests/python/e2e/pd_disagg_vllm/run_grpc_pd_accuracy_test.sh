@@ -11,6 +11,13 @@
 #     bash tests/python/e2e/pd_disagg_vllm/run_grpc_pd_accuracy_test.sh
 set -euo pipefail
 
+# Keep the Rust frontend off transparent huge pages. On CI hosts with
+# fragmented memory, faulting them in can stall the process for tens of
+# seconds (vllm-project/vllm#77484, vllm-project/router#847). These scripts
+# do not go through vLLM's RemoteOpenAIServer, so they do not inherit that
+# default. Override with MIMALLOC_ALLOW_THP=1 to compare.
+export MIMALLOC_ALLOW_THP="${MIMALLOC_ALLOW_THP:-0}"
+
 MODEL_NAMES=${MODEL_NAMES:-meta-llama/Llama-3.2-1B-Instruct}
 # Name the client sends. Defaults to MODEL_NAMES. Set this when the weights
 # live in a local directory but the accuracy baseline is keyed by a hub id.
@@ -23,13 +30,14 @@ BLOCK_SIZE=${BLOCK_SIZE:-128}
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-8192}
 ENGINE_READY_TIMEOUT=${ENGINE_READY_TIMEOUT:-1800}
 PREFILL_HTTP_PORT=${PREFILL_HTTP_PORT:-18420}
-PREFILL_GRPC_PORT=${PREFILL_GRPC_PORT:-55420}
+PREFILL_GRPC_PORT=${PREFILL_GRPC_PORT:-25420}
 DECODE_HTTP_PORT=${DECODE_HTTP_PORT:-18421}
-DECODE_GRPC_PORT=${DECODE_GRPC_PORT:-55421}
-# vLLM adds the data-parallel rank to the side-channel port, so keep the
-# prefill and decode ranges apart.
-PREFILL_SIDE_PORT=${PREFILL_SIDE_PORT:-58620}
-DECODE_SIDE_PORT=${DECODE_SIDE_PORT:-58640}
+DECODE_GRPC_PORT=${DECODE_GRPC_PORT:-25421}
+# vLLM adds the data-parallel rank to the side-channel port. Keep the ranges
+# apart and below Linux's default ephemeral range (32768-60999), so startup
+# connections do not consume a port before its NIXL listener is ready.
+PREFILL_SIDE_PORT=${PREFILL_SIDE_PORT:-28620}
+DECODE_SIDE_PORT=${DECODE_SIDE_PORT:-28640}
 ROUTER_PORT=${ROUTER_PORT:-30420}
 UCX_TLS=${UCX_TLS:-all}
 NUM_REQUESTS=${NUM_REQUESTS:-20}
@@ -41,6 +49,11 @@ LM_EVAL_CONCURRENCY=${LM_EVAL_CONCURRENCY:-10}
 STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-900}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BYPASS_HASH_ARGS=()
+BYPASS_DECODE_ARGS=()
+if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+  source "$SCRIPT_DIR/prefill_bypass.sh"
+fi
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 LOG_DIR=${LOG_DIR:-/tmp/vllm-router-grpc-pd}
 mkdir -p "$LOG_DIR"
@@ -150,16 +163,33 @@ for gpu in "${prefill_gpu_list[@]}" "${decode_gpu_list[@]}"; do
   fi
 done
 
-for port in \
-  "$PREFILL_HTTP_PORT" "$PREFILL_GRPC_PORT" "$PREFILL_SIDE_PORT" \
-  "$DECODE_HTTP_PORT" "$DECODE_GRPC_PORT" "$DECODE_SIDE_PORT" \
-  "$ROUTER_PORT"
-do
-  if port_busy "$port"; then
-    echo "port ${port} is already in use" >&2
-    exit 1
-  fi
+ports=(
+  "$PREFILL_HTTP_PORT" "$PREFILL_GRPC_PORT"
+  "$DECODE_HTTP_PORT" "$DECODE_GRPC_PORT" "$ROUTER_PORT"
+)
+for ((rank = 0; rank < INTRA_NODE_DP_SIZE; rank++)); do
+  ports+=("$((PREFILL_SIDE_PORT + rank))" "$((DECODE_SIDE_PORT + rank))")
 done
+# A TCP connection probe misses bound sockets that are not listening yet.
+# Hold exclusive bind probes together to reject pending listeners (even with
+# SO_REUSEADDR) and overlapping configured ranges too.
+python3 - "${ports[@]}" <<'PY'
+from contextlib import ExitStack
+import socket
+import sys
+
+with ExitStack() as probes:
+    for port in sys.argv[1:]:
+        sock = probes.enter_context(socket.socket())
+        try:
+            port_number = int(port)
+            if not 1 <= port_number <= 65535:
+                raise ValueError("expected a port in 1..65535")
+            sock.bind(("127.0.0.1", port_number))
+            sock.listen(1)
+        except (OSError, OverflowError, ValueError) as error:
+            sys.exit(f"port {port} is unavailable: {error}")
+PY
 
 if [[ -n "${ROUTER_BIN:-}" ]]; then
   ROUTER="$ROUTER_BIN"
@@ -180,6 +210,10 @@ launch_worker() {
   local grpc=$4
   local side=$5
   local role=$6
+  local -a cache_args=(--enable-prefix-caching)
+  if [[ "$name" == "decode" && "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+    cache_args=("${BYPASS_DECODE_ARGS[@]}")
+  fi
   local kv
   kv=$(printf '{"kv_connector":"NixlConnector","kv_role":"%s"}' "$role")
   echo "launch ${name} gpus=${gpus} dp=${INTRA_NODE_DP_SIZE} http=${http} grpc=${grpc} side=${side} role=${role}"
@@ -199,7 +233,7 @@ launch_worker() {
       --block-size "$BLOCK_SIZE" \
       --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION" \
       --enforce-eager \
-      --enable-prefix-caching \
+      "${BYPASS_HASH_ARGS[@]}" "${cache_args[@]}" \
       --disable-hybrid-kv-cache-manager \
       --served-model-name "$SERVED_MODEL" \
       --kv-transfer-config "$kv" \
@@ -257,6 +291,10 @@ then
   echo "chat accuracy failed" >&2
   tail -n 80 "${LOG_DIR}/router.log" || true
   exit 1
+fi
+
+if [[ "${RUN_PREFILL_BYPASS_SMOKE:-0}" == "1" ]]; then
+  check_prefill_bypass "$ROUTER" "grpc://127.0.0.1:$PREFILL_GRPC_PORT" "grpc://127.0.0.1:$DECODE_GRPC_PORT" "$SERVED_MODEL" "$BLOCK_SIZE"
 fi
 
 if [[ "$RUN_LM_EVAL" == "1" ]]; then

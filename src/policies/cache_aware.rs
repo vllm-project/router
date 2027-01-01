@@ -97,6 +97,31 @@ pub struct CacheAwarePlacement {
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
+    text_fallback: bool,
+}
+
+pub(crate) struct ToolChatPrefix {
+    tree: Arc<Tree>,
+    key: Arc<str>,
+}
+
+impl ToolChatPrefix {
+    pub(crate) fn record(self, worker_url: &str) {
+        self.tree.insert(&self.key, worker_url);
+    }
+}
+
+impl PreparedCacheSelection {
+    /// Insert the keys already prepared for one rank. The candidate map is
+    /// keyed by `Worker::url()`, which keeps DP ranks apart. Token lookup
+    /// used `Worker::base_url()` when those keys were built.
+    fn record_selected(&self, worker_url: &str) {
+        if let Some((keys, _)) = self.candidates.get(worker_url) {
+            for key in keys {
+                self.tree.insert(key, worker_url);
+            }
+        }
+    }
 }
 
 /// Cache-aware routing policy
@@ -250,6 +275,23 @@ impl CacheAwarePolicy {
         }
     }
 
+    /// Test-only read of the affinity credit `tenant` holds for the chars of
+    /// `request_text`, scanned across every model tree. Zero means the tenant
+    /// holds no credit anywhere (evicted, or never inserted). Does not touch
+    /// LRU state.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn tenant_prefix_credit(&self, request_text: &str, tenant: &str) -> usize {
+        self.trees
+            .iter()
+            .map(|tree| {
+                tree.value()
+                    .prefix_match_tenant_char_count(request_text, tenant)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Run cache eviction to prevent unbounded growth
     pub fn evict_cache(&self, max_size: usize) {
         for tree_ref in self.trees.iter() {
@@ -274,7 +316,77 @@ impl CacheAwarePolicy {
         stage: &'static str,
     ) -> Option<usize> {
         let prepared = self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt);
-        self.select_prepared(workers, prepared.as_ref(), stage)
+        self.select_prepared(workers, prepared.as_ref(), stage, false)
+    }
+
+    pub(crate) fn select_worker_with_tool_chat_prefix(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        key: &str,
+        model_id: Option<&str>,
+    ) -> Option<usize> {
+        let healthy = get_healthy_worker_indices(workers);
+        let first = workers.get(*healthy.first()?)?;
+        let tree = self.tree_for_model(model_id.unwrap_or_else(|| first.model_id()));
+        let input = key.chars().count();
+        let candidates = healthy
+            .into_iter()
+            .map(|index| {
+                let url = workers[index].url();
+                let hit = tree.prefix_match_tenant_char_count(key, url);
+                let rate = cache_routing::match_rate(key, hit, input);
+                // The HTTP outcome records the prefix after a successful response.
+                (url.to_owned(), (Vec::new(), f64::from(rate)))
+            })
+            .collect();
+        let prepared = PreparedCacheSelection {
+            tree,
+            candidates,
+            text_fallback: true,
+        };
+        self.select_prepared(workers, Some(&prepared), "regular", false)
+    }
+
+    pub(crate) fn tool_chat_prefix(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        key: Arc<str>,
+        model_id: Option<&str>,
+    ) -> Option<ToolChatPrefix> {
+        let model = match model_id {
+            Some(model) => model,
+            None => workers
+                .iter()
+                .find(|worker| worker.is_available())?
+                .model_id(),
+        };
+        Some(ToolChatPrefix {
+            tree: self.tree_for_model(model),
+            key,
+        })
+    }
+
+    /// Record a prompt on a worker that was chosen without a cache decision,
+    /// such as a session pin. Inserts the keys `select_prepared` would insert.
+    pub fn record_prompt(
+        &self,
+        worker: &Arc<dyn Worker>,
+        tokens: KvRequestTokens<'_>,
+        model_id: Option<&str>,
+        lora_name: Option<&str>,
+        cache_salt: Option<&str>,
+    ) {
+        let workers = std::slice::from_ref(worker);
+        let Some(prepared) =
+            self.prepare_selection(workers, tokens, model_id, lora_name, cache_salt)
+        else {
+            return;
+        };
+        if let Some((keys, _)) = prepared.candidates.get(worker.url()) {
+            for key in keys {
+                prepared.tree.insert(key, worker.url());
+            }
+        }
     }
 
     pub(crate) fn prepare_selection(
@@ -289,7 +401,7 @@ impl CacheAwarePolicy {
         let first = workers.get(*healthy.first()?)?;
         // PD workers may have no model label. Request model/adapter names must
         // still isolate their cache history even when every label is unknown.
-        let model = normalize_model_key(model_id.unwrap_or_else(|| first.model_id())).to_owned();
+        let tree = self.tree_for_model(model_id.unwrap_or_else(|| first.model_id()));
         // Keep cache identities in the keys so all scopes share the model's
         // per-worker eviction budget instead of allocating a tree per salt.
         let scope_prefix = if lora_name.is_some() || cache_salt.is_some() {
@@ -299,11 +411,6 @@ impl CacheAwarePolicy {
         } else {
             String::new()
         };
-        let tree = self
-            .trees
-            .entry(model)
-            .or_insert_with(|| Arc::new(Tree::new()))
-            .clone();
         // Token arrays and DP ranks commonly share prompts. Encode each
         // distinct prompt once rather than allocating eight bytes per token
         // for every candidate.
@@ -316,7 +423,7 @@ impl CacheAwarePolicy {
                 continue;
             }
             let keys: Vec<_> = prompts
-                .into_iter()
+                .iter()
                 .map(|ids| {
                     encoded
                         .entry(ids)
@@ -346,7 +453,18 @@ impl CacheAwarePolicy {
             };
             candidates.insert(worker.url().to_owned(), (keys, rate));
         }
-        Some(PreparedCacheSelection { tree, candidates })
+        Some(PreparedCacheSelection {
+            tree,
+            candidates,
+            text_fallback: false,
+        })
+    }
+
+    fn tree_for_model(&self, model_id: &str) -> Arc<Tree> {
+        self.trees
+            .entry(normalize_model_key(model_id).to_owned())
+            .or_insert_with(|| Arc::new(Tree::new()))
+            .clone()
     }
 
     pub(crate) fn select_prepared(
@@ -354,11 +472,12 @@ impl CacheAwarePolicy {
         workers: &[Arc<dyn Worker>],
         prepared: Option<&PreparedCacheSelection>,
         stage: &'static str,
+        probe: bool,
     ) -> Option<usize> {
         let healthy = get_healthy_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
-        if imbalanced {
+        if imbalanced && !probe {
             RouterMetrics::record_load_balancing_event();
             RouterMetrics::set_load_range(max_load, min_load);
         }
@@ -367,7 +486,13 @@ impl CacheAwarePolicy {
             .map(|&i| prepared?.candidates.get(workers[i].url()))
             .collect();
         let Some((prepared, matches)) = prepared.zip(matches) else {
-            RouterMetrics::record_prefix_routing_decision("cache_aware", stage, "missing_tokens");
+            if !probe {
+                RouterMetrics::record_prefix_routing_decision(
+                    "cache_aware",
+                    stage,
+                    "missing_tokens",
+                );
+            }
             let index = Self::least_loaded(workers, &healthy)?;
             Self::record_selection(workers, index);
             return Some(index);
@@ -386,17 +511,19 @@ impl CacheAwarePolicy {
         for key in &matches[position].0 {
             prepared.tree.insert(key, workers[index].url());
         }
-        RouterMetrics::record_prefix_routing_decision(
-            "cache_aware",
-            stage,
-            if imbalanced {
-                "load_imbalance"
-            } else if use_prefix {
-                "prefix_hit"
-            } else {
-                "prefix_miss"
-            },
-        );
+        if !probe {
+            RouterMetrics::record_prefix_routing_decision(
+                "cache_aware",
+                stage,
+                match (imbalanced, use_prefix, prepared.text_fallback) {
+                    (true, _, _) => "load_imbalance",
+                    (false, true, true) => "text_prefix_hit",
+                    (false, false, true) => "text_prefix_miss",
+                    (false, true, false) => "prefix_hit",
+                    (false, false, false) => "prefix_miss",
+                },
+            );
+        }
         debug!(
             stage,
             selected = workers[index].url(),
@@ -488,8 +615,9 @@ impl CacheAwarePolicy {
         pick_tied(&tied)
     }
 
-    /// Choose using an approximate affinity observation, but current eligibility
-    /// and load. Called within the pool's admission critical section, when used.
+    /// Recheck the observed affinity target's availability, including its
+    /// circuit breaker. Refresh the eligible pool if the affinity target
+    /// became unavailable after the original sample.
     /// Returns whether the observed cache target has become unavailable.
     fn choose_from_affinity(
         &self,
@@ -508,19 +636,19 @@ impl CacheAwarePolicy {
             if let Some(idx) = workers
                 .iter()
                 .position(|worker| worker.url() == result.tenant.as_ref())
-                .filter(|&idx| workers[idx].is_healthy())
+                .filter(|&idx| workers[idx].is_available())
             {
                 return Some((idx, false));
             }
-            return Self::least_loaded(workers, healthy).map(|idx| (idx, true));
+            return Self::least_loaded(workers, &get_healthy_worker_indices(workers))
+                .map(|idx| (idx, true));
         }
         Self::least_loaded(workers, healthy).map(|idx| (idx, false))
     }
 
     fn record_selection(workers: &[Arc<dyn Worker>], idx: usize) {
         workers[idx].increment_processed();
-        RouterMetrics::record_processed_request(workers[idx].url());
-        RouterMetrics::record_policy_decision("cache_aware", workers[idx].url());
+        workers[idx].record_processed_policy_decision("cache_aware");
     }
 
     /// Prepare cache affinity outside the admission lock, then recheck load and
@@ -620,19 +748,20 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // Preserve legacy selection without adding a reservation or a second
         // load check. Only the atomic admission hook rechecks after preparation.
         let text = request_text.unwrap_or("");
-        let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
-        let affinity = tree
-            .as_ref()
-            .map(|tree| tree.prefix_match_with_counts(text));
-        let (idx, stale) = self.choose_from_affinity(workers, &healthy, affinity.as_ref(), text)?;
-        if let Some(tree) = tree {
-            if stale {
-                if let Some(result) = affinity {
-                    tree.remove_tenant(result.tenant.as_ref());
-                }
-            } else {
-                tree.insert(text, workers[idx].url());
-            }
+        let tree = match self.trees.get(model_id) {
+            Some(entry) => entry.value().clone(),
+            None => self
+                .trees
+                .entry(model_id.to_owned())
+                .or_insert_with(|| Arc::new(Tree::new()))
+                .clone(),
+        };
+        let affinity = tree.prefix_match_with_counts(text);
+        let (idx, stale) = self.choose_from_affinity(workers, &healthy, Some(&affinity), text)?;
+        if stale {
+            tree.remove_tenant(affinity.tenant.as_ref());
+        } else {
+            tree.insert(text, workers[idx].url());
         }
         Self::record_selection(workers, idx);
         Some(idx)
@@ -679,6 +808,21 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
             lora_name,
             cache_salt,
         )
+    }
+
+    /// A pinned turn does not rerank. It still leaves its prompt in the tree,
+    /// so a later unpinned session finds that prefix.
+    fn record_sticky_hit(
+        &self,
+        worker: &dyn Worker,
+        prompt: Option<&PreparedCacheSelection>,
+        stage: &'static str,
+    ) {
+        if let Some(prompt) = prompt {
+            prompt.record_selected(worker.url());
+        }
+        RouterMetrics::record_prefix_routing_decision("cache_aware", stage, "sticky_hit");
+        worker.record_processed_policy_decision(self.name());
     }
 
     fn needs_cache_routing_key(&self) -> bool {
@@ -744,7 +888,7 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
 
     fn init_workers(&self, workers: &[Arc<dyn Worker>]) {
         // Group workers by model
-        info!(
+        debug!(
             "Initializing workers for cache-aware policy: {}",
             workers
                 .iter()
@@ -796,6 +940,13 @@ impl Drop for CacheAwarePolicy {
             drop(handle);
         }
     }
+}
+
+/// Resolve the CacheAwarePolicy at the policy boundary, mirroring
+/// `kv_aware_policy`. The downcast yields `None` for every other policy, so
+/// call sites need no separate `name()` string check beside it.
+pub(crate) fn cache_aware_policy(policy: &dyn LoadBalancingPolicy) -> Option<&CacheAwarePolicy> {
+    policy.as_any().downcast_ref::<CacheAwarePolicy>()
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]
@@ -880,7 +1031,7 @@ mod tests {
             // Namespace characters must not inflate either token count.
             assert_eq!(partial.candidates[workers[1].url()].1, 0.5);
             assert_eq!(
-                policy.select_prepared(&workers, Some(&partial), "prefill"),
+                policy.select_prepared(&workers, Some(&partial), "prefill", false),
                 Some(1)
             );
         }
@@ -912,6 +1063,46 @@ mod tests {
                 assert!(tree.get_tenant_char_count()[worker.url()] <= config.max_tree_size);
             }
         }
+    }
+
+    #[test]
+    fn record_prompt_leaves_the_prefix_on_a_worker_chosen_elsewhere() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let prompt: Arc<[Vec<u32>]> = Arc::from(vec![vec![7; 64]]);
+        let inputs = workers
+            .iter()
+            .map(|worker| (worker.base_url().to_owned(), prompt.clone()))
+            .collect();
+        policy.record_prompt(
+            &workers[1],
+            KvRequestTokens::PerWorker(&inputs),
+            Some("model-a"),
+            None,
+            None,
+        );
+        workers[1].increment_load();
+        assert_eq!(
+            policy.select_worker_with_inputs(
+                &workers,
+                KvRequestTokens::PerWorker(&inputs),
+                Some("model-a"),
+                None,
+                None,
+                "prefill"
+            ),
+            Some(1)
+        );
     }
 
     #[test]
@@ -1212,7 +1403,9 @@ mod tests {
             }
             let seen = reached(3, |round| match path {
                 "prefix_miss" => select_tokens(&policy, &workers, &[round + 100; 8]),
-                "missing_tokens" => policy.select_prepared(&workers, None, "regular").unwrap(),
+                "missing_tokens" => policy
+                    .select_prepared(&workers, None, "regular", false)
+                    .unwrap(),
                 _ => select_tokens(&policy, &workers, &[7; 8]),
             });
             assert_eq!(seen, [true, true, false], "{path}");
@@ -1367,19 +1560,26 @@ mod tests {
         tree.insert("warm conversation", workers[0].url());
         let warm = tree.prefix_match_with_counts("warm conversation");
         let cold = tree.prefix_match_with_counts("unrelated text");
-        // Both observations precede the changed load and health state.
+        // Both observations precede the changed load and availability.
         let pending = WorkerLoadGuard::new(workers[0].as_ref());
         assert_eq!(
             policy.choose_from_affinity(&workers, &[0, 1], Some(&cold), "unrelated text"),
             Some((1, false))
         );
-        workers[0].set_healthy(false);
-        let healthy = get_healthy_worker_indices(&workers);
+        let initially_healthy = get_healthy_worker_indices(&workers);
+        drop(pending);
+        let _busy = WorkerLoadGuard::new(workers[1].as_ref());
+        workers[0].circuit_breaker().force_open();
+        assert!(workers[0].is_healthy());
         assert_eq!(
-            policy.choose_from_affinity(&workers, &healthy, Some(&warm), "warm conversation"),
+            policy.choose_from_affinity(
+                &workers,
+                &initially_healthy,
+                Some(&warm),
+                "warm conversation"
+            ),
             Some((1, true))
         );
-        drop(pending);
     }
 
     #[test]
@@ -1462,6 +1662,32 @@ mod tests {
         // Similar request should also go to same worker
         let idx3 = policy.select_worker(&workers, Some("hello")).unwrap();
         assert_eq!(idx1, idx3);
+    }
+
+    #[test]
+    fn uninitialized_model_without_routing_text_selects_and_builds_tree() {
+        let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        });
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+
+        for text in [None, Some("")] {
+            for _ in 0..3 {
+                let idx = policy.select_worker(&workers, text).unwrap();
+                assert!(idx < workers.len());
+            }
+        }
+        assert!(policy
+            .trees
+            .contains_key(normalize_model_key(workers[0].model_id())));
     }
 
     #[test]

@@ -31,6 +31,12 @@ conversation content without authorization.
 
 ## Test Result
 
+## Independent review for AI-assisted changes
+
+If an AI agent wrote or modified submitted code, tests, or documentation, follow the [independent review gate](../.agents/skills/precheck-pr/SKILL.md#independent-review-gate-for-ai-assisted-changes). Submission requires at least 80/100 and resolution of all blocking findings.
+
+<!-- Record the independent score, reviewed base and head SHAs, and material validation gaps. -->
+
 ---
 <details>
 <summary> Essential Elements of an Effective PR Description Checklist </summary>

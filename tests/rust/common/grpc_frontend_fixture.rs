@@ -72,6 +72,29 @@ pub fn qwen_model_fixture() -> TempDir {
     dir
 }
 
+pub fn named_model(prefix: &str) -> TempDir {
+    // Auto selection uses the model source, not the served alias.
+    let source = qwen_model_fixture();
+    let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+    for name in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
+        std::fs::copy(source.path().join(name), dir.path().join(name)).unwrap();
+    }
+    // The shared L1 fixture marks every added token special. Qwen's parser
+    // expects its think/tool delimiters to remain ordinary added tokens.
+    let path = dir.path().join("tokenizer.json");
+    let mut tokenizer: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for token in tokenizer["added_tokens"].as_array_mut().unwrap() {
+        if ["<think>", "</think>", "<tool_call>", "</tool_call>"]
+            .contains(&token["content"].as_str().unwrap())
+        {
+            token["special"] = json!(false);
+        }
+    }
+    std::fs::write(path, tokenizer.to_string()).unwrap();
+    dir
+}
+
 pub fn chat_request(model: &TempDir, text: &str, stream: bool) -> ChatCompletionRequest {
     serde_json::from_value(json!({
         "model": model.path().to_str().unwrap(),

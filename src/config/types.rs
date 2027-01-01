@@ -1,12 +1,35 @@
 use super::ConfigResult;
 use crate::config::validation::ConfigValidator;
+pub use crate::kv_index::config::{PdKvEventSources, StaticKvEventSources};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-use crate::program_scheduling::{
-    DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy, ProgramResumeOrder,
-    ProgramSchedulingEnableKey, TokenCountMode,
+use crate::program_core::{
+    CapacityRepairPolicy, DecodeThroughputModel, PrefillCostModel, ProgramBindingStrategy,
+    ProgramResumeOrder, ProgramSchedulingEnableKey, TokenCountMode,
 };
+
+/// Session pin in front of `--policy`. `off` is the current behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SessionAffinityMode {
+    #[default]
+    Off,
+    Hard,
+    Soft,
+}
+
+fn default_session_affinity_ttl_secs() -> u64 {
+    7200
+}
+
+/// Default maximum wait for downstream SSE queue capacity.
+pub const DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS: u64 = 120;
+
+fn default_sse_forward_stall_timeout_secs() -> u64 {
+    DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS
+}
 
 /// Main router configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,14 +43,28 @@ pub struct RouterConfig {
     /// Workers listed here skip HTTP control-plane discovery and probing.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub pd_kv_event_sources: HashMap<String, PdKvEventSources>,
+    /// Explicit routing pairs by Prefill base URL for a heterogeneous P/D pool.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pd_worker_pairs: HashMap<String, Vec<String>>,
     /// Opt in to hiding KV placement until a complete authoritative recovery.
     #[serde(default)]
     pub kv_event_strict_recovery: bool,
+    /// Operator-selected publisher for Mooncake Store residency events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mooncake_store_events: Option<String>,
     /// Worker connection mode
     #[serde(default)]
     pub connection_mode: ConnectionMode,
     /// Policy configuration
     pub policy: PolicyConfig,
+    /// Optional separate policy for prefill workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_policy: Option<PolicyConfig>,
+    /// Optional separate policy for decode workers (PD mode or IGW).
+    /// Stored independently of `RoutingMode` so IGW mode can use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_policy: Option<PolicyConfig>,
     /// Server host address
     pub host: String,
     /// Server port
@@ -36,6 +73,9 @@ pub struct RouterConfig {
     pub max_payload_size: usize,
     /// Request timeout in seconds
     pub request_timeout_secs: u64,
+    /// Maximum time a single HTTP SSE frame may wait for downstream queue capacity.
+    #[serde(default = "default_sse_forward_stall_timeout_secs")]
+    pub sse_forward_stall_timeout_secs: u64,
     /// Worker startup timeout in seconds
     pub worker_startup_timeout_secs: u64,
     /// Worker health check interval in seconds
@@ -45,6 +85,9 @@ pub struct RouterConfig {
     pub intra_node_data_parallel_size: usize,
     /// The api key used for the authorization with the worker
     pub api_key: Option<String>,
+    /// Allow the configured worker key to be sent over plaintext gRPC.
+    #[serde(default)]
+    pub allow_plaintext_grpc_worker_auth: bool,
     /// API key validation URLs (if set, incoming requests must validate against them)
     #[serde(default)]
     pub api_key_validation_urls: Vec<String>,
@@ -83,6 +126,39 @@ pub struct RouterConfig {
     /// `None` disables affinity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_aware_session_affinity_ttl_secs: Option<u64>,
+    /// Use bounded prefix history to break eligible Regular kv_aware ties.
+    /// This heuristic is separate from worker-reported KV events and session affinity.
+    #[serde(default)]
+    pub kv_aware_completion_history: bool,
+    /// Pin in front of a stateless `--policy`. Off leaves current launch lines unchanged.
+    /// In P/D it is the default for both stage pins.
+    #[serde(default)]
+    pub session_affinity: SessionAffinityMode,
+    /// Idle seconds for a hard or soft pin. Ignored while the mode is off.
+    #[serde(default = "default_session_affinity_ttl_secs")]
+    pub session_affinity_ttl_secs: u64,
+    /// P/D prefill session pin. Unset inherits [`Self::session_affinity`].
+    /// Ignored with a warning without P/D or IGW.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity: Option<SessionAffinityMode>,
+    /// P/D decode session pin. Unset inherits [`Self::session_affinity`].
+    /// Ignored with a warning without P/D or IGW.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity: Option<SessionAffinityMode>,
+    /// Idle seconds for the P/D prefill pin. Unset inherits
+    /// [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_session_affinity_ttl_secs: Option<u64>,
+    /// Idle seconds for the P/D decode pin. Unset inherits
+    /// [`Self::session_affinity_ttl_secs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_session_affinity_ttl_secs: Option<u64>,
+    /// Deadline, in milliseconds (1-60000), shared by one request's candidate
+    /// HTTP workers to prepare token IDs (`/render` or `/tokenize`) for
+    /// cache-aware and KV-aware selection. A worker that has not answered by
+    /// then has no prepared tokens for that request.
+    #[serde(default = "default_prefix_preparation_timeout_ms")]
+    pub prefix_preparation_timeout_ms: u64,
     /// Health check configuration
     pub health_check: HealthCheckConfig,
     /// Enable Inference Gateway mode (false = proxy mode, true = IGW mode)
@@ -107,6 +183,12 @@ pub struct RouterConfig {
 
 fn default_profile_timeout_secs() -> u64 {
     10
+}
+
+pub const DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS: u64 = 1000;
+
+fn default_prefix_preparation_timeout_ms() -> u64 {
+    DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,9 +239,20 @@ pub enum PredictionMode {
     /// Collect and evaluate predictions without changing scheduling decisions.
     #[default]
     Shadow,
+    /// Use mature return-time predictions for regular-HTTP acting TTL decisions.
+    ///
+    /// Output-length prediction remains observational in this mode.
+    Active,
 }
 
-/// Shared configuration for workflow-profile shadow predictors.
+impl PredictionMode {
+    /// Only Active predictions may alter acting TTLs, and only outside PD mode.
+    pub(crate) fn applies_acting_ttl(self, pd_mode: bool) -> bool {
+        self == Self::Active && !pd_mode
+    }
+}
+
+/// Shared configuration for workflow-profile predictors.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PredictionProfileConfig {
     #[serde(default)]
@@ -229,8 +322,22 @@ pub struct PdProgramSchedulingConfig {
     pub kv_events: bool,
     pub kv_hash_mode: String,
     pub max_prefill_requests_per_target: usize,
-    /// Only bounded explicit TTL is supported; otherwise Acting TTL is zero.
+    /// Maximum concurrently dispatched turns per bound Decode rank. Zero disables the gate.
+    pub max_decode_requests_per_target: usize,
+    /// Cost ordering with age-based FIFO protection. Zero selects FIFO.
+    pub decode_priority_max_wait_seconds: u32,
+    pub decode_priority_chunk_tokens: u32,
+    /// Apply the configured prefill bypass policy to static gRPC Program turns
+    /// when the Decode worker advertises the local-prefill guard.
+    pub guarded_local_prefill: bool,
+    /// Include queued work only when ranking Prefill for a Program.
+    pub reserve_prefill_work: bool,
+    /// Ranking multiplier only. The ledger always charges actual token estimates.
+    pub prefill_recompute_weight: u32,
+    /// Enable a bounded, explicit Acting TTL.
     pub explicit_ttl: bool,
+    /// Continue to fit the existing Acting TTL for cold P/D turns.
+    pub progress_ttl: bool,
     /// Treat native D occupancy and Program reservations as overlapping
     /// observations of the same KV instead of adding them. Enabled by default
     /// so a Program's KV is not charged twice.
@@ -294,7 +401,7 @@ pub struct PdProgramSchedulingConfig {
     /// Use measured residency probability in TTL keep/drop.
     pub feedback: bool,
     /// Offline-calibrated PD cost table (optional).
-    pub calibration: Option<crate::program_scheduling::pd_cost::PdCalibration>,
+    pub calibration: Option<crate::program_core::pd_cost::PdCalibration>,
 }
 
 impl Default for PdProgramSchedulingConfig {
@@ -303,7 +410,14 @@ impl Default for PdProgramSchedulingConfig {
             kv_events: false,
             kv_hash_mode: "sha256".to_string(),
             max_prefill_requests_per_target: 1,
+            max_decode_requests_per_target: 0,
+            decode_priority_max_wait_seconds: 0,
+            decode_priority_chunk_tokens: 0,
+            guarded_local_prefill: false,
+            reserve_prefill_work: false,
+            prefill_recompute_weight: 1,
             explicit_ttl: false,
+            progress_ttl: false,
             exclusive_capacity_accounting: true,
             prefill_kv_high_watermark: 0.85,
             prefill_kv_window_seconds: 10.0,
@@ -343,6 +457,18 @@ impl PdProgramSchedulingConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.decode_priority_max_wait_seconds > 0 && self.max_decode_requests_per_target == 0 {
+            return Err(
+                "pd.decode_priority_max_wait_seconds requires max_decode_requests_per_target"
+                    .into(),
+            );
+        }
+        if self.decode_priority_chunk_tokens > 0 && self.decode_priority_max_wait_seconds == 0 {
+            return Err(
+                "pd.decode_priority_chunk_tokens requires decode_priority_max_wait_seconds".into(),
+            );
+        }
+
         if self.protocol_revision != "vllm-0.28.0-pd-feedback-v1"
             || !(1..=65536).contains(&self.max_candidates)
             || !(1..=1048576).contains(&self.max_prefix_tokens)
@@ -405,6 +531,8 @@ pub struct ProgramSchedulingConfig {
     pub enable_key: ProgramSchedulingEnableKey,
     #[serde(default)]
     pub binding_only: bool,
+    /// Defer new home bindings until a target passes the full admission gate.
+    pub capacity_first_binding: bool,
     #[serde(default)]
     pub global_queue: bool,
     #[serde(default)]
@@ -442,8 +570,9 @@ pub struct ProgramSchedulingConfig {
     /// Matching settlements required before a fingerprint is applied exactly.
     ///
     /// `0` restores the legacy trust-on-first-use behaviour. The default `1`
-    /// keeps the estimate for the first settlement of each equivalence class,
-    /// so an unverified count is never used to admit work.
+    /// uses an estimate until the first matching settlement. With
+    /// `capacity_first_binding` in exact mode, eligible client ID prompts
+    /// use the post-truncation ID count as that estimate.
     #[serde(default = "default_token_count_verification_settlements")]
     pub token_count_verification_settlements: usize,
     /// Optional text endpoints allowed to use Router-tokenized facts.
@@ -490,6 +619,8 @@ pub struct ProgramSchedulingConfig {
     pub high_watermark_ratio: f64,
     #[serde(default = "default_program_low_watermark_ratio")]
     pub low_watermark_ratio: f64,
+    #[serde(default)]
+    pub capacity_repair_policy: CapacityRepairPolicy,
     #[serde(default = "default_program_max_segment_rounds")]
     pub max_segment_rounds: usize,
     #[serde(default = "default_program_stats_window_size")]
@@ -559,7 +690,7 @@ impl ProgramSchedulingConfig {
     }
 
     /// Validate the token-count knobs before they can silently degrade.
-    fn validate_token_count_config(config: &Self) -> ConfigResult<()> {
+    pub(super) fn validate_token_count_config(config: &Self) -> ConfigResult<()> {
         const TEXT_ENDPOINTS: [&str; 2] = ["/v1/chat/completions", "/v1/completions"];
         for endpoint in &config.exact_text_endpoints {
             if !TEXT_ENDPOINTS.contains(&endpoint.as_str()) {
@@ -638,6 +769,7 @@ impl Default for ProgramSchedulingConfig {
             pd: PdProgramSchedulingConfig::default(),
             enable_key: ProgramSchedulingEnableKey::default(),
             binding_only: false,
+            capacity_first_binding: false,
             global_queue: false,
             resume_order: ProgramResumeOrder::default(),
             cross_rank_headroom_ratio: default_program_cross_rank_headroom_ratio(),
@@ -668,6 +800,7 @@ impl Default for ProgramSchedulingConfig {
             max_acting_ttl_seconds: default_program_max_acting_ttl_seconds(),
             high_watermark_ratio: default_program_high_watermark_ratio(),
             low_watermark_ratio: default_program_low_watermark_ratio(),
+            capacity_repair_policy: CapacityRepairPolicy::default(),
             max_segment_rounds: default_program_max_segment_rounds(),
             stats_window_size: default_program_stats_window_size(),
             enable_batch_gain_admission: default_program_enable_batch_gain_admission(),
@@ -691,6 +824,8 @@ struct ProgramSchedulingConfigInput {
     enable_key: ProgramSchedulingEnableKey,
     #[serde(default)]
     binding_only: bool,
+    #[serde(default)]
+    capacity_first_binding: bool,
     #[serde(default)]
     global_queue: bool,
     #[serde(default)]
@@ -745,6 +880,8 @@ struct ProgramSchedulingConfigInput {
     high_watermark_ratio: f64,
     #[serde(default = "default_program_low_watermark_ratio")]
     low_watermark_ratio: f64,
+    #[serde(default)]
+    capacity_repair_policy: CapacityRepairPolicy,
     #[serde(default = "default_program_max_segment_rounds")]
     max_segment_rounds: usize,
     #[serde(default = "default_program_stats_window_size")]
@@ -842,6 +979,7 @@ impl<'de> Deserialize<'de> for ProgramSchedulingConfig {
             pd: input.pd,
             enable_key: input.enable_key,
             binding_only: input.binding_only,
+            capacity_first_binding: input.capacity_first_binding,
             global_queue: input.global_queue,
             resume_order: input.resume_order,
             cross_rank_headroom_ratio: input.cross_rank_headroom_ratio,
@@ -869,6 +1007,7 @@ impl<'de> Deserialize<'de> for ProgramSchedulingConfig {
             max_acting_ttl_seconds: input.max_acting_ttl_seconds,
             high_watermark_ratio: input.high_watermark_ratio,
             low_watermark_ratio: input.low_watermark_ratio,
+            capacity_repair_policy: input.capacity_repair_policy,
             max_segment_rounds: input.max_segment_rounds,
             stats_window_size: input.stats_window_size,
             enable_batch_gain_admission: input.enable_batch_gain_admission,
@@ -1033,6 +1172,10 @@ pub enum KvConnector {
     #[serde(rename = "mooncake")]
     #[value(name = "mooncake")]
     Mooncake,
+    /// Ascend MooncakeConnectorV2, with handoff metadata in the Prefill response.
+    #[serde(rename = "mooncake-v2")]
+    #[value(name = "mooncake-v2")]
+    MooncakeV2,
     /// MoRI-IO KV transfer
     #[serde(rename = "moriio")]
     #[value(name = "moriio")]
@@ -1048,30 +1191,6 @@ pub enum ConnectionMode {
     /// vLLM rust Inference (`grpc://` / `grpcs://` worker URLs)
     #[serde(rename = "grpc")]
     Grpc,
-}
-
-/// Statically configured KV event sources for one prefill worker, used when
-/// the engine's HTTP control plane does not serve `/server_info` or
-/// `/kv_event_sources` (e.g. the `vllm-rs serve` frontend).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PdKvEventSources {
-    /// ZMQ PUB endpoints, one per data-parallel rank (index = rank).
-    pub endpoints: Vec<String>,
-    /// Optional ZMQ ROUTER (replay) endpoints, same ordering as `endpoints`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_endpoints: Option<Vec<String>>,
-    /// KV cache block size of the engine. Must match the engine's
-    /// `--block-size` (vLLM default: 16).
-    #[serde(default = "default_pd_kv_block_size")]
-    pub block_size: u32,
-    /// Model identity for the cache key. Defaults to the worker URL; the
-    /// served-model check then relies on `/v1/models`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-fn default_pd_kv_block_size() -> u32 {
-    16
 }
 
 /// Routing mode configuration
@@ -1214,29 +1333,12 @@ pub enum PolicyConfig {
     #[serde(rename = "sticky_least_loaded")]
     StickyLeastLoaded,
 
+    /// Fewest in-flight requests. Does not pin a session.
+    #[serde(rename = "least_load")]
+    LeastLoad,
+
     #[serde(rename = "rendezvous_hash")]
     RendezvousHash,
-}
-
-/// Manually configured KV event publishers for one regular-mode worker.
-///
-/// Rust struct literals must supply `topic: String::new()` to retain the
-/// previous empty subscription topic. Serde defaults preserve old JSON
-/// configurations, but do not provide Rust source compatibility.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct StaticKvEventSources {
-    /// One externally reachable ZMQ PUB endpoint per DP rank.
-    pub endpoints: Vec<String>,
-    /// Optional replay ROUTER endpoint per DP rank for loss recovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_endpoints: Option<Vec<String>>,
-    /// Exact ZMQ subscription topic shared by these ranks.
-    #[serde(default)]
-    pub topic: String,
-    /// KV cache block size used to calculate prefix placement.
-    pub block_size: u32,
-    /// Shared model identity across workers that serve the same model.
-    pub model: String,
 }
 
 impl PolicyConfig {
@@ -1249,6 +1351,7 @@ impl PolicyConfig {
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::ConsistentHash { .. } => "consistent_hash",
             PolicyConfig::StickyLeastLoaded => "sticky_least_loaded",
+            PolicyConfig::LeastLoad => "least_load",
             PolicyConfig::RendezvousHash => "rendezvous_hash",
         }
     }
@@ -1386,6 +1489,17 @@ impl Default for CircuitBreakerConfig {
     }
 }
 
+/// How registry-backed workers identify themselves in Prometheus.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerMetricLabel {
+    #[default]
+    #[value(name = "slot")]
+    Slot,
+    #[value(name = "url")]
+    Url,
+}
+
 /// Metrics configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsConfig {
@@ -1393,6 +1507,9 @@ pub struct MetricsConfig {
     pub port: u16,
     /// Prometheus metrics host
     pub host: String,
+    /// Label used for registered workers in Prometheus metrics.
+    #[serde(default)]
+    pub worker_metric_label: WorkerMetricLabel,
 }
 
 impl Default for MetricsConfig {
@@ -1400,6 +1517,7 @@ impl Default for MetricsConfig {
         Self {
             port: 29000,
             host: "127.0.0.1".to_string(),
+            worker_metric_label: WorkerMetricLabel::default(),
         }
     }
 }
@@ -1454,16 +1572,22 @@ impl Default for RouterConfig {
                 worker_urls: vec![],
             },
             pd_kv_event_sources: HashMap::new(),
+            pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::Random,
+            prefill_policy: None,
+            decode_policy: None,
             host: "127.0.0.1".to_string(),
             port: 3001,
             max_payload_size: 536_870_912, // 512MB
             request_timeout_secs: 1800,    // 30 minutes
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 30,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: None,
             metrics: None,
@@ -1480,6 +1604,14 @@ impl Default for RouterConfig {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             connection_mode: ConnectionMode::Http,
@@ -1494,6 +1626,49 @@ impl Default for RouterConfig {
 }
 
 impl RouterConfig {
+    /// The Program path enforces a pair allowlist only with a static gRPC
+    /// topology. Warm HTTP handoff requires an independent compatibility check.
+    pub(crate) fn supports_grpc_program_pairs(&self) -> bool {
+        self.kv_connector == KvConnector::Nixl
+            && self
+                .program_scheduling
+                .as_ref()
+                .is_some_and(|program| !program.pd.warm_remote_enabled())
+            && matches!(&self.mode, RoutingMode::VllmPrefillDecode {
+                prefill_urls, decode_urls, discovery_address: None, ..
+            } if !prefill_urls.is_empty() && !decode_urls.is_empty()
+                && prefill_urls.iter().all(|(url, _)| crate::backend::is_grpc_url(url))
+                && decode_urls.iter().all(|url| crate::backend::is_grpc_url(url)))
+    }
+
+    pub(crate) fn allows_hybrid_pd_sources(&self) -> bool {
+        self.program_scheduling.is_none()
+            || (self.supports_grpc_program_pairs() && !self.pd_worker_pairs.is_empty())
+    }
+
+    /// Configuration-only gates. An enabled flag does not qualify a request or registration.
+    pub(crate) fn regular_history_support(&self) -> Result<(), &'static str> {
+        if !matches!(self.mode, RoutingMode::Regular { .. }) {
+            return Err("not_regular");
+        }
+        if self.enable_igw {
+            return Err("inference_gateway");
+        }
+        if self.program_scheduling.is_some() {
+            return Err("program_scheduling");
+        }
+        if self.intra_node_data_parallel_size != 1 {
+            return Err("multi_rank");
+        }
+        match &self.policy {
+            PolicyConfig::KvAware {
+                router_temperature, ..
+            } if *router_temperature == 0.0 => Ok(()),
+            PolicyConfig::KvAware { .. } => Err("nonzero_router_temperature"),
+            _ => Err("not_kv_aware"),
+        }
+    }
+
     /// Create a new configuration with mode and policy
     pub fn new(mode: RoutingMode, policy: PolicyConfig) -> Self {
         Self {
@@ -1501,6 +1676,11 @@ impl RouterConfig {
             policy,
             ..Default::default()
         }
+    }
+
+    /// Time HTTP workers get to prepare a request's token IDs.
+    pub fn prefix_preparation_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.prefix_preparation_timeout_ms)
     }
 
     /// Validate the configuration
@@ -1548,6 +1728,29 @@ impl RouterConfig {
     /// Check if running in IGW (Inference Gateway) mode
     pub fn is_igw_mode(&self) -> bool {
         self.enable_igw
+    }
+
+    /// Whether this launch line serves P/D. IGW runs a P/D router next to the
+    /// regular one, behind a placeholder `mode`.
+    pub fn has_pd_stages(&self) -> bool {
+        self.enable_igw || self.mode.is_pd_mode()
+    }
+
+    /// The prefill and decode policies. IGW keeps its overrides outside `mode`.
+    /// `RouterFactory::create_igw_pd_router` reads this when it builds the P/D
+    /// router.
+    pub fn stage_policies(&self) -> (&PolicyConfig, &PolicyConfig) {
+        if self.enable_igw {
+            (
+                self.prefill_policy.as_ref().unwrap_or(&self.policy),
+                self.decode_policy.as_ref().unwrap_or(&self.policy),
+            )
+        } else {
+            (
+                self.mode.get_prefill_policy(&self.policy),
+                self.mode.get_decode_policy(&self.policy),
+            )
+        }
     }
 }
 
@@ -1647,6 +1850,46 @@ mod tests {
         assert!(config.metrics.is_none());
         assert!(config.log_dir.is_none());
         assert!(config.log_level.is_none());
+        assert!(!config.kv_aware_completion_history);
+    }
+
+    #[test]
+    fn test_completion_history_serde_opt_in() {
+        let mut value = serde_json::to_value(RouterConfig::default()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("kv_aware_completion_history");
+        let omitted: RouterConfig = serde_json::from_value(value.clone()).unwrap();
+        assert!(!omitted.kv_aware_completion_history);
+        value["kv_aware_completion_history"] = serde_json::json!(true);
+        let enabled: RouterConfig = serde_json::from_value(value).unwrap();
+        assert!(enabled.kv_aware_completion_history);
+        assert_eq!(
+            serde_json::to_value(enabled).unwrap()["kv_aware_completion_history"],
+            true
+        );
+    }
+
+    #[test]
+    fn plaintext_grpc_worker_auth_defaults_off_for_legacy_config() {
+        let mut config = RouterConfig::default();
+        assert!(!config.allow_plaintext_grpc_worker_auth);
+        config.allow_plaintext_grpc_worker_auth = true;
+        let mut json = serde_json::to_value(config).unwrap();
+        assert!(
+            serde_json::from_value::<RouterConfig>(json.clone())
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
+        json.as_object_mut()
+            .unwrap()
+            .remove("allow_plaintext_grpc_worker_auth");
+        assert!(
+            !serde_json::from_value::<RouterConfig>(json)
+                .unwrap()
+                .allow_plaintext_grpc_worker_auth
+        );
     }
 
     #[test]
@@ -1731,6 +1974,7 @@ mod tests {
                 replay_endpoints: Some(vec!["tcp://prefill:5558".to_string()]),
                 block_size: 32,
                 model: Some("m".to_string()),
+                hybrid: None,
             },
         );
         let json = serde_json::to_string(&config).unwrap();
@@ -1851,6 +2095,26 @@ mod tests {
     }
 
     #[test]
+    fn program_scheduling_capacity_repair_policy_is_opt_in() {
+        let defaults: ProgramSchedulingConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            defaults.capacity_repair_policy,
+            CapacityRepairPolicy::Legacy
+        );
+
+        let configured: ProgramSchedulingConfig =
+            serde_json::from_str(r#"{"capacity_repair_policy":"retention_value"}"#).unwrap();
+        assert_eq!(
+            configured.capacity_repair_policy,
+            CapacityRepairPolicy::RetentionValue
+        );
+        assert_eq!(
+            serde_json::to_value(configured).unwrap()["capacity_repair_policy"],
+            "retention_value"
+        );
+    }
+
+    #[test]
     fn program_scheduling_calibration_models_are_configurable() {
         let config: ProgramSchedulingConfig = serde_json::from_str(
             r#"{
@@ -1882,7 +2146,7 @@ mod tests {
                 .batch_step_seconds_per_request,
             0.6
         );
-        let scheduler = crate::program_scheduling::ProgramSchedulerConfig::from(&config);
+        let scheduler = crate::program_core::ProgramSchedulerConfig::from(&config);
         assert_eq!(scheduler.progress_ttl.prefill, config.prefill_cost_model);
         assert_eq!(
             scheduler.progress_ttl.decode,
@@ -2168,6 +2432,9 @@ mod tests {
 
         assert_eq!(config.port, 29000);
         assert_eq!(config.host, "127.0.0.1");
+        let legacy: MetricsConfig =
+            serde_json::from_str(r#"{"host":"127.0.0.1","port":29000}"#).unwrap();
+        assert_eq!(legacy.worker_metric_label, WorkerMetricLabel::Slot);
     }
 
     #[test]
@@ -2175,6 +2442,7 @@ mod tests {
         let config = MetricsConfig {
             port: 9090,
             host: "0.0.0.0".to_string(),
+            ..Default::default()
         };
 
         assert_eq!(config.port, 9090);
@@ -2328,18 +2596,24 @@ mod tests {
                 discovery_address: None,
             },
             pd_kv_event_sources: Default::default(),
+            pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::PowerOfTwo {
                 load_check_interval_secs: 30,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3000,
             max_payload_size: 1048576,
             request_timeout_secs: 120,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 60,
             worker_startup_check_interval_secs: 5,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2349,6 +2623,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9090,
                 host: "0.0.0.0".to_string(),
+                ..Default::default()
             }),
             log_dir: Some("/var/log/vllm".to_string()),
             log_level: Some("info".to_string()),
@@ -2360,6 +2635,14 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2395,7 +2678,9 @@ mod tests {
                 ],
             },
             pd_kv_event_sources: Default::default(),
+            pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::CacheAware {
                 cache_threshold: 0.9,
                 balance_abs_threshold: 5,
@@ -2403,14 +2688,18 @@ mod tests {
                 eviction_interval_secs: 600,
                 max_tree_size: 10000,
             },
+            prefill_policy: None,
+            decode_policy: None,
             host: "0.0.0.0".to_string(),
             port: 3001,
             max_payload_size: 536870912,
             request_timeout_secs: 300,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 180,
             worker_startup_check_interval_secs: 15,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2431,6 +2720,14 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
@@ -2463,16 +2760,22 @@ mod tests {
                 worker_urls: vec!["http://worker1".to_string()],
             },
             pd_kv_event_sources: Default::default(),
+            pd_worker_pairs: Default::default(),
             kv_event_strict_recovery: false,
+            mooncake_store_events: None,
             policy: PolicyConfig::RoundRobin,
+            prefill_policy: None,
+            decode_policy: None,
             host: "::1".to_string(), // IPv6
             port: 8888,
             max_payload_size: 1024 * 1024 * 512, // 512MB
             request_timeout_secs: 900,
+            sse_forward_stall_timeout_secs: DEFAULT_SSE_FORWARD_STALL_TIMEOUT_SECS,
             worker_startup_timeout_secs: 600,
             worker_startup_check_interval_secs: 20,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            allow_plaintext_grpc_worker_auth: false,
             api_key_validation_urls: vec![],
             discovery: Some(DiscoveryConfig {
                 enabled: true,
@@ -2487,6 +2790,7 @@ mod tests {
             metrics: Some(MetricsConfig {
                 port: 9999,
                 host: "::".to_string(), // IPv6 any
+                ..Default::default()
             }),
             log_dir: Some("/opt/logs/vllm".to_string()),
             log_level: Some("trace".to_string()),
@@ -2498,6 +2802,14 @@ mod tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
+            session_affinity: SessionAffinityMode::Off,
+            session_affinity_ttl_secs: default_session_affinity_ttl_secs(),
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
+            prefix_preparation_timeout_ms: DEFAULT_PREFIX_PREPARATION_TIMEOUT_MS,
             health_check: HealthCheckConfig::default(),
             enable_igw: false,
             queue_size: 100,
