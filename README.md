@@ -227,6 +227,10 @@ vllm-router \
 
 On the regular HTTP router, a 2xx response counts once its body ends: a worker
 that breaks a stream partway counts as a failure, a client that disconnects does not.
+A 503 because the queue of vLLM or SGLang is full counts as neither: the worker is
+busy, not broken. The retry prefers another worker. Program scheduling, requests that
+the router passes through unchanged, and `/v1/messages` of SGLang, which hides the
+reason, still count it as a failure.
 
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 

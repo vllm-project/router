@@ -42,6 +42,7 @@ pub(super) struct TypedPlacement<'a, T> {
     cache_key: OnceLock<String>,
     tool_chat_fallback: OnceLock<Option<ConfirmedToolChat>>,
     http_inputs: Mutex<Option<Arc<PreparedHttpInputs>>>,
+    full_queues: Mutex<Vec<Arc<dyn Worker>>>,
 }
 
 struct PreparedHttpInputs {
@@ -82,7 +83,46 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             cache_key: OnceLock::new(),
             tool_chat_fallback: OnceLock::new(),
             http_inputs: Mutex::new(None),
+            full_queues: Mutex::default(),
         }
+    }
+
+    /// The worker refused this request because its queue is full. Its circuit
+    /// stays closed, so a policy that maps the request to one worker would
+    /// retry it there.
+    pub(super) fn avoid_full_queue(&self, worker: Arc<dyn Worker>) {
+        self.full_queues.lock().push(worker);
+    }
+
+    /// Another worker is broken. A full one may have room again, so it is the
+    /// better choice for the next attempt.
+    pub(super) fn allow_full_queues(&self) {
+        self.full_queues.lock().clear();
+    }
+
+    /// Workers for a policy without its own retry exclusion. vLLM has one limit
+    /// for all data-parallel ranks of a server, so look for another server first.
+    /// SGLang has one per rank, so then look for another rank. Once every worker
+    /// has refused the request, start again with all of them.
+    fn without_full_queues(&self, workers: &[Arc<dyn Worker>]) -> Option<Vec<Arc<dyn Worker>>> {
+        let mut full = self.full_queues.lock();
+        if full.is_empty() {
+            return None;
+        }
+        let without = |same: fn(&dyn Worker, &dyn Worker) -> bool| {
+            let rest: Vec<_> = workers
+                .iter()
+                .filter(|worker| !full.iter().any(|full| same(full.as_ref(), worker.as_ref())))
+                .cloned()
+                .collect();
+            (!rest.is_empty()).then_some(rest)
+        };
+        let rest = without(|a, b| a.base_url() == b.base_url())
+            .or_else(|| without(|a, b| a.url() == b.url()));
+        if rest.is_none() {
+            full.clear();
+        }
+        rest
     }
 
     fn cache_read_fallback(&self) -> Option<&'static str> {
@@ -295,13 +335,16 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         } else {
             KvRequestTokens::Shared(None)
         };
+        let rest = (kv.is_none() && pin.is_none())
+            .then(|| self.without_full_queues(&workers))
+            .flatten();
         let destination = match target {
             Some((target, expected_model)) => Destination::Program {
                 target,
                 expected_model,
             },
             None => Destination::Native {
-                workers: &workers,
+                workers: rest.as_deref().unwrap_or(&workers),
                 excluded,
                 pin,
                 session: keys.session.as_deref(),

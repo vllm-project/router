@@ -1,5 +1,6 @@
 mod dispatch;
 mod membership;
+mod overload;
 mod placement;
 mod program_placement;
 mod runtime;
@@ -1945,6 +1946,12 @@ impl Router {
                     .await;
 
                 let status = response.status();
+                // Only a full queue takes the outcome of an error.
+                if !status.is_success() && outcome.is_none() {
+                    placement.avoid_full_queue(worker.clone());
+                } else {
+                    placement.allow_full_queues();
+                }
                 if response
                     .extensions()
                     .get::<super::epd::EncoderStageFailure>()
