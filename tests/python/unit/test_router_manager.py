@@ -51,6 +51,28 @@ def test_start_router_selects_distinct_prometheus_port(
     wait_health.assert_called_once_with(handle.url, timeout, proc=popen.return_value)
 
 
+def test_start_router_forwards_session_affinity_flags(monkeypatch):
+    manager = router_manager.RouterManager()
+    popen = Mock()
+    popen.return_value.stdout = io.StringIO()
+    monkeypatch.setattr(router_manager.subprocess, "Popen", popen)
+    monkeypatch.setattr(manager, "_wait_health", Mock())
+    extra = {
+        "session_affinity": "hard",
+        "session_affinity_ttl_secs": 900,
+        "prefill_session_affinity": "off",
+        "decode_session_affinity": "hard",
+        "prefill_session_affinity_ttl_secs": 60,
+        "decode_session_affinity_ttl_secs": 90,
+    }
+
+    manager.start_router(router_bin="test-router", extra=extra)
+
+    cmd = popen.call_args.args[0]
+    for name, value in extra.items():
+        assert cmd[cmd.index(f"--{name.replace('_', '-')}") + 1] == str(value)
+
+
 def _patch_start(monkeypatch, manager, allocated_ports, health, outputs):
     procs = iter(Mock(returncode=1, stdout=io.StringIO(out)) for out in outputs)
     cmds = []
@@ -66,6 +88,25 @@ def _patch_start(monkeypatch, manager, allocated_ports, health, outputs):
     monkeypatch.setattr(router_manager.subprocess, "Popen", popen)
     monkeypatch.setattr(manager, "_wait_health", Mock(side_effect=health))
     return cmds
+
+
+def test_start_router_forwards_prefill_bypass_limits(monkeypatch):
+    manager = router_manager.RouterManager()
+    cmds = _patch_start(monkeypatch, manager, [53000, 53001], [None], [""])
+
+    manager.start_router(
+        router_bin="test-router",
+        extra={
+            "pd_bypass_policy": "short_suffix",
+            "pd_bypass_d_max_tokens": 4096,
+            "pd_bypass_d_max_ratio": 0.5,
+        },
+    )
+
+    (cmd,) = cmds
+    assert cmd[cmd.index("--pd-bypass-policy") + 1] == "short_suffix"
+    assert cmd[cmd.index("--pd-bypass-d-max-tokens") + 1] == "4096"
+    assert cmd[cmd.index("--pd-bypass-d-max-ratio") + 1] == "0.5"
 
 
 def _ports(cmd):

@@ -18,9 +18,11 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue};
 use common::create_test_context;
-use common::mock_vllm_rs::{MockVllmRs, MockVllmRsServer};
+use common::mock_vllm_rs::{AuthorizationCheck, HoldGate, MockVllmRs, MockVllmRsServer};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use vllm_router_rs::config::{PolicyConfig, RouterConfig, RoutingMode};
+use vllm_router_rs::policies::{KvAwarePolicy, LoadSample};
 use vllm_router_rs::protocols::spec::CompletionRequest;
 use vllm_router_rs::routers::http::router::Router;
 use vllm_router_rs::routers::RouterTrait;
@@ -131,6 +133,15 @@ async fn complete_with_headers(
         String::from_utf8_lossy(&payload)
     );
     grew(&before, &hits(servers))
+}
+
+fn chat(stream: bool) -> vllm_router_rs::protocols::spec::ChatCompletionRequest {
+    serde_json::from_value(json!({
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": stream,
+    }))
+    .unwrap()
 }
 
 fn prompt(ids: &[i32], extra: Value) -> Value {
@@ -417,6 +428,144 @@ async fn cache_aware_prefix_overrides_load() {
 }
 
 #[tokio::test]
+async fn kv_aware_progress_updates_live_streams_and_collected_requests() {
+    let gate = HoldGate::hold_all();
+    let a = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress: vec![50, 1500],
+        progress_gate: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await;
+    let b = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        progress_gate: Some(HoldGate::hold_all()),
+        ..Default::default()
+    })
+    .await;
+    let urls = vec![a.grpc_url.clone(), b.grpc_url.clone()];
+    let ctx = create_test_context(config(urls.clone(), kv_aware()));
+    let router = Router::new(urls, &ctx).await.unwrap();
+    router.pin_test_token_ids(vec![1]);
+    let policy = ctx.policy_registry.get_default_policy();
+    let kv = policy.as_any().downcast_ref::<KvAwarePolicy>().unwrap();
+    let slots = kv.slot_manager().unwrap();
+    let worker_a = ctx.worker_registry.get_by_url(&a.grpc_url).unwrap();
+    let worker_b = ctx.worker_registry.get_by_url(&b.grpc_url).unwrap();
+    let target = kv.target_for_worker(worker_a.as_ref());
+    let sample = || slots.sample(&target);
+    let reported = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sample().active_prefill_tokens != 1500 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the report replaces the admission estimate");
+    };
+    let request = |tokens, stream| {
+        serde_json::from_value(prompt(&vec![1; tokens], json!({"stream": stream}))).unwrap()
+    };
+
+    // Start B without progress, then A. Their estimates alone would prefer A.
+    worker_a.set_healthy(false);
+    let held_b = router
+        .route_completion(None, &request(1000, true), None)
+        .await;
+    worker_a.set_healthy(true);
+    assert!(held_b.status().is_success());
+    assert_eq!(worker_b.load(), 1);
+    assert_eq!(
+        slots
+            .sample(&kv.target_for_worker(worker_b.as_ref()))
+            .active_prefill_tokens,
+        1000
+    );
+    let held_a = router.route_chat(None, &chat(true), None).await;
+    assert!(held_a.status().is_success());
+    let mut held_a = held_a.into_body().into_data_stream();
+    reported().await;
+    // The ledger has seen both reports. Prompt info and the role chunk are still gated.
+    assert!(futures_util::poll!(held_a.next()).is_pending());
+    assert_eq!(worker_a.load(), 1);
+    let probe = router.route_completion(None, &request(1, true), None).await;
+    assert!(probe.status().is_success());
+    assert_eq!(b.captured().len(), 2, "1500 > 1000, so the probe goes to B");
+    drop((probe, held_a, held_b));
+    assert_eq!(sample(), LoadSample::default());
+    assert_eq!(worker_a.load(), 0);
+
+    worker_b.set_healthy(false);
+    let collected = request(100, false);
+    let (response, ()) = tokio::join!(router.route_completion(None, &collected, None), async {
+        reported().await;
+        gate.release();
+    });
+    assert!(response.status().is_success());
+    assert_eq!(sample(), LoadSample::default());
+}
+
+#[tokio::test]
+async fn progress_without_a_slot_keeps_chat_and_completion_output() {
+    use vllm_router_rs::backend::pb::{self, GenerateResponse};
+
+    let worker = MockVllmRsServer::spawn().await;
+    let router = start_router(std::slice::from_ref(&worker), PolicyConfig::RoundRobin).await;
+    let progress = GenerateResponse {
+        prefill_progress: Some(pb::PrefillProgress {
+            remaining_prefill_tokens: 3,
+        }),
+        ..Default::default()
+    };
+    let mixed = GenerateResponse {
+        outputs: Some(pb::SequenceOutput {
+            text: "answer".into(),
+            num_tokens: 1,
+            finish_info: Some(pb::FinishInfo {
+                finish_reason: pb::finish_info::FinishReason::Stop as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..progress.clone()
+    };
+    for stream in [true, false] {
+        for is_chat in [true, false] {
+            *worker.state.next_generate.lock().unwrap() =
+                Some(Ok(vec![Ok(progress.clone()), Ok(mixed.clone())]));
+            let response = if is_chat {
+                router.route_chat(None, &chat(stream), None).await
+            } else {
+                let request =
+                    serde_json::from_value(prompt(&[1], json!({"stream": stream}))).unwrap();
+                router.route_completion(None, &request, None).await
+            };
+            assert!(response.status().is_success());
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = std::str::from_utf8(&bytes).unwrap();
+            let data = if stream {
+                assert!(body.contains("data: [DONE]"));
+                body.lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap()
+            } else {
+                body
+            };
+            let value: Value = serde_json::from_str(data).unwrap();
+            let choice = &value["choices"][0];
+            assert_eq!(choice["finish_reason"], "stop");
+            if is_chat {
+                let message = &choice[if stream { "delta" } else { "message" }];
+                assert_eq!(message["role"], "assistant");
+                assert_eq!(message["content"], "answer");
+            } else {
+                assert_eq!(choice["text"], "answer");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn kv_aware_prefers_the_less_loaded_worker() {
     // Equal-cost cold requests are no longer pinned to one worker, so a run
     // of them may use either worker.
@@ -587,6 +736,140 @@ async fn program_scheduling_sticks_to_program() {
 }
 
 #[tokio::test]
+async fn capacity_first_program_waits_unbound_and_reuses_the_freed_rank() {
+    let servers = workers(2, Duration::ZERO).await;
+    let urls: Vec<_> = servers
+        .iter()
+        .map(|server| server.grpc_url.clone())
+        .collect();
+    let metrics = axum::Router::new().route(
+        "/metrics",
+        axum::routing::get(|| async {
+            "vllm:kv_cache_usage_perc 0\nvllm:num_requests_waiting 0\nvllm:num_requests_running 0\n"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_url = format!("http://{}", listener.local_addr().unwrap());
+    let _metrics = tokio::spawn(async move { axum::serve(listener, metrics).await.unwrap() });
+
+    let mut cfg = config(urls.clone(), kv_aware());
+    cfg.program_scheduling = Some(
+        serde_json::from_value(json!({
+            "capacity_first_binding": true,
+            "binding_strategy": "kv_aware",
+            "token_capacity_per_dp_rank": 4096,
+            "enable_batch_gain_admission": false,
+            "max_active_programs_per_target": 1,
+            "metrics_interval_seconds": 0.05,
+            "force_resume_timeout_seconds": 15,
+            "queue_timeout_seconds": 15,
+            "metrics_base_urls": {(&urls[0]): &metrics_url, (&urls[1]): &metrics_url},
+        }))
+        .unwrap(),
+    );
+    cfg.validate().unwrap();
+    let router = Arc::new(Router::new(urls, &create_test_context(cfg)).await.unwrap());
+    router.pin_test_token_ids(vec![1]);
+    let turn = |name: &str, ids: &[i32], expected_resume: bool| {
+        prompt(
+            ids,
+            json!({"vllm_xargs": {"agentic_context": {
+                "program_id": name,
+                "session_id": name,
+                "expected_resume": expected_resume,
+                "kv_retention_ttl_seconds": 60
+            }}}),
+        )
+    };
+
+    let a = complete(&router, &servers, turn("A", &[11, 12], true)).await;
+    let b = complete(&router, &servers, turn("B", &[21, 22], true)).await;
+    assert_ne!(a, b);
+    let pending = tokio::spawn({
+        let router = Arc::clone(&router);
+        let request = serde_json::from_value(turn("C", &[31, 32], true)).unwrap();
+        async move { router.route_completion(None, &request, None).await }
+    });
+
+    let assert_unbound = |snapshot: &Value| {
+        assert_eq!(snapshot["retained_requests"], 1, "{snapshot}");
+        let ranks = snapshot["ranks"].as_array().unwrap();
+        assert_eq!(ranks.len(), 2);
+        let mut sessions = Vec::new();
+        for rank in ranks {
+            assert_eq!(rank["router_active_acting_programs"], 1, "{rank}");
+            assert_eq!(rank["router_in_flight_requests"], 0, "{rank}");
+            let programs = rank["programs"].as_array().unwrap();
+            assert_eq!(programs.len(), 1, "{rank}");
+            sessions.push(programs[0]["session_id"].as_str().unwrap());
+        }
+        sessions.sort_unstable();
+        assert_eq!(sessions, ["A", "B"]);
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = router.scheduling_diagnostics().unwrap();
+            if snapshot["retained_requests"] == 1 {
+                assert_unbound(&snapshot);
+                break;
+            }
+            assert!(
+                !pending.is_finished(),
+                "C returned while both ranks were occupied"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("C should enter the Router queue");
+    assert_eq!(hits(&servers), [1, 1]);
+
+    let native = complete(&router, &servers, prompt(&[41, 42], json!({}))).await;
+    assert_unbound(&router.scheduling_diagnostics().unwrap());
+    assert!(!pending.is_finished());
+
+    // B's terminal turn and C's queued turn can dispatch before either
+    // client observes completion. Match the worker trace by prompt IDs.
+    let request = serde_json::from_value(turn("B", &[21, 22, 23], false)).unwrap();
+    let response = router.route_completion(None, &request, None).await;
+    assert_eq!(response.status(), 200);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("C should wake when B releases its seat")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let requests = servers[b].captured();
+    assert_eq!(requests[requests.len() - 2].token_ids, [21, 22, 23]);
+    assert_eq!(requests[requests.len() - 1].token_ids, [31, 32]);
+
+    assert_eq!(
+        complete(&router, &servers, turn("A", &[11, 12, 13], false)).await,
+        a
+    );
+    assert_eq!(
+        complete(&router, &servers, turn("C", &[31, 32, 33], false)).await,
+        b
+    );
+    let snapshot = router.scheduling_diagnostics().unwrap();
+    assert_eq!(snapshot["retained_requests"], 0);
+    for rank in snapshot["ranks"].as_array().unwrap() {
+        assert_eq!(rank["programs"], json!([]));
+        assert_eq!(rank["router_in_flight_requests"], 0);
+    }
+    let mut expected = vec![0, 0];
+    expected[a] = 2;
+    expected[b] = 4;
+    expected[native] += 1;
+    assert_eq!(hits(&servers), expected);
+}
+
+#[tokio::test]
 async fn power_of_two_spreads_across_idle_grpc_workers() {
     let servers = workers(3, Duration::ZERO).await;
     let router = start_router(
@@ -654,5 +937,251 @@ async fn power_of_two_prefers_the_less_loaded_worker() {
     assert_eq!(
         avoided, 12,
         "power-of-two should avoid the in-flight worker"
+    );
+}
+
+async fn assert_control_requests(router: &Router, server: &MockVllmRsServer) {
+    // KV discovery tolerates failed RPCs, so check what the worker saw at startup.
+    server.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+    let get = || axum::http::Request::new(axum::body::Body::empty());
+    for (path, response) in [
+        ("/get_model_info", router.get_model_info(get()).await),
+        ("/get_server_info", router.get_server_info(get()).await),
+        ("/v1/models", router.get_models(get()).await),
+    ] {
+        assert_eq!(response.status(), axum::http::StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn public_worker_api_key_keeps_grpc_health_anonymous() {
+    use vllm_router_rs::core::{BasicWorker, DPAwareWorker, Worker, WorkerType};
+
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Absent,
+        ..Default::default()
+    })
+    .await;
+    let key: Arc<str> = Arc::from("worker-secret");
+    let basic = BasicWorker::new(server.grpc_url.clone(), WorkerType::Regular)
+        .with_worker_api_key(Some(key.clone()));
+    let rank = DPAwareWorker::new(server.grpc_url.clone(), 1, 2, WorkerType::Regular)
+        .with_worker_api_key(Some(key));
+
+    let basic_health = basic.check_health_async().await;
+    let rank_health = rank.check_health_async().await;
+    assert!(
+        basic_health.is_ok() && rank_health.is_ok(),
+        "BasicWorker {basic_health:?}, DPAwareWorker {rank_health:?}"
+    );
+}
+
+#[tokio::test]
+async fn api_key_reaches_grpc_health_control_and_generate() {
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),
+        ..MockVllmRs::default()
+    })
+    .await;
+    let urls = vec![server.grpc_url.clone()];
+    let mut cfg = config(urls.clone(), kv_aware());
+    cfg.api_key = Some("worker-secret".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let router = Router::new(urls, &create_test_context(cfg))
+        .await
+        .expect("the startup grpc health check must pass with the api key");
+    assert_control_requests(&router, &server).await;
+    router.pin_test_token_ids(vec![1]);
+
+    let response = router.send_health_check(&server.grpc_url).await;
+    assert!(
+        response.status().is_success(),
+        "the manual health probe must carry the api key too"
+    );
+
+    complete(
+        &router,
+        std::slice::from_ref(&server),
+        prompt(&[1], json!({})),
+    )
+    .await;
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0].authorization.as_deref(),
+        Some("Bearer worker-secret"),
+        "generate must send the api key as authorization metadata"
+    );
+
+    router.remove_worker(&server.grpc_url);
+    router
+        .add_worker(&server.grpc_url)
+        .await
+        .expect("re-registering a configured worker must authenticate its startup probe");
+}
+
+#[tokio::test]
+async fn regular_grpc_registration_omits_shared_api_key_for_unconfigured_worker() {
+    let servers = [
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),
+            ..MockVllmRs::default()
+        })
+        .await,
+        MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Absent,
+            ..MockVllmRs::default()
+        })
+        .await,
+    ];
+    let urls = vec![servers[0].grpc_url.clone()];
+    let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
+    cfg.api_key = Some("worker-secret".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let ctx = create_test_context(cfg);
+    let router = Router::new(urls, &ctx).await.unwrap();
+    router.pin_test_token_ids(vec![1]);
+
+    router
+        .add_worker(&servers[1].grpc_url)
+        .await
+        .expect("an unconfigured worker must pass its startup probe without the shared key");
+
+    for server in &servers {
+        let worker = ctx.worker_registry.get_by_url(&server.grpc_url).unwrap();
+        worker.check_health_async().await.unwrap();
+    }
+
+    // One round-robin cycle exercises both transports while both are registered.
+    for _ in &servers {
+        complete(&router, &servers, prompt(&[1], json!({}))).await;
+    }
+    let configured = servers[0].captured();
+    assert_eq!(configured.len(), 1);
+    assert_eq!(
+        configured[0].authorization.as_deref(),
+        Some("Bearer worker-secret")
+    );
+    let unconfigured = servers[1].captured();
+    assert_eq!(unconfigured.len(), 1);
+    assert_eq!(unconfigured[0].authorization, None);
+}
+
+/// Configuring an API key alone must not enable plaintext gRPC credentials.
+#[tokio::test]
+async fn grpc_workers_receive_no_authorization_without_opt_in() {
+    for api_key in [None, Some("worker-secret".to_string())] {
+        let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+            authorization: AuthorizationCheck::Absent,
+            ..MockVllmRs::default()
+        })
+        .await;
+        let urls = vec![server.grpc_url.clone()];
+        let mut cfg = config(urls.clone(), kv_aware());
+        cfg.api_key = api_key;
+        let ctx = create_test_context(cfg);
+        let router = Router::new(urls, &ctx)
+            .await
+            .expect("startup gRPC health must omit credentials without opt-in");
+        assert_control_requests(&router, &server).await;
+        router.pin_test_token_ids(vec![1]);
+
+        let worker = ctx.worker_registry.get_by_url(&server.grpc_url).unwrap();
+        worker
+            .check_health_async()
+            .await
+            .expect("periodic health must omit credentials");
+        assert!(router
+            .send_health_check(&server.grpc_url)
+            .await
+            .status()
+            .is_success());
+
+        complete(
+            &router,
+            std::slice::from_ref(&server),
+            prompt(&[1], json!({})),
+        )
+        .await;
+        let captured = server.captured();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].authorization.is_none());
+    }
+}
+
+#[tokio::test]
+async fn igw_registration_discovery_and_inference_omit_the_shared_api_key() {
+    use vllm_router_rs::routers::{
+        http::vllm_pd_router::VllmPDRouter,
+        router_manager::{RouterId, RouterManager},
+    };
+
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Absent,
+        ..MockVllmRs::default()
+    })
+    .await;
+    let mut cfg = config(vec![], kv_aware());
+    cfg.enable_igw = true;
+    cfg.api_key = Some("worker-secret".into());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let ctx = create_test_context(cfg);
+    let manager = RouterManager::new(
+        ctx.router_config.clone(),
+        ctx.client.clone(),
+        ctx.worker_registry.clone(),
+        ctx.policy_registry.clone(),
+    );
+    let regular = Router::new(vec![], &ctx).await.unwrap();
+    regular.pin_test_token_ids(vec![1]);
+    manager.register_router(RouterId::new("http-regular".into()), Arc::new(regular));
+    let registration =
+        serde_json::from_value(json!({"url": server.grpc_url, "worker_type": "prefill"})).unwrap();
+    let worker = manager
+        .add_worker(registration)
+        .await
+        .unwrap()
+        .worker
+        .unwrap();
+    assert_eq!(worker.model_id, "mock-model");
+
+    // P/D refresh reads the same registry as IGW registration.
+    let _router = VllmPDRouter::new(vec![], vec![], None, &ctx).await.unwrap();
+    server.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+
+    manager
+        .remove_worker_from_registry(&server.grpc_url)
+        .unwrap();
+    let registration =
+        serde_json::from_value(json!({"url": server.grpc_url, "model_id": "mock-model"})).unwrap();
+    server.state.control_calls.lock().unwrap().clear();
+    manager.add_worker(registration).await.unwrap();
+    server.assert_control_authorization(&["GetModelInfo", "GetServerInfo", "GetKvEventSources"]);
+    let request = serde_json::from_value(prompt(&[1], json!({"model": "mock-model"}))).unwrap();
+    let response = manager.route_completion(None, &request, None).await;
+    assert!(response.status().is_success(), "{}", response.status());
+    assert!(server.captured().last().unwrap().authorization.is_none());
+}
+
+/// A wrong key surfaces as a failed startup wait, as on the HTTP path.
+#[tokio::test]
+async fn wrong_api_key_fails_the_grpc_startup_health_check() {
+    let server = MockVllmRsServer::spawn_with_state(MockVllmRs {
+        authorization: AuthorizationCheck::Bearer("worker-secret".to_string()),
+        ..MockVllmRs::default()
+    })
+    .await;
+    let urls = vec![server.grpc_url.clone()];
+    let mut cfg = config(urls.clone(), PolicyConfig::RoundRobin);
+    cfg.api_key = Some("other-key".to_string());
+    cfg.allow_plaintext_grpc_worker_auth = true;
+    let error = Router::new(urls, &create_test_context(cfg))
+        .await
+        .expect_err("a wrong key must fail the startup wait");
+    assert!(
+        error
+            .to_ascii_lowercase()
+            .contains("authentication credentials"),
+        "the rejection should surface in the startup error: {error}"
     );
 }

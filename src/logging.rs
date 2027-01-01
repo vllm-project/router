@@ -199,3 +199,96 @@ pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig
         _file_guard: file_guard,
     }
 }
+
+#[cfg(all(test, feature = "cpu", feature = "ready"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use std::{fs, process::Command};
+
+    #[test]
+    fn file_logging_filters_and_flushes_events_in_both_formats() {
+        // Each subscriber installs global state. Give each format its own process
+        // so other tests and an inherited RUST_LOG cannot affect the filter.
+        const FORMAT: &str = "VLLM_ROUTER_TEST_LOG_FORMAT";
+        let Some(format) = std::env::var_os(FORMAT) else {
+            for format in ["json", "text"] {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "logging::tests::file_logging_filters_and_flushes_events_in_both_formats",
+                    ])
+                    .env(FORMAT, format)
+                    .env_remove("RUST_LOG")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{format} logging failed: {stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("logs");
+        let json = format == "json";
+        let config = LoggingConfig {
+            log_dir: Some(dir.to_str().unwrap().into()),
+            log_targets: Some(vec!["router_test".into(), "worker_test".into()]),
+            json_format: json,
+            ..Default::default()
+        };
+        let guard = init_logging(config, None);
+        tracing::debug!(target: "router_test", "below threshold");
+        tracing::info!(target: "other", "unrelated event");
+        tracing::info!(target: "router_test", requests = 3, "admitted");
+        tracing::warn!(target: "worker_test", "overloaded");
+        drop(guard);
+
+        // Daily rotation may create two files when the test crosses midnight.
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .collect();
+        files.sort();
+        let logs: String = files
+            .into_iter()
+            .map(|p| fs::read_to_string(p).unwrap())
+            .collect();
+        assert!(
+            !logs.contains('\x1b'),
+            "file output must be free of ANSI escapes"
+        );
+        let lines: Vec<_> = logs.lines().collect();
+        assert_eq!(lines.len(), 2, "{logs}");
+        if json {
+            let admitted: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+            assert_eq!(admitted["message"], "admitted");
+            assert_eq!(admitted["requests"], 3);
+            assert_eq!(admitted["target"], "router_test");
+            let warning: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+            assert_eq!(warning["message"], "overloaded");
+            assert_eq!(warning["level"], "WARN");
+        } else {
+            assert!(lines[0].contains("admitted") && lines[0].contains("requests=3"));
+            assert!(lines[1].contains("WARN") && lines[1].contains("overloaded"));
+        }
+    }
+
+    #[test]
+    fn unusable_log_directory_returns_without_a_file_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        fs::write(&file, "keep").unwrap();
+        let config = LoggingConfig {
+            log_dir: Some(file.join("logs").to_str().unwrap().into()),
+            ..Default::default()
+        };
+        let guard = init_logging(config, None);
+        assert!(guard._file_guard.is_none());
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+    }
+}

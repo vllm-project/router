@@ -15,6 +15,8 @@ from tests.python.e2e.perf.baseline import (
 from tests.python.e2e.perf.router_policy import case_loader, log_summary
 from tests.python.e2e.perf.router_policy.data.extract_agentx_ci import WINDOWS
 from tests.python.e2e.perf.router_policy.test_router_policy_scenarios import (
+    _AGENTX_MERGE_WAVES,
+    _MERGE_SOURCES,
     validate_replay,
 )
 
@@ -65,6 +67,31 @@ def _write_replay_artifacts(tmp_path, source_keys, sampled_sources, dependencies
         for task in tasks
         for node in task["requests"]
     ]
+
+
+def test_competitor_checks_tokens_after_shared_replay_validation(tmp_path):
+    result = tmp_path / "result"
+    result.mkdir()
+    rows = _write_replay_artifacts(result, {"s": ["r"]}, ["s"])
+    plan_path = result / "replay-plan.json"
+    plan = json.loads(plan_path.read_text())
+    plan["workload_fingerprint"] = "workload"
+    plan["tasks"][0]["requests"][0].update(
+        planned_input_tokens=8, planned_output_tokens=2
+    )
+    plan_path.write_text(json.dumps(plan))
+    rows[0].update(input_tokens=8, output_tokens=2)
+
+    def validate():
+        return validate_replay(
+            result, rows, task_num=1, expected_inventory=(1, 1), validate_usage=True
+        )
+
+    checks = validate()
+    assert not checks["errors"]
+    assert checks["workload_fingerprint"] == "workload"
+    rows[0]["output_tokens"] = 1
+    assert validate()["errors"] == ["usage differs from plan for r"]
 
 
 @pytest.mark.parametrize(
@@ -920,6 +947,35 @@ def _calibrate_prefill(run):
     return json.loads((run.out / "calibration.json").read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("accepted", [0, 1])
+def test_pd_bypass_records_router_activity(prefill_run, accepted, capsys):
+    run = prefill_run
+    run.case.policy = "kv_aware_bypass"
+    run.case.scenario = "pd_disagg_kv_aware_bypass"
+    with (run.out / "after/router.prom").open("a", encoding="utf-8") as stream:
+        stream.write(
+            f'vllm_router_pd_prefill_bypass_total{{result="accepted"}} {accepted}\n'
+            'vllm_router_pd_prefill_bypass_total{result="failed"} 0\n'
+            f'vllm_router_pd_prefill_bypass_skipped_total{{reason="decode_busy"}} {1 - accepted}\n'
+        )
+    stats = _calibrate_prefill(run)
+    assert stats["router_policy"] == "kv_aware_bypass"
+    assert stats["router_policy_checks"]["bypass"] == {
+        "accepted": accepted,
+        "skipped": 1 - accepted,
+    }
+    assert ("no accepted bypass" in capsys.readouterr().out) == (accepted == 0)
+
+
+def test_pd_bypass_without_activity_fails_before_publication(prefill_run):
+    run = prefill_run
+    run.case.policy = "kv_aware_bypass"
+    run.case.scenario = "pd_disagg_kv_aware_bypass"
+    with pytest.raises(SystemExit):
+        _calibrate_prefill(run)
+    assert not list((run.out / "published").rglob("*.json"))
+
+
 def test_supplied_replay_validator_can_prevent_publication(prefill_run):
     run = prefill_run
     calls = []
@@ -1265,3 +1321,273 @@ def test_zero_prefill_counters_are_preserved(prefill_run):
     assert prefill["new_prompt_tokens_max_mean"] is None
     assert prefill["prefix_cache_hit_rate"] is None
     assert prefill["unavailable_metrics"] == []
+
+
+@pytest.mark.parametrize(
+    "competitor,policy,metrics",
+    [
+        (
+            None,
+            "program_ttl_kv_aware_capacity_first",
+            "vllm_router_agent_aware_queue_wait_seconds_count 1\n"
+            "vllm_router_agent_aware_armed_ttl_seconds_sum 2\n"
+            'vllm_router_kv_events_total{event_type="stored",status="ok"} 1\n'
+            'vllm_router_kv_placement_lookups_total{result="miss"} 1\n',
+        ),
+        (
+            "smg",
+            "smg_sticky_cache_aware",
+            'smg_scheduler_admit_total{outcome="admitted"} 1\nsmg_kv_index_lookup_seconds_count 1\nsmg_kv_event_batches_total{disposition="applied"} 1\n',
+        ),
+        (
+            "dynamo",
+            "dynamo_thunderagent_kv",
+            'dynamo_router_overhead_indexer_find_matches_ms_count 1\ndynamo_component_kv_cache_events_applied{event_type="stored",status="ok"} 1\n',
+        ),
+    ],
+)
+def test_agentx_publishes_its_own_valid_cell(
+    calibration_run, competitor, policy, metrics
+):
+    run = calibration_run
+    run.case = SimpleNamespace(
+        policy=policy,
+        router={"competitor": competitor}
+        if competitor
+        else {
+            "program_scheduling": {"capacity_first_binding": True},
+            "retention_seconds": 2.0,
+        },
+        scenario=f"pd_merge_agentx_{competitor}"
+        if competitor
+        else "pd_merge_program_kv_aware",
+        prefill_count=0,
+        concurrency=8,
+        task_num=1,
+        worker_count=1,
+        model="model",
+        trace_sha256="digest",
+        sample_seed=4773,
+        gap_scale=0.1,
+        max_inflight=1,
+        per_worker={"block_size": 16},
+    )
+    (run.out / "before").mkdir()
+    before = run.out / "before/engine0.prom"
+    after = run.out / "after/engine0.prom"
+    if competitor == "smg":
+        before.write_text(
+            'vllm:request_success_total{finished_reason="stop"} 2\n'
+            "vllm:prefix_cache_hits_total 10\n"
+            "vllm:prefix_cache_queries_total 20\n"
+            'vllm:prompt_tokens_by_source_total{source="local_compute"} 10\n'
+        )
+        after.write_text(
+            'vllm:request_success_total{rank="0",finished_reason="stop"} 2\n'
+            'vllm:request_success_total{finished_reason="length",rank="0"} 1\n'
+            'vllm:request_success_total{finished_reason="abort"} 3\n'
+            'vllm:request_success_total{finished_reason="error"} 4\n'
+            "vllm:prefix_cache_hits_total 35\n"
+            "vllm:prefix_cache_queries_total 120\n"
+            'vllm:prompt_tokens_by_source_total{source="local_compute"} 85\n'
+        )
+    else:
+        before.write_text("# TYPE vllm:request_success counter\n")
+        after.write_text(
+            'vllm:request_success_total{finished_reason="length"} 1\n'
+            'vllm:request_success_total{engine="0",finished_reason="stop"} 1\n'
+            'vllm:request_success_total{finished_reason="abort"} 3\n'
+            'vllm:request_success_total{finished_reason="error"} 4\n'
+        )
+        (run.out / "dynamo-session-final.jsonl").write_text(
+            '{"program_id":"s:lead","status":200,'
+            '"finished_at":"2026-01-01T00:00:02+00:00","completion_tokens":1}\n'
+        )
+    row = dict(
+        request_id="req",
+        session_id="s",
+        actor_id="lead",
+        status="success",
+        started_at="2026-01-01T00:00:00+00:00",
+        finished_at="2026-01-01T00:00:01+00:00",
+        ttft_seconds=0.1,
+        latency_seconds=0.5,
+        output_tokens=3,
+        duration_seconds=1.0,
+    )
+    (run.out / "result/requests.jsonl").write_text(json.dumps(row) + "\n")
+
+    def publish():
+        log_summary.write_calibration(
+            run,
+            replay_validator=accepted_replay,
+            result_dir=run.out / "result",
+            replay_rc=0,
+            wall_seconds=1,
+            stalled=False,
+        )
+
+    with pytest.raises(SystemExit):
+        publish()
+    assert not list((run.out / "published").rglob("*.json"))
+    (run.out / "after/router.prom").write_text(metrics)
+    publish()
+    dest = case_loader.router_policy_result_path(run.case.scenario, 8, 1, "unit_test")
+    stats = json.loads(dest.read_text())
+    assert stats["router_policy"] == policy
+    if competitor:
+        assert stats["competitor"] == competitor
+    else:
+        assert "competitor" not in stats
+        assert stats["program_scheduling"]["capacity_first_binding"]
+        assert stats["retention_seconds"] == 2.0
+    assert stats["trace_sha256"] == "digest"
+    assert stats["topology"] == "pd_merged"
+    assert stats["worker_requests"] == ([1] if competitor == "smg" else [2])
+    if competitor == "smg":
+        assert (
+            stats["cache_hit_rate"] == stats["prefill"]["prefix_cache_hit_rate"] == 0.25
+        )
+        assert stats["prefill"]["new_prompt_tokens"] == 75
+    assert stats["throughput_tok_s"] == 3
+    assert stats["control_requests"] == (1 if competitor == "dynamo" else 0)
+    assert stats["replay_seconds"] == (2 if competitor == "dynamo" else 1)
+    assert stats["replay_throughput_tok_s"] == (1.5 if competitor == "dynamo" else 3)
+
+    after.write_text("unrelated_counter 1\n")
+    if competitor == "dynamo":
+        (run.out / "dynamo-session-final.jsonl").unlink()
+    publish()
+    stats = json.loads(dest.read_text())
+    assert stats["worker_requests"] == [None]
+    assert stats["cache_hit_rate"] is None
+    if competitor == "dynamo":
+        assert stats["throughput_tok_s"] == 3
+        assert stats["control_requests"] is None
+        assert stats["replay_throughput_tok_s"] is None
+
+
+def test_smg_cache_rate_weights_prefill_tokens_and_excludes_decode(prefill_run):
+    run = prefill_run
+    run.case.router = {"competitor": "smg"}
+    for i, (hits, tokens) in enumerate([(10, 100), (90, 300), (500, 500), (500, 500)]):
+        for phase, factor in [("before", 0), ("after", 1)]:
+            (run.out / phase / f"engine{i}.prom").write_text(
+                f'vllm:prefix_cache_hits_total{{rank="0"}} {hits * factor}\n'
+                f'vllm:prefix_cache_queries_total{{rank="0"}} {tokens * factor}\n'
+            )
+    assert log_summary._prefill_metrics(run)["prefix_cache_hit_rate"] == 0.25
+
+
+def test_dynamo_program_coverage(tmp_path):
+    path = tmp_path / "controls.jsonl"
+    row = dict(
+        session_id="s",
+        actor_id="lead",
+        started_at="2026-01-01T00:00:00",
+        finished_at="2026-01-01T00:00:01",
+    )
+    rows = [row, row, dict(row, actor_id="other")]
+    lead = dict(program_id="s:lead", status=200, finished_at="2026-01-01T00:00:02")
+    other = dict(lead, program_id="s:other", finished_at="2026-01-01T00:00:03")
+
+    def measure(*controls):
+        path.write_text("".join(json.dumps(c) + "\n" for c in controls))
+        return log_summary._dynamo_replay_metrics(path, rows)
+
+    assert measure(other, lead) == (2, 3)
+    assert measure(lead) == (None, None)
+    assert measure(lead, lead) == (None, None)
+    assert measure(lead, other, other) == (None, None)
+    assert measure(lead, dict(other, program_id="x:other")) == (None, None)
+    assert measure(lead, dict(other, status=500)) == (None, None)
+    assert measure(lead, dict(other, finished_at=None)) == (2, None)
+
+
+def test_dynamo_failed_attempts_are_not_worker_completions(tmp_path):
+    snapshot = tmp_path / "engine0.prom"
+    counter = "vllm:request_success_total"
+    snapshot.write_text(f'{counter}{{finished_reason="abort"}} 2\n')
+    assert log_summary.sum_metric(snapshot, counter, exclude_failed=True) == 0
+    assert log_summary.sum_metric(snapshot, counter) == 2
+
+
+def test_session_final_timing_uses_latest_response():
+    rows = [
+        {"started_at": "2026-01-01T00:00:00", "finished_at": "2026-01-01T00:00:01"},
+        {"started_at": "2026-01-01T00:00:04", "finished_at": "2026-01-01T00:00:06"},
+    ]
+    controls = [{"finished_at": "2026-01-01T00:00:04"}]
+    assert log_summary._makespan_seconds(rows, controls=controls) == 6
+    controls.append({"finished_at": "2026-01-01T00:00:08"})
+    assert log_summary._makespan_seconds(rows, controls=controls) == 8
+    assert log_summary._makespan_seconds(rows, controls=[{}]) is None
+
+
+@pytest.mark.parametrize("prefill", [0, 2])
+def test_program_requires_dispatch_and_kv_activity(tmp_path, prefill):
+    case = SimpleNamespace(
+        router={"program_scheduling": {"capacity_first_binding": True}},
+        policy="program_ttl_kv_aware_capacity_first",
+        task_num=2,
+        prefill_count=prefill,
+    )
+    run = SimpleNamespace(case=case, out=tmp_path)
+    snapshot = tmp_path / "after/router.prom"
+    snapshot.parent.mkdir()
+    metrics = [
+        "vllm_router_agent_aware_queue_wait_seconds_count 4",
+        "vllm_router_agent_aware_armed_ttl_seconds_sum 2",
+        'vllm_router_kv_events_total{event_type="stored",status="ok"} 1',
+        'vllm_router_kv_placement_lookups_total{result="hit"} '
+        + str(4 if prefill else 2),
+    ]
+    snapshot.write_text("\n".join(metrics))
+    assert not log_summary._router_policy_checks(run, 4)["errors"]
+    assert log_summary._router_policy_checks(run, 5)["errors"]
+    for missing in metrics:
+        snapshot.write_text("\n".join(line for line in metrics if line != missing))
+        assert log_summary._router_policy_checks(run, 4)["errors"]
+
+
+@pytest.mark.parametrize(
+    "change", [None, "reverse_waves", "missing_parent", "wrong_parent"]
+)
+def test_merged_agentx_requires_two_waves_of_serial_turns(tmp_path, change):
+    import hashlib
+
+    # Reproduce AgentInfer 0.2.0 sampler._cycle_key independently of the pinned waves.
+    sources = sorted(
+        _MERGE_SOURCES,
+        key=lambda name: hashlib.sha256(
+            f"4773\x000\x00{name}\x00sampler".encode()
+        ).hexdigest(),
+    )
+    keys = {
+        source: [f"{source}-{i:08d}-00000000" for i in range(4)] for source in sources
+    }
+    dependencies = {
+        turn: {"send_after": parent}
+        for turns in keys.values()
+        for turn, parent in zip(turns[1:], turns[:-1], strict=True)
+    }
+    turns = keys[sources[0]]
+    if change == "reverse_waves":
+        sources = sources[8:] + sources[:8]
+    elif change == "missing_parent":
+        dependencies.clear()
+    elif change == "wrong_parent":
+        dependencies[turns[-1]]["send_after"] = turns[0]
+    rows = _write_replay_artifacts(tmp_path, keys, sources, dependencies)
+    checks = validate_replay(
+        tmp_path,
+        rows,
+        task_num=16,
+        expected_inventory=(16, 64),
+        expected_waves=_AGENTX_MERGE_WAVES,
+    )
+    if change is None:
+        assert not checks["errors"]
+    else:
+        expected = "waves differ" if change == "reverse_waves" else "four serial"
+        assert any(expected in error for error in checks["errors"])

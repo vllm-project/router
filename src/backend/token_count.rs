@@ -4,7 +4,7 @@
 //! inputs that can change the rendered token IDs, so a prepared count and the
 //! Engine's own count are only comparable when they match.
 
-use crate::program_scheduling::TokenizerFingerprint;
+use crate::program_core::TokenizerFingerprint;
 use crate::protocols::spec::ChatCompletionRequest;
 
 /// Canonical JSON for a fingerprint: object keys sorted at every level.
@@ -53,9 +53,25 @@ pub(crate) fn canonical_json(value: &serde_json::Value) -> String {
 /// included. A model pool must use equivalent tokenizer assets and templates
 /// on every target. One mismatching target revokes this class pool-wide until
 /// restart; probation on one target does not verify a heterogeneous fleet.
-pub(crate) fn prepared_chat_fingerprint(
+pub(crate) fn prepared_chat_fingerprint(prepared: &super::PreparedRequest) -> TokenizerFingerprint {
+    // Composing a tool grammar replaces the wire constraint after rendering.
+    // The verification class still depends on the format the template saw.
+    let rendered_format = prepared
+        .handle
+        .output_chat
+        .as_ref()
+        .and_then(|chat| chat.chat_options.response_format.as_ref());
+    chat_fingerprint(
+        &prepared.request,
+        prepared.tokenized.encode_backend,
+        rendered_format,
+    )
+}
+
+fn chat_fingerprint(
     request: &ChatCompletionRequest,
     encode_backend: &str,
+    rendered_format: Option<&serde_json::Value>,
 ) -> TokenizerFingerprint {
     let env_model = std::env::var("VLLM_ROUTER_MODEL").unwrap_or_default();
     let env_tokenizer = std::env::var("VLLM_ROUTER_TOKENIZER").unwrap_or_default();
@@ -68,7 +84,7 @@ pub(crate) fn prepared_chat_fingerprint(
         "add_generation_prompt": request.add_generation_prompt,
         "continue_final_message": request.continue_final_message,
         "reasoning_effort": request.reasoning_effort,
-        "response_format": request.response_format,
+        "response_format": rendered_format.cloned().unwrap_or_else(|| serde_json::json!(request.response_format)),
         "add_special_tokens": request.other.get("add_special_tokens"),
         "chat_template": request.other.get("chat_template"),
         "tools": request.tools,
@@ -134,7 +150,11 @@ mod tests {
         body.as_object_mut()
             .unwrap()
             .extend(overrides.as_object().unwrap().clone());
-        prepared_chat_fingerprint(&serde_json::from_value(body).unwrap(), "vllm-tokenizer")
+        chat_fingerprint(
+            &serde_json::from_value(body).unwrap(),
+            "vllm-tokenizer",
+            None,
+        )
     }
 
     #[test]
@@ -168,6 +188,21 @@ mod tests {
             fingerprint(json!({"response_format": null})),
             fingerprint(json!({"response_format": {"type": "json_object"}}))
         );
+    }
+
+    #[test]
+    fn composed_grammar_keeps_the_rendered_format_class() {
+        let mut request: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [], "response_format": {"type":"json_object"}
+        }))
+        .unwrap();
+        let original = chat_fingerprint(&request, "vllm-tokenizer", None);
+        let format = json!(request.response_format.take());
+        assert_eq!(
+            original,
+            chat_fingerprint(&request, "vllm-tokenizer", Some(&format))
+        );
+        assert_ne!(original, chat_fingerprint(&request, "vllm-tokenizer", None));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use crate::config::RouterConfig;
 use crate::core::{CircuitBreakerConfig, Worker, WorkerFactory, WorkerRegistry, WorkerType};
 use crate::policies::kv_aware_ops;
+use crate::protocols::anthropic::MessagesRequest;
 use crate::protocols::spec::{
     ChatCompletionRequest, CompletionRequest, EmbeddingRequest, GenerateRequest,
     InferenceGenerateRequest, RerankRequest, ResponsesRequest,
@@ -204,6 +205,13 @@ impl RouterManager {
                     code: "INVALID_WORKER_URL".into(),
                 }
             })?;
+        } else if self.config.program_scheduling.is_some()
+            && crate::backend::is_grpc_url(&config.url)
+        {
+            return Err(WorkerErrorResponse {
+                error: "gRPC Program P/D requires a static worker pool".into(),
+                code: "INVALID_PD_WORKER".into(),
+            });
         }
         // Build labels from configuration
         let mut labels = config.labels.clone();
@@ -278,27 +286,27 @@ impl RouterManager {
             ),
         };
 
-        // Register worker
         let worker_arc: Arc<dyn Worker> = Arc::from(worker);
-        let worker_id = self.worker_registry.register(worker_arc.clone());
-
-        // Notify PolicyRegistry about the new worker
-        // Extract policy hint from labels if provided
-        let policy_hint = labels.get("policy").map(|s| s.as_str());
-        let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
-        if worker_arc.worker_type() == WorkerType::Regular {
-            let regular = self
-                .routers
+        let policy_hint = labels.get("policy").map(String::as_str);
+        let regular = if worker_arc.worker_type() == WorkerType::Regular {
+            self.routers
                 .get(&RouterId::new("http-regular".into()))
-                .map(|router| router.clone());
-            if let Some(router) = regular.as_ref().and_then(|router| {
-                router
-                    .as_any()
-                    .downcast_ref::<crate::routers::router::Router>()
-            }) {
-                router.discover_kv_worker(worker_arc.base_url()).await;
-                router.register_kv_target(&worker_arc);
-            } else {
+                .map(|router| router.clone())
+        } else {
+            None
+        };
+        let (worker_id, policy) = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router
+                .register_managed_worker(&worker_arc, policy_hint)
+                .await
+        } else {
+            let worker_id = self.worker_registry.register(worker_arc.clone());
+            let policy = self.policy_registry.on_worker_added(&model_id, policy_hint);
+            if worker_arc.worker_type() == WorkerType::Regular {
                 if let Some(kv) = kv_aware_ops(policy.as_ref()) {
                     kv.register_worker(worker_arc.as_ref(), None, None);
                 }
@@ -309,7 +317,8 @@ impl RouterManager {
                     }
                 }
             }
-        }
+            (worker_id, policy)
+        };
 
         // Stateful policies (cache_aware) need init_workers() to build the
         // model's tree; without it every request takes the random fallback.
@@ -351,27 +360,28 @@ impl RouterManager {
         &self,
         url: &str,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
-        if let Some(worker) = self.worker_registry.remove_by_url(url) {
-            if worker.worker_type() == WorkerType::Regular {
-                let regular = self
-                    .routers
-                    .get(&RouterId::new("http-regular".into()))
-                    .map(|router| router.clone());
-                let regular = regular.as_ref().and_then(|router| {
-                    router
-                        .as_any()
-                        .downcast_ref::<crate::routers::router::Router>()
-                });
-                if let Some(router) = regular {
-                    router.remove_kv_workers(std::slice::from_ref(&worker));
-                } else {
+        let regular = self
+            .routers
+            .get(&RouterId::new("http-regular".into()))
+            .map(|router| router.clone());
+        let removed = if let Some(router) = regular.as_ref().and_then(|router| {
+            router
+                .as_any()
+                .downcast_ref::<crate::routers::router::Router>()
+        }) {
+            router.remove_registered_worker(url)
+        } else {
+            self.worker_registry.remove_by_url(url).inspect(|worker| {
+                if worker.worker_type() == WorkerType::Regular {
                     crate::routers::router::Router::unregister_kv_target(
                         &self.policy_registry,
                         worker.as_ref(),
                     );
                 }
-            }
-            self.policy_registry.on_worker_removed(worker.model_id());
+                self.policy_registry.on_worker_removed(worker.model_id());
+            })
+        };
+        if let Some(worker) = removed {
             info!(
                 "Removed worker with URL {} for model {}",
                 url,
@@ -434,6 +444,7 @@ impl RouterManager {
     /// Query model identity through OpenAI `/v1/models` or the gRPC control API.
     async fn query_model_id(&self, url: &str) -> Result<String, String> {
         if crate::backend::is_grpc_url(url) {
+            // IGW registration accepts caller-supplied URLs. Keep the shared worker key private.
             let info = crate::backend::get_grpc_model_info(url, Duration::from_secs(10)).await?;
             let model_id = if info.served_model_name.is_empty() {
                 info.model_id
@@ -446,10 +457,7 @@ impl RouterManager {
         }
 
         let models_url = format!("{}/v1/models", url.trim_end_matches('/'));
-        let response = self
-            .client
-            .get(&models_url)
-            .send()
+        let response = crate::otel_http::send_request(self.client.get(&models_url))
             .await
             .map_err(|error| format!("request to {models_url} failed: {error}"))?;
         if !response.status().is_success() {
@@ -606,6 +614,10 @@ impl WorkerManagement for RouterManager {
     /// Get all worker URLs from the registry
     fn get_worker_urls(&self) -> Vec<String> {
         self.worker_registry.get_all_urls()
+    }
+
+    fn list_workers_with_slots(&self) -> (Vec<String>, std::collections::HashMap<String, usize>) {
+        self.worker_registry.list_with_load_slots()
     }
 }
 
@@ -911,6 +923,27 @@ impl RouterTrait for RouterManager {
         }
     }
 
+    /// Route anthropic messages request
+    async fn route_messages(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &MessagesRequest,
+        _model_id: Option<&str>,
+    ) -> Response {
+        let model_id = body.model.as_str();
+        let router = self.select_router_for_request(headers, Some(model_id));
+
+        if let Some(router) = router {
+            router.route_messages(headers, body, Some(model_id)).await
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Model '{}' not found or no router available", model_id),
+            )
+                .into_response()
+        }
+    }
+
     /// Route rerank request
     async fn route_rerank(
         &self,
@@ -1035,6 +1068,21 @@ mod tests {
     use crate::core::BasicWorker;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn program_pd_rejects_dynamic_grpc_registration() {
+        let mut manager = manager_with_models(&[]);
+        manager.config.program_scheduling = Some(Default::default());
+        for role in ["prefill", "decode"] {
+            let request = serde_json::from_value(serde_json::json!({
+                "url": "grpc://worker:50051", "model_id": "model", "worker_type": role
+            }))
+            .unwrap();
+            let error = manager.add_worker(request).await.unwrap_err();
+            assert_eq!(error.code, "INVALID_PD_WORKER");
+        }
+        assert!(manager.worker_registry.get_all().is_empty());
+    }
 
     #[tokio::test]
     async fn alias_probe_only_runs_when_kv_policy_can_use_it() {

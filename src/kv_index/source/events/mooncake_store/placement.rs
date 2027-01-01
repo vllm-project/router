@@ -43,6 +43,13 @@ impl StoreDiskContinuation {
     }
 }
 
+#[derive(Default)]
+pub(in crate::kv_index) struct PoolObservation {
+    pub matches: MatchLookup,
+    pub proofs: Vec<PlacementEvidence>,
+    pub complete: bool,
+}
+
 impl SourceBinding {
     /// A Store chunk must align to this rank's verified hash and group layout.
     pub(crate) fn accepts_pool(&self, access: &PoolAccess) -> bool {
@@ -92,9 +99,10 @@ impl SourceBinding {
         worker_layout: WorkerLayoutGrant,
         cache: &mut RequestHashCache<'_>,
     ) -> MatchLookup {
-        if pool.hits.is_empty() {
+        if pool.hits.is_empty() && proofs.is_empty() {
             return local.into();
         }
+        // A proved Store miss can also expire independently of local hits.
         let local_hit_count = Some(local.len());
         local.append(&mut pool.hits);
         if let Some(evidence) = &mut cache.placement {
@@ -112,6 +120,8 @@ impl SourceBinding {
     }
 
     /// Project Store objects to verified restore endpoints for each cache group.
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(in crate::kv_index) fn pool_matches<'a>(
         self: &Arc<Self>,
         tokens: &'a [u32],
@@ -119,37 +129,53 @@ impl SourceBinding {
         namespace: Option<&str>,
         cache: &mut RequestHashCache<'a>,
     ) -> (MatchLookup, Vec<PlacementEvidence>) {
+        let pool = self.query_pool(tokens, block_size, namespace, cache);
+        (pool.matches, pool.proofs)
+    }
+
+    pub(in crate::kv_index) fn query_pool<'a>(
+        self: &Arc<Self>,
+        tokens: &'a [u32],
+        block_size: u32,
+        namespace: Option<&str>,
+        cache: &mut RequestHashCache<'a>,
+    ) -> PoolObservation {
         let Some(pool_access) = self.pool_access.as_ref().filter(|_| cache.allow_pool) else {
-            return (MatchLookup::default(), Vec::new());
+            return PoolObservation::default();
         };
         let cap = self.reusable_prompt_cap(tokens.len());
         let unit = self.keys.block_size();
         if block_size == 0 || unit == 0 || cap < block_size as usize {
-            return (MatchLookup::default(), Vec::new());
+            return PoolObservation::default();
         }
         if self
             .binding
             .as_ref()
             .is_some_and(|lease| !lease.is_active())
         {
-            return (MatchLookup::default(), Vec::new());
+            return PoolObservation::default();
         }
         let Some(adapter) = namespace.map_or(Some(None), |name| {
             self.adapter_path(name).map(|path| Some((name, path)))
         }) else {
-            return (MatchLookup::default(), Vec::new());
+            return PoolObservation::default();
         };
         let mut matches = MatchLookup::default();
         let mut proofs = Vec::new();
+        let track_misses = cache.track_misses;
+        let mut complete = true;
+        let mut queried = false;
         let pool_access = pool_access.read();
         for source in pool_access
             .iter()
             .filter(|pool| pool.namespace.as_deref() == namespace)
         {
             if source.control.generation() == 0 {
+                complete = false;
                 continue;
             }
             let Some((key_count, pool)) = cache.pool_pages(tokens, self, adapter, source) else {
+                complete = false;
                 continue;
             };
             // Cache the restore plan, including misses. Rank leases and proofs stay local.
@@ -244,12 +270,17 @@ impl SourceBinding {
                 mut disk_end,
                 ref ram_tail,
             } = restore;
-            if ram_end != 0 || disk_end != 0 {
+            queried = true;
+            let has_hit = ram_end != 0 || disk_end != 0;
+            if has_hit || track_misses {
                 proofs.push(PlacementEvidence::new(
                     pool.snapshot.clone(),
                     source.control.clone(),
                     self.binding.clone(),
+                    has_hit,
                 ));
+            }
+            if has_hit {
                 let mut ram = (ram_end != 0)
                     .then_some((0, ram_end))
                     .into_iter()
@@ -277,7 +308,11 @@ impl SourceBinding {
                 }
             }
         }
-        (matches, proofs)
+        PoolObservation {
+            matches,
+            proofs,
+            complete: complete && queried,
+        }
     }
 
     /// Dense attention reads every chunk inside the verified prefix. A score

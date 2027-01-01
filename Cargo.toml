@@ -1,6 +1,6 @@
 [package]
 name = "vllm_router_rs"
-version = "0.1.18+1"
+version = "0.2.0"
 edition = "2021"
 
 [lib]
@@ -13,10 +13,16 @@ crate-type = ["cdylib", "rlib"]
 name = "vllm-router"
 path = "src/main.rs"
 
+[[example]]
+name = "mock_vllm_rs_serve"
+path = "tests/helpers/mock_vllm_rs_serve.rs"
+
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8.4", features = ["macros", "ws", "tracing"] }
+hyper = { version = "1", default-features = false }
 tower = { version = "0.5", features = ["full"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 tower-http = { version = "0.6", features = [
     "trace",
     "compression-gzip",
@@ -40,8 +46,9 @@ dashmap = "6.1.0"
 scc = "3.8.8"
 http = "1.1.0"
 mime = "0.3"
-tokio = { version = "1.42.0", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 async-trait = "0.1"
+async-stream = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = [
     "env-filter",
@@ -103,16 +110,26 @@ async-channel = "2"
 tonic = { version = "0.14", features = ["transport"] }
 tonic-health = "0.14"
 tonic-prost = "0.14"
-vllm-proto = "0.2"
+# PrefillProgress is not on the v0.36.0 tag. This revision still carries
+# PromptInfo.media, which the gRPC EPD handoff reads from the encoder.
+# TODO: Replace this pin with the first vllm-proto release that includes PrefillProgress.
+vllm-proto = { git = "https://github.com/vllm-project/vllm", rev = "d1f09404cf1272932d6f2f8f00c2404b68b3a709" }
 prost = "0.14"
 # `kv_transfer_params` is a protobuf `Struct`.
 prost-types = "0.14"
 # Rust crates in the vLLM tree (not pip). Unpublished on crates.io; Cargo
 # finds the package by name under rust/src/. Override with a path patch
 # to a local checkout if you already have the rust workspace.
-vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
-vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.30.0" }
+vllm-chat = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+vllm-engine-core-client = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+vllm-parser = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+xgrammar-structural-tag = "0.5.1"
+semver = "1"
+vllm-tokenizer = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+vllm-text = { git = "https://github.com/vllm-project/vllm", tag = "v0.36.0" }
+# Same revision the v0.36.0 worker workspace pins. `media_marker` maps the
+# router `MediaModality` onto this crate's `Modality`.
+llm-multimodal = { git = "https://github.com/smg-project/smg", rev = "f23bf087be275375580718c57067d5ad5e66fc49", default-features = false }
 
 [features]
 # Every Rust test file is gated on these. `cargo test` compiles a group
@@ -124,7 +141,7 @@ ready = []
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
 
 [dev-dependencies]
-tokio = { version = "1.42.0", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 libc = "0.2"
 criterion = { version = "0.5", features = ["html_reports"] }
 tower = { version = "0.5", features = ["util"] }
@@ -166,6 +183,10 @@ path = "benches/otel_disabled_path.rs"
 # Adding a file there requires a matching [[test]] entry; pre-commit hook
 # check-rust-tests enforces that.
 [[test]]
+name = "queue_timeout_http_test"
+path = "tests/rust/queue_timeout_http_test.rs"
+
+[[test]]
 name = "worker_canary"
 path = "tests/rust/worker_canary.rs"
 
@@ -202,12 +223,24 @@ name = "grpc_frontend_l0"
 path = "tests/rust/grpc_frontend_l0.rs"
 
 [[test]]
+name = "grpc_chat_output"
+path = "tests/rust/grpc_chat_output.rs"
+
+[[test]]
 name = "grpc_frontend_l1"
 path = "tests/rust/grpc_frontend_l1.rs"
 
 [[test]]
+name = "grpc_epd_routing"
+path = "tests/rust/grpc_epd_routing.rs"
+
+[[test]]
 name = "grpc_pd_routing"
 path = "tests/rust/grpc_pd_routing.rs"
+
+[[test]]
+name = "grpc_session_affinity"
+path = "tests/rust/grpc_session_affinity.rs"
 
 [[test]]
 name = "grpc_policy_routing"
@@ -222,8 +255,16 @@ name = "peer_fetch_shadow"
 path = "tests/rust/peer_fetch_shadow.rs"
 
 [[test]]
+name = "messages_api_test"
+path = "tests/rust/messages_api_test.rs"
+
+[[test]]
 name = "otel_config_test"
 path = "tests/rust/otel_config_test.rs"
+
+[[test]]
+name = "kv_decision_trace_test"
+path = "tests/rust/kv_decision_trace_test.rs"
 
 [[test]]
 name = "otel_disabled_path_test"
@@ -302,12 +343,28 @@ name = "test_pd_warm_remote"
 path = "tests/rust/test_pd_warm_remote.rs"
 
 [[test]]
+name = "test_pd_compatibility"
+path = "tests/rust/test_pd_compatibility.rs"
+
+[[test]]
+name = "test_pd_error_observability"
+path = "tests/rust/test_pd_error_observability.rs"
+
+[[test]]
+name = "test_pd_error_passthrough"
+path = "tests/rust/test_pd_error_passthrough.rs"
+
+[[test]]
 name = "test_pd_program_scheduling"
 path = "tests/rust/test_pd_program_scheduling.rs"
 
 [[test]]
 name = "test_pd_routing"
 path = "tests/rust/test_pd_routing.rs"
+
+[[test]]
+name = "test_program_boundaries"
+path = "tests/rust/test_program_boundaries.rs"
 
 [[test]]
 name = "test_prompt_input"
@@ -355,3 +412,9 @@ codegen-units = 1
 [profile.dev-opt]
 inherits = "dev"
 opt-level = 1
+
+# Partial matching for vllm-parser's hf parser. The crates.io 0.2.11 release
+# does not have it yet (BurntSushi/rust-pcre2#12). Same revision the v0.36.0
+# worker workspace patches.
+[patch.crates-io]
+pcre2 = { git = "https://github.com/vllm-project/rust-pcre2", rev = "bb2f377c9f919c881860c210fad8375945c90d43" }

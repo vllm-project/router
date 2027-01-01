@@ -75,24 +75,27 @@ mod consumer_2xx_with_stalled_or_invalid_body {
     /// is never called.
     #[tokio::test]
     async fn sequential_e_p_d() {
-        for (mode, error) in [
+        const PROTOCOL: &str = "Upstream prefill response did not satisfy the required protocol.";
+        const TRANSPORT: &str = "Unable to communicate with the upstream prefill service.";
+        for (mode, status, error) in [
             (
                 Mode::StallBodyInvalidJson,
-                "Failed to parse prefill response as JSON",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PROTOCOL,
             ),
-            (Mode::StallBodyWithoutKv, "refusing metadata-only decode"),
-            (Mode::BreakBody, "Failed to read response body"),
+            (
+                Mode::StallBodyWithoutKv,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                PROTOCOL,
+            ),
+            (Mode::BreakBody, StatusCode::BAD_GATEWAY, TRANSPORT),
         ] {
             let (mut rig, client) = p_body_stalled(Path::SplitPdSequential, mode).await;
             // While P's body stalls, D waits.
             rig.decode.expect_no_request();
             rig.consumer.release();
             let response = answer(client).await;
-            assert_eq!(
-                response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client] {mode:?}"
-            );
+            assert_eq!(response.status(), status, "[client] {mode:?}");
             let text = text(response).await;
             assert!(text.contains(error), "[client] {text}");
             rig.expect_cancel().await;
@@ -143,12 +146,12 @@ mod consumer_2xx_with_stalled_or_invalid_body {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::BAD_GATEWAY,
                 "[client] P's read error, although D answered"
             );
             let text = text(response).await;
             assert!(
-                text.contains("Failed to read response body"),
+                text.contains("Unable to communicate with the upstream prefill service."),
                 "[client] {text}"
             );
             rig.expect_cancel().await;
@@ -243,11 +246,14 @@ mod decode_disconnect {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client]"
+                StatusCode::BAD_GATEWAY,
+                "[client] transport error"
             );
             let text = text(response).await;
-            assert!(text.contains("Decode request failed"), "[client] {text}");
+            assert!(
+                text.contains("Unable to communicate with the upstream decode service."),
+                "[client] {text}"
+            );
             // P has used the embeddings, and the guard was disarmed before D
             // was sent: no EC cancel. What happens to P's KV is a separate
             // question.
@@ -275,11 +281,14 @@ mod decode_disconnect {
             let response = answer(client).await;
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "[client]"
+                StatusCode::BAD_GATEWAY,
+                "[client] transport error"
             );
             let text = text(response).await;
-            assert!(text.contains("Decode request failed"), "[client] {text}");
+            assert!(
+                text.contains("Unable to communicate with the upstream decode service."),
+                "[client] {text}"
+            );
             // P answered 2xx, so the guard was disarmed after the join.
             rig.expect_no_cancel().await;
         }
@@ -389,5 +398,90 @@ mod client_drop_races_the_handoff {
             rig.decode.expect_aborted().await;
             rig.expect_no_cancel().await;
         }
+    }
+}
+
+/// An early encoder failure while a sibling encoder is still blocked.
+mod early_encoder_failure_with_blocked_sibling {
+    use super::*;
+
+    /// The error status that the failing encoder sends. The router does not make
+    /// this status itself, so a client that gets it has the encoder's status.
+    const ERROR_STATUS: StatusCode = StatusCode::INSUFFICIENT_STORAGE;
+
+    /// E0 fails while E1 is blocked. Both encoders hold at a gate until both
+    /// have the request, so the failure comes after E1 has its request. The
+    /// failure ends the request: the router closes E1's connection, and the
+    /// armed guard cancels both transfers.
+    async fn failure_ends_the_request(path: Path) {
+        let mut rig = Rig::new(path).await;
+        rig.e0.set_mode(Mode::HoldThenFailWithStatus(ERROR_STATUS));
+        rig.e1.set_mode(Mode::HoldThenReply);
+        let mut client = rig.send(two_images());
+        rig.e0.wait_requests(1).await;
+        rig.e1.wait_requests(1).await;
+        expect_waiting(&mut client).await;
+        rig.expect_no_cancel().await;
+        rig.e1.expect_open(1);
+        rig.e0.release();
+        let response = answer(client).await;
+        assert_eq!(response.status(), ERROR_STATUS, "[client] E0's error");
+        rig.e1.expect_aborted().await;
+        rig.expect_cancel().await;
+        rig.consumer.expect_no_request();
+        rig.decode.expect_no_request();
+    }
+
+    #[tokio::test]
+    async fn regular_e_pd() {
+        failure_ends_the_request(Path::CombinedPd).await;
+    }
+
+    #[tokio::test]
+    async fn sequential_e_p_d() {
+        failure_ends_the_request(Path::SplitPdSequential).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_nixl() {
+        failure_ends_the_request(Path::SplitPdConcurrent).await;
+    }
+
+    /// The first error in time ends the request, not the first in batch
+    /// order: E1 fails while E0 (batch 0) still holds, and the router does
+    /// not wait for E0.
+    async fn first_error_in_time_wins(path: Path) {
+        let mut rig = Rig::new(path).await;
+        rig.e0.set_mode(Mode::HoldThenReply);
+        rig.e1.set_mode(Mode::HoldThenFailWithStatus(ERROR_STATUS));
+        let client = rig.send(two_images());
+        rig.e0.wait_requests(1).await;
+        rig.e1.wait_requests(1).await;
+        rig.e1.release();
+        let response = answer(client).await;
+        assert_eq!(
+            response.status(),
+            ERROR_STATUS,
+            "[client] E1's error, while E0 still holds"
+        );
+        rig.e0.expect_aborted().await;
+        rig.expect_cancel().await;
+        rig.consumer.expect_no_request();
+        rig.decode.expect_no_request();
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_regular_e_pd() {
+        first_error_in_time_wins(Path::CombinedPd).await;
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_sequential_e_p_d() {
+        first_error_in_time_wins(Path::SplitPdSequential).await;
+    }
+
+    #[tokio::test]
+    async fn first_error_in_time_wins_concurrent_nixl() {
+        first_error_in_time_wins(Path::SplitPdConcurrent).await;
     }
 }

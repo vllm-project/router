@@ -54,15 +54,28 @@ def kv_st_runtime(tmp_path_factory):
     )
     # Full metadata can try to download unused cross-target/dev dependencies,
     # even after a successful binary build. Read the locked registry version
-    # directly and reuse the sources Cargo already unpacked for that build.
+    # or Git revision and reuse the sources Cargo unpacked for that build.
     with (repo / "Cargo.lock").open("rb") as lock_file:
         packages = tomllib.load(lock_file)["package"]
-    versions = [p["version"] for p in packages if p["name"] == "vllm-proto"]
-    assert len(versions) == 1, "Expected one locked vllm-proto version"
+    locked = [p for p in packages if p["name"] == "vllm-proto"]
+    assert len(locked) == 1, "Expected one locked vllm-proto package"
+    proto = locked[0]
     cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-    sources = list(
-        (cargo_home / "registry" / "src").glob(f"*/vllm-proto-{versions[0]}")
-    )
+    if proto["source"].startswith("git+"):
+        revision = proto["source"].rsplit("#", 1)[1]
+        checkouts = cargo_home / "git" / "checkouts"
+        # Cargo abbreviates the checkout name. Verify the full locked commit.
+        sources = []
+        for path in checkouts.glob(f"vllm-*/{revision[:7]}*/rust/proto"):
+            head = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=path, text=True
+            )
+            if head.strip() == revision:
+                sources.append(path)
+    else:
+        sources = list(
+            (cargo_home / "registry" / "src").glob(f"*/vllm-proto-{proto['version']}")
+        )
     assert sources, "Build the router first to unpack its locked vllm-proto crate"
     proto_dir = sources[0]
     target = Path(metadata["target_directory"])
