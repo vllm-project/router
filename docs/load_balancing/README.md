@@ -238,10 +238,15 @@ Keep `GET /load` for `@rank` workers.
 
 The score is the same as above: the sample plus the net increase in this
 router's in-flight requests since it was taken, and never less than the local
-in-flight count. It is an estimate between polls, not an exact queue size. The
-router uses the local count alone when a scrape fails, the two series are
-missing or ambiguous (for example, several engines behind one URL), the sample
-is 10 seconds old, or the worker was replaced. A failed scrape logs a warning.
+in-flight count. It is an estimate between polls, not an exact queue size.
+
+A scrape fails when the worker does not answer in time or the two series are
+missing or ambiguous (for example, several engines behind one URL). The router
+logs a warning and keeps that worker's last sample until it is 10 seconds old. A
+replaced worker starts without a sample. If either of the two selected workers
+has no valid sample, both are compared by local in-flight count, as sampled and
+local counts do not cover the same requests. A worker that never reports gauges
+therefore loses the benefit of the flag in every comparison it takes part in.
 
 Each scrape uses the worker's registered credentials and is limited to 2 seconds
 and 4 MiB, with at most eight running at once. A sample is used as soon as its

@@ -10467,14 +10467,19 @@ async fn scheduler_gauges_route_external_load_and_recover_from_missing_metrics()
             );
         }
         let phases = if enabled {
-            vec![(BUSY, "b"), ("# missing gauges\n", "a"), (BUSY, "b")]
+            // A failed scrape keeps the last sample, so A must not look idle.
+            vec![(BUSY, "b"), ("# missing gauges\n", "b"), (IDLE, "a")]
         } else {
             vec![(BUSY, "a")]
         };
         for (metrics, expected_worker) in phases {
             if enabled {
                 a_metrics.send(metrics.to_string()).unwrap();
-                let expected_load = if metrics == BUSY { Some(&6) } else { None };
+                let expected_load = match metrics {
+                    BUSY => Some(&6),
+                    IDLE => Some(&0),
+                    _ => None,
+                };
                 drop(
                     tokio::time::timeout(
                         Duration::from_secs(3),

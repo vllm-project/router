@@ -128,9 +128,12 @@ pub(super) async fn monitor(
                 worker.dp_rank().is_none() && !crate::backend::is_grpc_url(worker.url())
             })
             .collect::<Vec<_>>();
-        let urls = workers.iter().map(|w| w.url()).collect::<HashSet<_>>();
-        loads.retain(|url, _| urls.contains(url.as_str()));
-        policy.retain_scheduler_gauges(|url| loads.contains_key(url));
+        let urls = workers
+            .iter()
+            .map(|w| w.url().to_string())
+            .collect::<HashSet<_>>();
+        loads.retain(|url, _| urls.contains(url));
+        policy.retain_scheduler_gauges(|url| urls.contains(url));
         let scrapes = workers
             .into_iter()
             .map(|worker| sample_worker(&registry, &client, worker))
@@ -158,9 +161,9 @@ pub(super) async fn monitor(
                     tracing::warn!(
                         worker_url = worker.url(),
                         %error,
-                        "Scheduler-gauge scrape failed; using local in-flight load"
+                        "Scheduler-gauge scrape failed; keeping the last sample until it expires"
                     );
-                    None
+                    continue;
                 }
                 None => {
                     loads.remove(worker.url());
@@ -181,6 +184,10 @@ mod tests {
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
     use axum::{body::Body, http::HeaderMap, response::Response, routing::get};
+
+    fn gauge_load(policy: &PowerOfTwoPolicy, worker: &Arc<dyn Worker>) -> isize {
+        policy.pair_loads(worker.as_ref(), worker.as_ref())[0]
+    }
 
     const VALID: &str = "vllm:num_requests_running 6\nvllm:num_requests_waiting 2\n";
 
@@ -286,7 +293,7 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let registry = Arc::new(WorkerRegistry::new());
-        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let policy = Arc::new(PowerOfTwoPolicy::new());
         let (tx, mut rx) = watch::channel(HashMap::new());
         let task = tokio::spawn(monitor(
             registry.clone(),
@@ -313,11 +320,6 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         let sampled: Arc<dyn Worker> = Arc::new(BasicWorker::new(url.clone(), WorkerType::Regular));
         registry.register(sampled.clone());
-        // Unregistered, so it only has router-local load.
-        let local: Arc<dyn Worker> =
-            Arc::new(BasicWorker::new("http://local".into(), WorkerType::Regular));
-        local.increment_load();
-        let workers = [sampled, local];
         drop(
             tokio::time::timeout(
                 Duration::from_secs(2),
@@ -327,7 +329,7 @@ mod tests {
             .unwrap()
             .unwrap(),
         );
-        assert_eq!(policy.select_worker(&workers, None), Some(1));
+        assert_eq!(gauge_load(&policy, &sampled), 8);
         registry.remove_by_url(&url);
         drop(
             tokio::time::timeout(Duration::from_secs(2), rx.wait_for(HashMap::is_empty))
@@ -336,8 +338,8 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(
-            policy.select_worker(&workers, None),
-            Some(0),
+            gauge_load(&policy, &sampled),
+            0,
             "the policy must drop a removed worker's sample"
         );
         drop(rx);
@@ -345,6 +347,50 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn scheduler_gauges_keep_the_last_sample_when_scrapes_fail() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let app = axum::Router::new().route(
+            "/metrics",
+            get(move || {
+                let first = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                async move {
+                    first
+                        .then_some(VALID)
+                        .ok_or(http::StatusCode::SERVICE_UNAVAILABLE)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let registry = Arc::new(WorkerRegistry::new());
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(url, WorkerType::Regular));
+        registry.register(worker.clone());
+        let policy = Arc::new(PowerOfTwoPolicy::new());
+        let (tx, rx) = watch::channel(HashMap::new());
+        let task = tokio::spawn(monitor(
+            registry,
+            policy.clone(),
+            reqwest::Client::new(),
+            Duration::from_millis(20),
+            tx,
+        ));
+        // The fourth request starts after two failed rounds have finished.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hits.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(gauge_load(&policy, &worker), 8);
+        drop(rx);
+        task.await.unwrap();
         server.abort();
     }
 
@@ -378,13 +424,7 @@ mod tests {
         let busy: Arc<dyn Worker> = Arc::new(BasicWorker::new(busy_url, WorkerType::Regular));
         registry.register(busy.clone());
         registry.register(Arc::new(BasicWorker::new(slow_url, WorkerType::Regular)));
-        // Unregistered, so it only has router-local load.
-        let local: Arc<dyn Worker> =
-            Arc::new(BasicWorker::new("http://local".into(), WorkerType::Regular));
-        for _ in 0..3 {
-            local.increment_load();
-        }
-        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let policy = Arc::new(PowerOfTwoPolicy::new());
         let (tx, rx) = watch::channel(HashMap::new());
         let task = tokio::spawn(monitor(
             registry,
@@ -393,9 +433,8 @@ mod tests {
             Duration::from_secs(60),
             tx,
         ));
-        let workers = [busy, local];
         tokio::time::timeout(Duration::from_secs(1), async {
-            while policy.select_worker(&workers, None) != Some(1) {
+            while gauge_load(&policy, &busy) != 6 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
@@ -442,7 +481,7 @@ mod tests {
         for worker in &workers {
             registry.register(worker.clone());
         }
-        let policy: Arc<dyn LoadBalancingPolicy> = Arc::new(PowerOfTwoPolicy::new());
+        let policy = Arc::new(PowerOfTwoPolicy::new());
         let (tx, mut rx) = watch::channel(HashMap::new());
         let task = tokio::spawn(monitor(
             registry.clone(),
@@ -480,10 +519,6 @@ mod tests {
             started,
             "a retired queued registration must not be scraped"
         );
-        // Unregistered, so it only has router-local load.
-        let local: Arc<dyn Worker> =
-            Arc::new(BasicWorker::new("http://local".into(), WorkerType::Regular));
-        local.increment_load();
         let loads = rx.borrow().clone();
         for (index, worker) in workers.iter().enumerate() {
             let is_retired = retired.contains(&index);
@@ -494,8 +529,8 @@ mod tests {
             );
             // The retired object itself would match a sample published for it.
             assert_eq!(
-                policy.select_worker(&[worker.clone(), local.clone()], None),
-                Some(if is_retired { 0 } else { 1 }),
+                gauge_load(&policy, worker),
+                if is_retired { 0 } else { 8 },
                 "policy sample for worker {index}"
             );
         }
