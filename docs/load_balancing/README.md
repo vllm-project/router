@@ -204,7 +204,7 @@ vllm-router --policy power_of_two --worker-urls http://worker1:8000,http://worke
 3. Route to the worker with lower load
 4. With `--session-affinity hard` or `soft`, a returning session stays on the worker that first served it while the pin holds
 
-Worker-reported load is vLLM `GET /load` (`server_load`). Stock vLLM returns
+By default, worker-reported load is vLLM `GET /load` (`server_load`). Stock vLLM returns
 `{"server_load": 0}` unless each HTTP worker is started with
 `--enable-server-load-tracking`. The router discards an all-zero poll and
 uses its local in-flight counts. With tracking enabled, `server_load`
@@ -212,6 +212,46 @@ already includes this router's in-flight requests, so the score adds only
 the later local delta (not the full local counter). Ranked DP URLs still
 add the per-rank local counter to the node-wide sample. `grpc://` workers
 have no `/load`; they use local counts only.
+
+### Load from worker metrics
+
+`--power-of-two-use-metrics` reads the load from each worker's `/metrics`
+instead of `GET /load`:
+
+```bash
+vllm-router --policy power_of_two --power-of-two-use-metrics \
+  --worker-urls http://worker1:8000 http://worker2:8000
+```
+
+Both sources can see requests from other routers and direct clients. The flag
+replaces the `/load` poll; the two are never combined.
+
+| | `GET /load` (default) | `--power-of-two-use-metrics` |
+|---|---|---|
+| Reported load | `server_load` | `vllm:num_requests_running` + `vllm:num_requests_waiting` |
+| Worker setup | `--enable-server-load-tracking` | Engine metrics enabled, the vLLM default |
+| Poll interval from either CLI | `--worker-startup-check-interval` (30 s) | 5 s |
+| `@rank` workers | Node-wide load plus the per-rank local count | Local counts only |
+
+Use the flag when workers run without load tracking or need fresher samples.
+Keep `GET /load` for `@rank` workers.
+
+The score is the same as above: the sample plus the net increase in this
+router's in-flight requests since it was taken, and never less than the local
+in-flight count. It is an estimate between polls, not an exact queue size.
+
+A scrape fails when the worker does not answer in time or the two series are
+missing or ambiguous (for example, several engines behind one URL). The router
+logs a warning and keeps that worker's last sample until it is 10 seconds old. A
+replaced worker starts without a sample. If either of the two selected workers
+has no valid sample, both are compared by local in-flight count, as sampled and
+local counts do not cover the same requests. A worker that never reports gauges
+therefore loses the benefit of the flag in every comparison it takes part in.
+
+Each scrape uses the worker's registered credentials and is limited to 2 seconds
+and 4 MiB, with at most eight running at once. A sample is used as soon as its
+scrape completes. The flag is rejected with P/D, gRPC, IGW or Program scheduling.
+In Python, pass `power_of_two_use_metrics=True`.
 
 ### Best For
 

@@ -4,14 +4,49 @@ use super::{get_healthy_worker_indices, LoadBalancingPolicy, RequestHeaders};
 use crate::core::Worker;
 use rand::Rng;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
+use std::time::Duration;
+use tokio::time::Instant;
 use tracing::info;
 
-/// Sampled `GET /load` plus the local in-flight count at that sample.
+/// Worker-reported load plus the local in-flight count at that sample.
 #[derive(Clone, Copy, Debug)]
 struct SampledLoad {
     server_load: isize,
     local_at_sample: isize,
+}
+
+impl SampledLoad {
+    /// The sample already includes this router's in-flight requests. Add only
+    /// admissions since the sample, and never score below the live local
+    /// counter (tracking-off zeros, mixed pools, lagging samples).
+    fn score(self, local: isize) -> isize {
+        let delta = (local - self.local_at_sample).max(0);
+        self.server_load.saturating_add(delta).max(local)
+    }
+}
+
+pub(crate) const SCHEDULER_GAUGE_MAX_AGE: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+pub(crate) struct SchedulerGaugeLoad {
+    worker: Weak<dyn Worker>,
+    sample: SampledLoad,
+    observed_at: Instant,
+}
+
+impl SchedulerGaugeLoad {
+    /// Pair a completed scrape with the worker's current local in-flight count.
+    pub(crate) fn new(worker: &Arc<dyn Worker>, load: isize, observed_at: Instant) -> Self {
+        Self {
+            worker: Arc::downgrade(worker),
+            sample: SampledLoad {
+                server_load: load,
+                local_at_sample: worker.load() as isize,
+            },
+            observed_at,
+        }
+    }
 }
 
 /// Power-of-two choices policy
@@ -22,17 +57,81 @@ struct SampledLoad {
 pub struct PowerOfTwoPolicy {
     /// Cached load information from external monitoring
     cached_loads: RwLock<HashMap<String, SampledLoad>>,
+    scheduler_gauges: RwLock<Option<HashMap<String, SchedulerGaugeLoad>>>,
 }
 
 impl PowerOfTwoPolicy {
     pub fn new() -> Self {
         Self {
             cached_loads: RwLock::new(HashMap::new()),
+            scheduler_gauges: RwLock::new(None),
+        }
+    }
+
+    /// Score with scheduler gauges instead of `GET /load` samples.
+    pub(crate) fn enable_scheduler_gauges(&self) {
+        self.scheduler_gauges
+            .write()
+            .expect("scheduler gauge lock")
+            .get_or_insert_default();
+    }
+
+    /// Replace one worker's sample, or drop it once the worker has retired.
+    pub(crate) fn set_scheduler_gauge(&self, url: &str, sample: Option<SchedulerGaugeLoad>) {
+        let mut gauges = self.scheduler_gauges.write().expect("scheduler gauge lock");
+        let gauges = gauges.get_or_insert_default();
+        match sample {
+            Some(sample) => {
+                gauges.insert(url.to_string(), sample);
+            }
+            None => {
+                gauges.remove(url);
+            }
+        }
+    }
+
+    pub(crate) fn retain_scheduler_gauges(&self, keep: impl Fn(&str) -> bool) {
+        if let Some(gauges) = self
+            .scheduler_gauges
+            .write()
+            .expect("scheduler gauge lock")
+            .as_mut()
+        {
+            gauges.retain(|url, _| keep(url));
+        }
+    }
+
+    /// Loads of two candidates, on the same basis.
+    ///
+    /// A gauge covers every client but the local count covers only this router.
+    /// Comparing one with the other would make a busy worker whose scrape
+    /// failed look idle, so both use local counts unless both have a sample.
+    pub(crate) fn pair_loads(&self, a: &dyn Worker, b: &dyn Worker) -> [isize; 2] {
+        let gauges = self.scheduler_gauges.read().expect("scheduler gauge lock");
+        let Some(gauges) = gauges.as_ref() else {
+            return [a, b].map(|worker| self.get_worker_load(worker));
+        };
+        let score = |worker: &dyn Worker| {
+            gauges
+                .get(worker.url())
+                .filter(|gauge| {
+                    gauge.observed_at.elapsed() < SCHEDULER_GAUGE_MAX_AGE
+                        && gauge
+                            .worker
+                            .upgrade()
+                            .is_some_and(|sampled| std::ptr::addr_eq(sampled.as_ref(), worker))
+                })
+                .map(|gauge| gauge.sample.score(worker.load() as isize))
+        };
+        match (score(a), score(b)) {
+            (Some(a), Some(b)) => [a, b],
+            _ => [a, b].map(|worker| worker.load() as isize),
         }
     }
 
     fn get_worker_load(&self, worker: &dyn Worker) -> isize {
         let local = worker.load() as isize;
+
         let Ok(loads) = self.cached_loads.read() else {
             return local;
         };
@@ -44,11 +143,7 @@ impl PowerOfTwoPolicy {
         if worker.url().contains('@') {
             return sample.server_load + local;
         }
-        // vLLM `server_load` already includes this router's in-flight
-        // requests. Add only admissions since the sample, and never score
-        // below the live local counter (tracking-off zeros, mixed pools).
-        let delta = (local - sample.local_at_sample).max(0);
-        (sample.server_load + delta).max(local)
+        sample.score(local)
     }
 
     fn select_from_two_choices(
@@ -70,8 +165,8 @@ impl PowerOfTwoPolicy {
         let worker_idx2 = healthy_indices[idx2];
 
         // Compare loads and select the less loaded one
-        let load1 = self.get_worker_load(workers[worker_idx1].as_ref());
-        let load2 = self.get_worker_load(workers[worker_idx2].as_ref());
+        let [load1, load2] =
+            self.pair_loads(workers[worker_idx1].as_ref(), workers[worker_idx2].as_ref());
 
         // Log selection for debugging
         let selected_idx = if load1 <= load2 {
@@ -160,6 +255,162 @@ impl Default for PowerOfTwoPolicy {
 mod tests {
     use super::*;
     use crate::core::{BasicWorker, WorkerRegistry, WorkerType};
+
+    fn gauge_load(policy: &PowerOfTwoPolicy, worker: &dyn Worker) -> isize {
+        policy.pair_loads(worker, worker)[0]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduler_gauges_do_not_double_count_and_expire_to_local_load() {
+        let policy = PowerOfTwoPolicy::new();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://worker".into(),
+            WorkerType::Regular,
+        ));
+        for _ in 0..3 {
+            worker.increment_load();
+        }
+        let set = |load| {
+            let sample = SchedulerGaugeLoad::new(&worker, load, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
+        };
+        set(8);
+        assert_eq!(
+            gauge_load(&policy, worker.as_ref()),
+            8,
+            "sample already includes local requests"
+        );
+        set(0);
+        assert_eq!(
+            gauge_load(&policy, worker.as_ref()),
+            3,
+            "local load is a lower bound"
+        );
+        set(8);
+        tokio::time::advance(SCHEDULER_GAUGE_MAX_AGE).await;
+        assert_eq!(
+            gauge_load(&policy, worker.as_ref()),
+            3,
+            "stale sample must not persist"
+        );
+        set(8);
+        let replacement = BasicWorker::new(worker.url().to_string(), WorkerType::Regular);
+        assert_eq!(
+            gauge_load(&policy, &replacement),
+            0,
+            "a replacement cannot inherit a sample"
+        );
+        policy.set_scheduler_gauge(worker.url(), None);
+        assert_eq!(
+            gauge_load(&policy, worker.as_ref()),
+            3,
+            "a dropped sample uses local load"
+        );
+    }
+
+    #[test]
+    fn scheduler_gauges_update_one_worker_without_changing_others() {
+        let policy = PowerOfTwoPolicy::new();
+        let [a, b]: [Arc<dyn Worker>; 2] = ["http://a", "http://b"]
+            .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
+        let set = |worker: &Arc<dyn Worker>, load| {
+            let sample = SchedulerGaugeLoad::new(worker, load, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
+        };
+        let loads = || [&a, &b].map(|worker| gauge_load(&policy, worker.as_ref()));
+
+        set(&a, 6);
+        set(&b, 8);
+        assert_eq!(loads(), [6, 8]);
+        set(&a, 2);
+        assert_eq!(loads(), [2, 8]);
+        policy.set_scheduler_gauge(a.url(), None);
+        assert_eq!(loads(), [0, 8], "dropping a sample affects only its worker");
+        set(&a, 6);
+        policy.retain_scheduler_gauges(|url| url == a.url());
+        assert_eq!(loads(), [6, 0], "a removed worker loses its sample");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduler_gauges_trace_shared_router_and_direct_traffic() {
+        let policy = PowerOfTwoPolicy::new();
+        let worker: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+            "http://worker".into(),
+            WorkerType::Regular,
+        ));
+        let poll = |running_plus_waiting| {
+            let sample = SchedulerGaugeLoad::new(&worker, running_plus_waiting, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
+        };
+        let load = || gauge_load(&policy, worker.as_ref());
+
+        // One router request and two direct requests are in the poll.
+        worker.increment_load();
+        poll(3);
+        assert_eq!(load(), 3, "router request is not counted twice");
+
+        // The router request completes before the next poll.
+        worker.decrement_load();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(load(), 3, "sample is held until the next poll");
+
+        poll(2);
+        assert_eq!(load(), 2, "next poll drops the completed request");
+
+        // A router arrival between polls is added to the older sample.
+        worker.increment_load();
+        assert_eq!(load(), 3, "one admission since the sample");
+        poll(3);
+        assert_eq!(load(), 3, "next poll does not count it twice");
+
+        // Direct traffic drains; local accounting remains a lower bound.
+        poll(1);
+        assert_eq!(load(), 1);
+        poll(0);
+        assert_eq!(load(), 1, "local in-flight load exceeds a lagging zero");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduler_gauges_compare_local_loads_unless_both_workers_have_a_sample() {
+        let policy = PowerOfTwoPolicy::new();
+        let workers: [Arc<dyn Worker>; 2] = ["http://a", "http://b"]
+            .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
+        workers[0].increment_load();
+        let poll = |index: usize, load| {
+            let worker = &workers[index];
+            let sample = SchedulerGaugeLoad::new(worker, load, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
+        };
+
+        // Without a sample, A's local 1 must not be compared with B's sampled 3.
+        poll(1, 3);
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+
+        poll(0, 2);
+        assert_eq!(policy.select_worker(&workers, None), Some(0));
+
+        // A's sample expires while B keeps reporting.
+        tokio::time::advance(SCHEDULER_GAUGE_MAX_AGE).await;
+        poll(1, 3);
+        assert_eq!(policy.select_worker(&workers, None), Some(1));
+    }
+
+    #[test]
+    fn scheduler_gauges_balance_a_burst_between_polls() {
+        let policy = PowerOfTwoPolicy::new();
+        let workers: [Arc<dyn Worker>; 2] = ["http://a", "http://b"]
+            .map(|url| Arc::new(BasicWorker::new(url.into(), WorkerType::Regular)) as _);
+        // All sampled load comes from other clients.
+        for (worker, load) in workers.iter().zip([20, 22]) {
+            let sample = SchedulerGaugeLoad::new(worker, load, Instant::now());
+            policy.set_scheduler_gauge(worker.url(), Some(sample));
+        }
+        for _ in 0..10 {
+            let selected = policy.select_worker(&workers, None).unwrap();
+            workers[selected].increment_load();
+        }
+        assert_eq!([workers[0].load(), workers[1].load()], [6, 4]);
+    }
 
     #[test]
     fn test_power_of_two_selection() {
