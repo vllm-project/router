@@ -3692,7 +3692,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_decode_initial_preparation_obeys_lease_deadline() {
+        check_decode_preparation_deadline(true).await;
+    }
+
+    #[tokio::test]
     async fn deferred_decode_retry_preparation_obeys_deadline() {
+        check_decode_preparation_deadline(false).await;
+    }
+
+    async fn check_decode_preparation_deadline(initial: bool) {
         use crate::config::PolicyConfig;
         use crate::policies::PolicyFactory;
         let entered = Arc::new(tokio::sync::Semaphore::new(0));
@@ -3764,12 +3773,21 @@ mod tests {
         admission.attempt.finish_prefill();
         admission.attempt.prefill_completed(PdHeldKvMode::Prefill);
         let attempt = admission.attempt;
-        let committed = router
-            .runtime
-            .select_and_commit_decode(&attempt, &input, &request, None, false, None);
+        let lease_deadline =
+            initial.then(|| tokio::time::Instant::now() + Duration::from_millis(100));
+        let committed = router.runtime.select_and_commit_decode(
+            &attempt,
+            &input,
+            &request,
+            None,
+            false,
+            lease_deadline,
+        );
         tokio::pin!(committed);
-        // Poll to the first retry sleep before introducing the new worker.
-        assert!(futures_util::poll!(committed.as_mut()).is_pending());
+        if !initial {
+            // Poll to the first retry sleep before introducing the new worker.
+            assert!(futures_util::poll!(committed.as_mut()).is_pending());
+        }
         router.runtime.pd_router.worker_registry.register(d);
         let result = tokio::time::timeout(Duration::from_millis(500), committed)
             .await
@@ -3777,8 +3795,11 @@ mod tests {
         assert!(matches!(result, Err(DecodeCommitError::NoEligibleWorker)));
         assert!(
             entered.try_acquire().is_ok(),
-            "the retry must prepare the new worker"
+            "selection must start preparing the new worker"
         );
+        if let Some(deadline) = lease_deadline {
+            assert!(tokio::time::Instant::now() >= deadline);
+        }
         assert!(attempt.decode_pending_commit());
         attempt.release();
         assert!(router.runtime.pd_router.pd_load.snapshot().is_empty());

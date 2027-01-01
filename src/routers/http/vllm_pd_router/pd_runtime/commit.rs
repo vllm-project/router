@@ -28,17 +28,22 @@ impl PdRuntime {
             tokens: input.decode_tokens.clone(),
             deadline: lease_deadline,
         };
-        match self
-            .try_commit_decode(
-                attempt,
-                input,
-                request,
-                headers,
-                pin_to_provisional,
-                &mut refresh,
-            )
-            .await
-        {
+        // A replacement worker can require token preparation even on the first attempt.
+        let initial = self.try_commit_decode(
+            attempt,
+            input,
+            request,
+            headers,
+            pin_to_provisional,
+            &mut refresh,
+        );
+        let result = match lease_deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, initial)
+                .await
+                .unwrap_or(Err(DecodeCommitError::NoEligibleWorker)),
+            None => initial.await,
+        };
+        match result {
             Err(DecodeCommitError::NoEligibleWorker) => {}
             result => return result,
         }
