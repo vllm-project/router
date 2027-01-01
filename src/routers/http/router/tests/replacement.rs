@@ -363,6 +363,7 @@ async fn check_load_only_affinity(reply: SourceReply) {
         workers[0].clone(),
         Some((receipt, None)),
         true,
+        None,
     ));
     let bound = || {
         kv_aware_ops(policy.as_ref())

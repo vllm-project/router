@@ -32,6 +32,8 @@ impl SessionRankScorer for ProgramPlacement<'_> {
             tokens: KvRequestTokens::Shared(Some(self.ids)),
             eligibility: None,
             cache_read_fallback: None,
+            // A recommendation is scored, not dispatched.
+            allow_transfer_plan: false,
         };
         let policy = self
             .router

@@ -1519,6 +1519,7 @@ fn kv_decode_policy() -> PolicyConfig {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.4,
         static_kv_event_sources: Default::default(),
+        peer_fetch: None,
     }
 }
 
@@ -1982,6 +1983,7 @@ async fn grpc_pd_kv_aware_prefers_the_prefill_holding_the_prefix() {
             kv_penalty_external: 0.6,
             kv_penalty_disk: 0.4,
             static_kv_event_sources: Default::default(),
+            peer_fetch: None,
         };
         let router = pd_router_with_kv_sources(
             &[&prefills[0], &prefills[1]],

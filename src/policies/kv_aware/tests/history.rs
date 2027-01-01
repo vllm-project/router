@@ -97,6 +97,7 @@ pub(super) fn history_input(tokens: KvRequestTokens<'_>) -> QualifiedKvInput<'_>
         tokens,
         eligibility: None,
         cache_read_fallback: None,
+        allow_transfer_plan: true,
     }
 }
 
@@ -119,7 +120,7 @@ pub(super) fn history_pick(
         Some(request),
     )
     .unwrap();
-    (receipt, observation)
+    (receipt.receipt, observation)
 }
 
 #[track_caller]
@@ -290,7 +291,7 @@ fn completion_history_requires_both_registration_and_request_opt_in() {
         assert_eq!(receipt.worker_index, 0);
         assert_eq!(trace.receipt.credited_tokens, Some(0));
         check_history_charge(&policy, &workers, &receipt, 4);
-        (receipt.decision, prediction, trace.receipt.outcome)
+        (receipt.receipt.decision, prediction, trace.receipt.outcome)
     };
 
     register(false);
@@ -357,12 +358,11 @@ fn completion_history_is_advisory_with_worker_specific_inputs() {
         let ordinary = ops
             .select_worker_with_qualified_inputs(
                 &workers,
-                tokens,
+                history_input(tokens),
                 lora_name,
                 cache_salt,
                 Some(&key),
                 &exclude_first,
-                None,
             )
             .unwrap();
         assert_eq!(ordinary.worker_index, 1, "{case}");
@@ -1065,6 +1065,7 @@ fn completion_history_rechecks_an_accepted_miss_after_same_stream_replay() {
                 tokens: KvRequestTokens::PerWorker(&inputs),
                 eligibility: None,
                 cache_read_fallback: None,
+                allow_transfer_plan: true,
             },
             SelectionIdentity::default(),
             excluded,

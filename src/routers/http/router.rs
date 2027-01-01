@@ -31,7 +31,9 @@ use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
 use crate::policies::regular::{LegacyText, RegularRequest};
 use crate::policies::KvRequestTokens;
-use crate::policies::{kv_aware_ops, HistoryPlugin, LoadBalancingPolicy, PolicyRegistry};
+use crate::policies::{
+    kv_aware_ops, HistoryPlugin, LoadBalancingPolicy, PeerEndpoint, PolicyRegistry,
+};
 use crate::program_core::{
     ArrivalTokenFacts, BackendObservationProvider, ProgramIdentity, ProgramSchedulerConfig,
     ProgramTarget, ScheduleError, TokenFactSource, TokenFacts, VllmMetricsObservationProvider,
@@ -143,6 +145,8 @@ struct TypedDispatch<'a> {
     /// Body to forward instead of `typed_req` (usage-injected HTTP stream).
     request_body: Option<serde_json::Value>,
     traffic: Option<UserTraffic>,
+    /// Active mode: the source this attempt's destination should fetch from.
+    peer_fetch: Option<PeerEndpoint>,
     /// Taken when the response body will report the outcome; otherwise the
     /// caller records it from the status.
     outcome: &'a mut Option<runtime::WorkerOutcome>,
@@ -1903,12 +1907,14 @@ impl Router {
                     load,
                     decision_trace,
                     history: observation,
+                    peer_fetch,
                 } = WorkerAttempt::start(
                     selection,
                     policy.as_ref(),
                     program_completion.is_some(),
                     pin.as_ref()
                         .is_some_and(|pin| pin.needs_request_load(policy.name())),
+                    route,
                 );
                 let history = history.zip(observation).map(|(capture, observation)| {
                     capture.bind(
@@ -1937,6 +1943,7 @@ impl Router {
                             history,
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
+                            peer_fetch,
                             outcome: &mut outcome,
                         },
                         program_completion,
@@ -2996,6 +3003,9 @@ impl RouterTrait for Router {
             cache_salt,
             affinity_key: keys.kv.as_ref(),
             cache_read_fallback,
+            // The proxy path does not inspect the body for prompt logprobs;
+            // `apply_peer_fetch` catches them before the request is sent.
+            allow_transfer_plan: true,
         };
         let destination = match &program_completion {
             Some(completion) => Destination::Program {
@@ -3041,6 +3051,7 @@ impl RouterTrait for Router {
             program_completion.is_some(),
             pin.as_ref()
                 .is_some_and(|pin| pin.needs_request_load(policy.name())),
+            path,
         );
         self.send_transparent_request(
             dispatch::TransparentDispatch {

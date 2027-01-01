@@ -1,6 +1,7 @@
 #![cfg(all(test, feature = "cpu", feature = "ready"))]
 
 use super::*;
+use crate::kv_index::StoreDiskContinuation;
 
 #[test]
 fn mixed_store_credit_prices_only_the_uncached_portion_of_each_tier() {

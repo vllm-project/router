@@ -4,7 +4,7 @@ use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
     runtime::{
         dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, OutcomeStream,
-        WorkerAttempt,
+        RequestLoadGuard, WorkerAttempt,
     },
     sse_forward_channel, HandOff, Router, TypedDispatch, DP_RANK_HEADER,
 };
@@ -13,9 +13,12 @@ use crate::core::worker_canary::UserTraffic;
 use crate::kv_index::observation::UnavailableReason;
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
+use crate::policies::{PeerEndpoint, PeerFetchRequestOutcome};
 use crate::routers::header_utils;
 use crate::routers::http::{
+    completion_route::CompletionRoute,
     dp_utils,
+    peer_fetch::{apply_peer_fetch, PeerFetchApply},
     program_adapter::{settle_grpc_response, ProgramCompletion, SseUsageStripper, StreamEnd},
     response_usage::{observe_json_response, observe_json_stream, observe_unavailable},
     usage_stream,
@@ -43,6 +46,39 @@ pub(super) struct TransparentDispatch<'a> {
 }
 
 impl Router {
+    /// Count an active-mode outcome; anything but `Applied` means the request
+    /// goes out without a fetch, so its source slot is freed right away.
+    fn record_peer_fetch(outcome: PeerFetchApply, load: &RequestLoadGuard) {
+        PeerFetchRequestOutcome::from(outcome).record();
+        if outcome != PeerFetchApply::Applied {
+            load.release_peer_fetch();
+        }
+    }
+
+    /// The body to send to the destination with peer fetch params added, built
+    /// from the client's original body for this attempt only. `None` when the
+    /// params were not added; the caller then sends the original body.
+    fn peer_fetch_body<T: serde::Serialize>(
+        typed_req: &T,
+        completion: Option<&CompletionRoute>,
+        source: &PeerEndpoint,
+        load: &RequestLoadGuard,
+    ) -> Option<serde_json::Value> {
+        // A raw Completion body is what the client sent byte for byte; parse
+        // that rather than the typed copy so nothing else about it changes.
+        let body = match completion.and_then(|completion| completion.raw_body.as_ref()) {
+            Some(raw) => serde_json::from_slice::<serde_json::Value>(raw).ok(),
+            None => serde_json::to_value(typed_req).ok(),
+        };
+        let Some(mut body) = body else {
+            Self::record_peer_fetch(PeerFetchApply::InvalidBody, load);
+            return None;
+        };
+        let outcome = apply_peer_fetch(&mut body, source);
+        Self::record_peer_fetch(outcome, load);
+        (outcome == PeerFetchApply::Applied).then_some(body)
+    }
+
     pub(super) async fn send_typed_request<T: serde::Serialize>(
         &self,
         typed_req: &T,
@@ -61,6 +97,7 @@ impl Router {
             history,
             request_body,
             traffic,
+            peer_fetch,
             outcome,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
@@ -170,7 +207,7 @@ impl Router {
                 };
 
                 // Parse the request body (or reuse the usage-injected body).
-                let json_val = match request_body
+                let mut json_val = match request_body
                     .clone()
                     .map(Ok)
                     .unwrap_or_else(|| serde_json::to_value(typed_req))
@@ -185,7 +222,9 @@ impl Router {
                     }
                 };
 
-                // Use the original json_val without modification
+                if let Some(source) = &peer_fetch {
+                    Self::record_peer_fetch(apply_peer_fetch(&mut json_val, source), &load);
+                }
 
                 let request_url = format!("{}{}", worker_url_prefix, route);
                 (
@@ -195,8 +234,20 @@ impl Router {
                 )
             } else {
                 let request_url = format!("{}{}", worker_url, route);
+                // A usage-injected body replaces `typed_req`, so the fetch params
+                // go on top of it; if they cannot be applied it is still sent.
+                let peer_body = peer_fetch
+                    .as_ref()
+                    .and_then(|source| match request_body.clone() {
+                        Some(mut body) => {
+                            let outcome = apply_peer_fetch(&mut body, source);
+                            Self::record_peer_fetch(outcome, &load);
+                            (outcome == PeerFetchApply::Applied).then_some(body)
+                        }
+                        None => Self::peer_fetch_body(typed_req, completion, source, &load),
+                    });
                 (
-                    if let Some(body) = request_body.as_ref() {
+                    if let Some(body) = peer_body.as_ref().or(request_body.as_ref()) {
                         self.client.post(&request_url).json(body)
                     } else if let Some(completion) = completion {
                         completion.forward_request(&self.client, &request_url, headers, typed_req)
@@ -404,6 +455,7 @@ impl Router {
 
             // Preserve headers for streaming response
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
+            let mut peer_output = load.peer_output_observer(status, &response_headers);
             if strip_usage {
                 // Filtering the injected usage changes the body length. Let
                 // the HTTP server frame the stream instead of forwarding the
@@ -445,6 +497,13 @@ impl Router {
                 {
                     match chunk {
                         Ok(bytes) => {
+                            if peer_output
+                                .as_mut()
+                                .is_some_and(|observer| observer.observe(&bytes))
+                            {
+                                peer_output = None;
+                                producer_load.release_peer_fetch();
+                            }
                             if track_first_frame {
                                 producer_load.begin_decode();
                             }
@@ -593,6 +652,7 @@ impl Router {
             load,
             decision_trace,
             history: _,
+            peer_fetch,
         } = attempt;
         let url = worker.endpoint_url(path);
         let kv_attempt = load.kv_attempt();
@@ -621,6 +681,19 @@ impl Router {
         } else {
             (body, None)
         };
+
+        // Active mode: only POST bodies on the generation routes carry
+        // `kv_transfer_params`. The source slot lives in `load`, freed at the
+        // first output event or when the response body ends.
+        let mut body = body;
+        if let Some(source) = &peer_fetch {
+            if *method == Method::POST {
+                Self::record_peer_fetch(apply_peer_fetch(&mut body, source), &load);
+            } else {
+                debug_assert!(false, "peer fetch planned for a non-POST request");
+                load.release_peer_fetch();
+            }
+        }
 
         debug!("Transparent proxy: forwarding to {}", url);
 
@@ -735,9 +808,15 @@ impl Router {
                     }
                 }
 
+                // A stream that holds a peer fetch slot is read by a task, which
+                // frees the slot at the first output whatever the client's pace.
+                let mut peer_output = load
+                    .peer_output_observer(status, response.headers())
+                    .filter(|_| is_stream);
+
                 // Only Program completion needs a full JSON buffer. Ordinary KV
                 // observation stays on the forwarding stream with a bounded copy.
-                if program_completion.is_none() {
+                if program_completion.is_none() && peer_output.is_none() {
                     let stream = OutcomeStream::new(response.bytes_stream(), outcome);
                     let body = match kv_attempt {
                         Some(attempt) if is_stream => Body::from_stream(
@@ -821,6 +900,7 @@ impl Router {
                         sse_forward_channel(self.sse_forward_stall_timeout, worker.url(), path);
                     let completion = status.is_success().then_some(program_completion).flatten();
                     let stream_end = StreamEnd::for_http_route(path);
+                    let producer_load = load.clone();
                     streaming_producer = Some(tokio::spawn(async move {
                         let mut stream = stream;
                         let mut stream_ok = true;
@@ -830,6 +910,13 @@ impl Router {
                         {
                             match chunk {
                                 Ok(bytes) => {
+                                    if peer_output
+                                        .as_mut()
+                                        .is_some_and(|observer| observer.observe(&bytes))
+                                    {
+                                        peer_output = None;
+                                        producer_load.release_peer_fetch();
+                                    }
                                     if let Some(completion) = &completion {
                                         completion.observe_sse_chunk(&bytes);
                                     }

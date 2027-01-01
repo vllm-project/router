@@ -16,6 +16,7 @@ mod pd_request_gate;
 pub mod pd_router;
 pub mod pd_types;
 mod pd_warm_remote;
+mod peer_fetch;
 mod producer_stream;
 mod program_adapter;
 mod response_usage;

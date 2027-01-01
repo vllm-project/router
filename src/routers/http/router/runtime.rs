@@ -7,14 +7,17 @@ use crate::core::{Worker, WorkerRegistry, WorkerType};
 use crate::kv_decision::{KvDecisionStage, KvDecisionTrace};
 use crate::kv_index::observation::{KvRouteAttempt, UnavailableReason};
 use crate::policies::{
-    regular::SelectedWorker, HistoryObservation, KvRequestSlot, LoadBalancingPolicy, ToolChatPrefix,
+    regular::SelectedWorker, HistoryObservation, KvRequestSlot, LoadBalancingPolicy, PeerEndpoint,
+    PeerFetchPermit, ToolChatPrefix,
 };
-use crate::routers::http::completion_output::{is_failed_completion, OpenAiSseOutcome};
+use crate::routers::http::completion_output::{
+    is_failed_completion, OpenAiSseOutcome, PeerFetchOutput, PeerFetchOutputObserver,
+};
 use crate::routers::http::producer_stream::ProducerStream;
 use crate::routers::http::response_usage::observe_unavailable;
 use axum::{
     body::{Body, Bytes},
-    http::StatusCode,
+    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
     response::Response,
 };
 use std::{
@@ -31,6 +34,9 @@ pub(super) struct WorkerAttempt {
     pub load: RequestLoadGuard,
     pub decision_trace: Option<KvDecisionTrace>,
     pub history: Option<HistoryObservation>,
+    /// Active mode: the source this attempt's destination should fetch from.
+    /// Its in-flight slot rides in `load`.
+    pub peer_fetch: Option<PeerEndpoint>,
 }
 
 pub(super) fn dispatch_span(trace: Option<&KvDecisionTrace>) -> tracing::Span {
@@ -40,30 +46,39 @@ pub(super) fn dispatch_span(trace: Option<&KvDecisionTrace>) -> tracing::Span {
 }
 
 impl WorkerAttempt {
+    /// `route` is the request's path; it picks how a peer fetch slot is freed.
     pub(super) fn start(
         selection: SelectedWorker,
         policy: &dyn LoadBalancingPolicy,
         program: bool,
         soft_load: bool,
+        route: &str,
     ) -> Self {
         let SelectedWorker {
             worker,
             kv_receipt,
             history,
         } = selection;
+        let mut grant = None;
         let (kv_receipt, decision_trace) = kv_receipt
-            .map(|(receipt, prediction, trace)| ((receipt, prediction), trace))
+            .map(|(selection, prediction, trace)| {
+                grant = selection.peer_fetch;
+                ((selection.receipt, prediction), trace)
+            })
             .unzip();
+        let (peer_fetch, permit) = grant.map(|grant| (grant.endpoint, grant.permit)).unzip();
         let load = RequestLoadGuard::from_selection(
             worker.clone(),
             kv_receipt,
             program || policy.tracks_request_load() || soft_load,
+            permit.map(|permit| (permit, route)),
         );
         Self {
             worker,
             load,
             decision_trace,
             history,
+            peer_fetch,
         }
     }
 }
@@ -215,6 +230,14 @@ impl<S> Drop for OutcomeStream<S> {
     }
 }
 
+fn is_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
 struct LoadTrackedBody {
     inner: ProducerStream,
     load: RequestLoadGuard,
@@ -226,6 +249,15 @@ struct LoadTrackedBody {
 struct RequestLoadState {
     worker: Option<Arc<dyn Worker>>,
     kv_slot: Option<KvRequestSlot>,
+    /// Active-mode peer fetch slot against the source. Freed at the route's
+    /// first output event, seen by the task that reads the engine's stream (the
+    /// fetch ends during prefill), or, for any other response, with the load.
+    /// Transport chunks alone, such as SSE heartbeats, do not free it, and a
+    /// client that reads slowly does not hold it.
+    peer_permit: Option<PeerFetchPermit>,
+    /// How the request's route shows engine output; `None` holds the permit
+    /// until the response ends.
+    peer_output: Option<PeerFetchOutput>,
     kv_attempt: Option<Arc<KvRouteAttempt>>,
     released: AtomicBool,
 }
@@ -241,12 +273,23 @@ impl RequestLoadGuard {
     #[cfg(all(test, feature = "cpu", feature = "ready"))]
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn new(worker: Option<Arc<dyn Worker>>, kv_slot: Option<KvRequestSlot>) -> Self {
-        Self::with_attempt(worker, kv_slot, None)
+        Self::with_attempt(worker, kv_slot, None, None, None)
+    }
+
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(super) fn with_peer_permit(
+        peer_permit: PeerFetchPermit,
+        peer_output: Option<PeerFetchOutput>,
+    ) -> Self {
+        Self::with_attempt(None, None, Some(peer_permit), peer_output, None)
     }
 
     fn with_attempt(
         worker: Option<Arc<dyn Worker>>,
         kv_slot: Option<KvRequestSlot>,
+        peer_permit: Option<PeerFetchPermit>,
+        peer_output: Option<PeerFetchOutput>,
         kv_attempt: Option<Arc<KvRouteAttempt>>,
     ) -> Self {
         if let Some(load) = worker.as_ref().and_then(|w| w.load_state()) {
@@ -256,6 +299,8 @@ impl RequestLoadGuard {
             state: Some(Arc::new(RequestLoadState {
                 worker,
                 kv_slot,
+                peer_permit,
+                peer_output,
                 kv_attempt,
                 released: AtomicBool::new(false),
             })),
@@ -269,6 +314,7 @@ impl RequestLoadGuard {
             Option<crate::kv_index::KvRoutePrediction>,
         )>,
         tracked: bool,
+        peer: Option<(PeerFetchPermit, &str)>,
     ) -> Self {
         if !tracked && receipt.is_none() {
             return Self { state: None };
@@ -285,7 +331,40 @@ impl RequestLoadGuard {
             }
             None => (None, None),
         };
-        Self::with_attempt(Some(worker), kv_slot, kv_attempt)
+        let (peer_permit, peer_output) = match peer {
+            Some((permit, route)) => (Some(permit), PeerFetchOutput::for_route(route)),
+            None => (None, None),
+        };
+        Self::with_attempt(Some(worker), kv_slot, peer_permit, peer_output, kv_attempt)
+    }
+
+    /// Free the peer fetch slot before the request ends (prefill is over, or
+    /// the fetch was not requested after all). Idempotent; `release` frees it
+    /// too.
+    pub(super) fn release_peer_fetch(&self) {
+        if let Some(permit) = self.state.as_ref().and_then(|s| s.peer_permit.as_ref()) {
+            permit.release();
+        }
+    }
+
+    /// Watches the engine's stream for the route's first output event, which
+    /// frees this request's peer fetch slot (call `release_peer_fetch` when
+    /// `observe` returns true). Run it where the engine's stream is read, not in
+    /// the client's body, so a slow client cannot hold the slot. `None` when the
+    /// request holds no slot, its route has no such event, or the response is
+    /// not a successful SSE stream: the slot is then freed with the load.
+    pub(super) fn peer_output_observer(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) -> Option<PeerFetchOutputObserver> {
+        let state = self.state.as_ref()?;
+        state
+            .peer_permit
+            .as_ref()
+            .and(state.peer_output)
+            .filter(|_| status.is_success() && is_sse(headers))
+            .map(PeerFetchOutputObserver::new)
     }
 
     pub(super) fn tracks_worker(&self) -> bool {
@@ -324,6 +403,9 @@ impl RequestLoadGuard {
         self.state.as_ref()?.kv_slot.as_ref()
     }
 
+    /// Move the KV slot to decode. The peer fetch slot is not freed here: some
+    /// callers see only transport chunks, so the engine stream's reader frees
+    /// it on the first engine output instead (`peer_output_observer`).
     pub(super) fn begin_decode(&self) {
         if let Some(slot) = self.kv_slot() {
             slot.begin_decode();
@@ -338,6 +420,7 @@ impl RequestLoadGuard {
         if let Some(slot) = &state.kv_slot {
             slot.release();
         }
+        self.release_peer_fetch();
         if let Some(worker) = &state.worker {
             worker.decrement_load();
         }
@@ -582,6 +665,7 @@ mod tests {
             cache_salt: None,
             affinity_key: None,
             cache_read_fallback: None,
+            allow_transfer_plan: true,
         };
         let selection = request.bound(worker.clone(), None);
         let target = selection
@@ -594,7 +678,7 @@ mod tests {
             .clone();
         slots.begin_prefill(&target, 9);
         assert_eq!(worker.load(), 2);
-        let attempt = WorkerAttempt::start(selection, &policy, true, false);
+        let attempt = WorkerAttempt::start(selection, &policy, true, false, "/v1/completions");
         assert_eq!(worker.load(), 2);
         let occupied = slots.sample(&target);
         assert_eq!(occupied.active_requests, 2);
@@ -622,7 +706,13 @@ mod tests {
                 kv_receipt: None,
                 history: None,
             };
-            let attempt = WorkerAttempt::start(selection, &RoundRobinPolicy::new(), program, false);
+            let attempt = WorkerAttempt::start(
+                selection,
+                &RoundRobinPolicy::new(),
+                program,
+                false,
+                "/v1/completions",
+            );
             assert_eq!(attempt.load.tracks_worker(), program);
             assert_eq!(worker.load(), if program { 1 } else { 0 });
             drop(attempt);

@@ -17,6 +17,7 @@ use crate::policies::{
 use crate::protocols::spec::{GenerationRequest, GrpcRequestRef};
 use crate::request_identity::{resolve_affinity_identity, StableIdentity};
 use crate::routers::http::completion_route::CompletionRoute;
+use crate::routers::http::peer_fetch::wants_prompt_logprobs;
 use crate::session_affinity::SessionAffinity;
 use axum::http::HeaderMap;
 use parking_lot::Mutex;
@@ -317,6 +318,9 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 cache_salt,
                 affinity_key: keys.kv.as_ref(),
                 cache_read_fallback,
+                // The engine computes every prompt token for these requests, so
+                // a peer fetch could not help: keep placement, plan no fetch.
+                allow_transfer_plan: !wants_prompt_logprobs(self.request.grpc_request()),
                 history: history.filter(|_| cache_read_fallback.is_none()),
             },
             destination,

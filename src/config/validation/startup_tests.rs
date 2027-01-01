@@ -303,6 +303,7 @@ fn kv_routing_requires_finite_temperature_and_bounded_tier_credits() {
                 kv_penalty_external,
                 kv_penalty_disk,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             },
         )
     };

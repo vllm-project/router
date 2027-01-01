@@ -1,4 +1,5 @@
-//! Bounded HTTP output observation for Completion and Chat.
+//! Bounded HTTP output observation for Completion and Chat, and for the
+//! generation streams that hold a peer fetch slot.
 
 use std::ops::ControlFlow;
 
@@ -110,6 +111,85 @@ impl CompletionOutputObserver {
             self.stop();
         }
         false
+    }
+}
+
+/// Which events of a route's stream show that prefill, and so a peer fetch,
+/// is over. Routes without one keep the peer fetch slot until the body ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerFetchOutput {
+    /// `/v1/completions` and `/v1/chat/completions`: any event with a non-empty
+    /// `choices` list. vLLM sends its first such event (for chat, the role-only
+    /// delta) only after the engine's first output, so after prefill. SSE
+    /// comments (heartbeats), usage-only events (`choices: []`) and error
+    /// events are not output.
+    Choices,
+    /// `/v1/responses`: an event whose `type` ends in `.delta`
+    /// (`output_text.delta`, `reasoning_text.delta`,
+    /// `function_call_arguments.delta`, ...). vLLM sends `response.created` and
+    /// `response.in_progress` before the engine runs; the deltas only follow
+    /// engine output.
+    ResponsesDelta,
+}
+
+impl PeerFetchOutput {
+    pub(super) fn for_route(route: &str) -> Option<Self> {
+        match route {
+            "/v1/completions" | "/v1/chat/completions" => Some(Self::Choices),
+            "/v1/responses" => Some(Self::ResponsesDelta),
+            _ => None,
+        }
+    }
+
+    fn matches(self, event_type: Option<&[u8]>, data: &[u8]) -> bool {
+        if event_type == Some(b"error".as_slice()) {
+            return false;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(data) else {
+            return false;
+        };
+        if value.get("error").is_some() {
+            return false;
+        }
+        match self {
+            Self::Choices => value
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_some_and(|choices| !choices.is_empty()),
+            Self::ResponsesDelta => value
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.ends_with(".delta")),
+        }
+    }
+}
+
+/// Detects the first engine output on a stream of the given kind. Used to free
+/// a peer fetch source slot once prefill (and so the fetch) is over; a stream
+/// without such an event keeps the slot until the body ends.
+pub(super) struct PeerFetchOutputObserver {
+    events: CompletionOutputObserver,
+    output: PeerFetchOutput,
+}
+
+impl PeerFetchOutputObserver {
+    pub(super) fn new(output: PeerFetchOutput) -> Self {
+        Self {
+            events: CompletionOutputObserver::new(false),
+            output,
+        }
+    }
+
+    /// True only once, at the first output event.
+    pub(super) fn observe(&mut self, chunk: &[u8]) -> bool {
+        let output = self.output;
+        self.events.observe_with(Some(chunk), |event_type, data| {
+            if output.matches(event_type, data) {
+                ControlFlow::Break(true)
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
     }
 }
 
@@ -332,6 +412,78 @@ mod tests {
             assert!(!observer.observe(Some(event.as_bytes())), "{event:?}");
         }
         assert!(observer.observe(Some(b"data: {\"choices\":[{\"text\":\"yes\"}]}\n\n")));
+    }
+
+    fn assert_peer_output(output: PeerFetchOutput, held: &[&str], freed: &[&str]) {
+        for event in held {
+            let mut observer = PeerFetchOutputObserver::new(output);
+            assert!(!observer.observe(event.as_bytes()), "{output:?} {event:?}");
+        }
+        for event in freed {
+            let mut observer = PeerFetchOutputObserver::new(output);
+            assert!(observer.observe(event.as_bytes()), "{output:?} {event:?}");
+        }
+    }
+
+    #[test]
+    fn choices_output_is_any_choices_event_but_not_heartbeats_or_metadata() {
+        assert_peer_output(
+            PeerFetchOutput::Choices,
+            &[
+                ": keepalive\n\n",
+                "event: ping\ndata: {}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"completion_tokens\":1}}\n\n",
+                "data: {\"error\":{},\"choices\":[{\"delta\":{\"content\":\"no\"}}]}\n\n",
+                "event: error\ndata: {\"choices\":[{\"delta\":{\"content\":\"no\"}}]}\n\n",
+                "data: {\"error\":{\"message\":\"failed\"}}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"no\"}\n\n",
+                "data: [DONE]\n\n",
+            ],
+            &[
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                "data: {\"choices\":[{\"text\":\"completion\"}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"chat\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn responses_output_is_a_delta_event_not_a_lifecycle_event() {
+        assert_peer_output(
+            PeerFetchOutput::ResponsesDelta,
+            &[
+                ": keepalive\n\n",
+                "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                "data: {\"type\":\"response.in_progress\"}\n\n",
+                "data: {\"type\":\"response.output_item.added\"}\n\n",
+                "data: {\"type\":\"response.content_part.added\"}\n\n",
+                "data: {\"type\":\"response.web_search_call.in_progress\"}\n\n",
+                "data: {\"type\":\"response.output_text.done\"}\n\n",
+                "data: {\"type\":\"response.completed\"}\n\n",
+                "data: {\"type\":\"error\",\"message\":\"failed\"}\n\n",
+                "event: error\ndata: {\"type\":\"response.output_text.delta\"}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"chat, not responses\"}}]}\n\n",
+            ],
+            &[
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hel\"}\n\n",
+                "data: {\"type\":\"response.reasoning_text.delta\",\"delta\":\"Let\"}\n\n",
+                "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\"}\n\n",
+            ],
+        );
+    }
+
+    #[test]
+    fn peer_fetch_output_is_chosen_by_route() {
+        for (route, output) in [
+            ("/v1/completions", Some(PeerFetchOutput::Choices)),
+            ("/v1/chat/completions", Some(PeerFetchOutput::Choices)),
+            ("/v1/responses", Some(PeerFetchOutput::ResponsesDelta)),
+            ("/generate", None),
+            ("/v1/embeddings", None),
+        ] {
+            assert_eq!(PeerFetchOutput::for_route(route), output, "{route}");
+        }
     }
 
     #[test]

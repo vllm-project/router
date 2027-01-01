@@ -13,6 +13,7 @@ use crate::policies::{
     KvAwarePolicy, KvRequestSlot, LoadSample, QualifiedKvInput, SelectionIdentity,
 };
 use crate::request_identity::resolve_affinity_identity;
+use crate::routers::http::completion_output::PeerFetchOutput;
 use crate::routers::http::program_adapter::settle_grpc_response;
 use crate::routers::http::program_adapter::MAX_SSE_LINE_BYTES;
 use crate::routers::test_support::start_admin_auth_mock_server;
@@ -43,10 +44,145 @@ fn discover_pinned_workers_once_per_origin() {
     assert_eq!(super::kv_discovery_urls(&[url], 1), [worker.base_url()]);
 }
 
+#[test]
+fn load_guard_frees_the_peer_fetch_slot_on_release_early_release_and_drop() {
+    let limiter = crate::policies::PeerFetchLimiter::new(1);
+    let guard = |limiter: &Arc<crate::policies::PeerFetchLimiter>| {
+        let permit = limiter.try_acquire("http://a").expect("slot");
+        RequestLoadGuard::with_peer_permit(permit, None)
+    };
+
+    let held = guard(&limiter);
+    assert!(limiter.try_acquire("http://a").is_none());
+    held.release();
+    assert_eq!(limiter.inflight("http://a"), 0);
+
+    // The client sent its own params: the slot goes back before the request ends.
+    let early = guard(&limiter);
+    early.release_peer_fetch();
+    assert_eq!(limiter.inflight("http://a"), 0);
+    drop(early);
+
+    // A cancelled request drops the guard without ever calling release.
+    let dropped = guard(&limiter);
+    assert_eq!(limiter.inflight("http://a"), 1);
+    drop(dropped);
+    assert_eq!(limiter.inflight("http://a"), 0);
+
+    // Transport-level decode start (any chunk) does not free the slot;
+    // only engine output on the body does (see the next test).
+    let decoding = guard(&limiter);
+    decoding.begin_decode();
+    assert_eq!(limiter.inflight("http://a"), 1);
+    decoding.release();
+    assert_eq!(limiter.inflight("http://a"), 0);
+}
+
+/// Each route frees the slot at its own first output event, never at a
+/// heartbeat or a lifecycle event: the first `choices` event on chat and
+/// completions (vLLM's role-only delta comes after the engine's first
+/// output), the first `*.delta` event on Responses. A route without an
+/// output event, a body that is not SSE, or an error status gets no
+/// observer and keeps the slot until the load ends.
+#[test]
+fn peer_fetch_slot_waits_for_the_routes_output_event() {
+    const SSE: &str = "text/event-stream; charset=utf-8";
+    const CHAT_ROLE: &str =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    // (route, status, content type, frames that keep the slot, frame that
+    // frees it; `None`: no observer, the slot is freed with the load)
+    type Case<'a> = (&'a str, StatusCode, &'a str, &'a [&'a str], Option<&'a str>);
+    let cases: [Case<'_>; 6] = [
+        (
+            "/v1/chat/completions",
+            StatusCode::OK,
+            SSE,
+            &[": keepalive\n\n", "event: ping\ndata: {}\n\n"],
+            Some(CHAT_ROLE),
+        ),
+        (
+            "/v1/completions",
+            StatusCode::OK,
+            SSE,
+            &[
+                ": keepalive\n\n",
+                "data: {\"choices\":[],\"usage\":{\"completion_tokens\":0}}\n\n",
+            ],
+            Some("data: {\"choices\":[{\"index\":0,\"text\":\"Autumn\"}]}\n\n"),
+        ),
+        (
+            "/v1/responses",
+            StatusCode::OK,
+            SSE,
+            &[
+                ": keepalive\n\n",
+                "event: response.created\ndata: {\"type\":\"response.created\"}\n\n",
+                "event: response.in_progress\ndata: {\"type\":\"response.in_progress\"}\n\n",
+                "data: {\"type\":\"response.output_item.added\"}\n\n",
+                "data: {\"type\":\"response.content_part.added\"}\n\n",
+                CHAT_ROLE,
+            ],
+            Some(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Paris\"}\n\n",
+            ),
+        ),
+        ("/generate", StatusCode::OK, SSE, &[], None),
+        (
+            "/v1/chat/completions",
+            StatusCode::OK,
+            "application/json",
+            &[],
+            None,
+        ),
+        (
+            "/v1/chat/completions",
+            StatusCode::SERVICE_UNAVAILABLE,
+            SSE,
+            &[],
+            None,
+        ),
+    ];
+
+    let limiter = crate::policies::PeerFetchLimiter::new(1);
+    for (route, status, content_type, held, frees) in cases {
+        let permit = limiter.try_acquire("http://a").expect("slot");
+        let load = RequestLoadGuard::with_peer_permit(permit, PeerFetchOutput::for_route(route));
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        let observer = load.peer_output_observer(status, &headers);
+        assert_eq!(
+            observer.is_some(),
+            frees.is_some(),
+            "{route} {status} {content_type}"
+        );
+        if let (Some(mut observer), Some(frame)) = (observer, frees) {
+            for held_frame in held {
+                assert!(
+                    !observer.observe(held_frame.as_bytes()),
+                    "{route}: {held_frame:?} must not free the slot"
+                );
+            }
+            assert!(
+                observer.observe(frame.as_bytes()),
+                "{route}: {frame:?} must free the slot"
+            );
+            load.release_peer_fetch();
+            assert_eq!(limiter.inflight("http://a"), 0, "{route}");
+        }
+        drop(load);
+        assert_eq!(
+            limiter.inflight("http://a"),
+            0,
+            "{route}: the load's end frees the slot"
+        );
+    }
+}
+
 const NO_KV_INPUT: QualifiedKvInput<'static> = QualifiedKvInput {
     tokens: KvRequestTokens::Shared(None),
     eligibility: None,
     cache_read_fallback: None,
+    allow_transfer_plan: true,
 };
 
 #[tokio::test]
@@ -136,7 +272,7 @@ fn grpc_selection_tracks_load_without_creating_a_kv_observation() {
         cached_tokens: 16,
     });
     let guard =
-        RequestLoadGuard::from_selection(worker.clone(), Some((receipt, prediction)), false);
+        RequestLoadGuard::from_selection(worker.clone(), Some((receipt, prediction)), false, None);
     assert!(guard.kv_attempt().is_none());
     assert_eq!(worker.load(), 1);
     drop(guard);
@@ -179,6 +315,7 @@ fn program_observation_requires_the_bound_regular_worker() {
                 }),
             )),
             true,
+            None,
         );
         assert_eq!(
             guard
@@ -864,6 +1001,7 @@ async fn exercise_future_http_worker(managed: bool, history: bool) {
                 }}))
                 .unwrap(),
             ),
+            peer_fetch: None,
         },
         kv_event_strict_recovery: true,
         kv_aware_completion_history: history,
@@ -1099,8 +1237,9 @@ async fn exercise_future_http_worker(managed: bool, history: bool) {
             );
             drop(RequestLoadGuard::from_selection(
                 grpc.clone(),
-                Some((receipt, None)),
+                Some((receipt.receipt, None)),
                 true,
+                None,
             ));
             assert_history_idle(kv, candidates);
         }
@@ -1348,6 +1487,7 @@ async fn check_pinned_adds(order: AddOrder) {
             kv_penalty_external: 0.6,
             kv_penalty_disk: 0.3,
             static_kv_event_sources: Default::default(),
+            peer_fetch: None,
         },
         worker_startup_timeout_secs: 5,
         ..Default::default()
@@ -1530,6 +1670,7 @@ async fn discovered_http_sources_use_full_attention_admission_through_router_sta
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             },
             worker_startup_timeout_secs: 5,
             worker_startup_check_interval_secs: 1,
@@ -2183,6 +2324,7 @@ async fn load_only_worker_serves_alias_after_one_model_list_request() {
             kv_penalty_external: 0.6,
             kv_penalty_disk: 0.3,
             static_kv_event_sources: Default::default(),
+            peer_fetch: None,
         },
         worker_startup_timeout_secs: 5,
         ..Default::default()
@@ -2433,6 +2575,7 @@ async fn completion_raw_forwarding_uses_effective_model_policy() {
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             }
         }));
         router.policy_registry.on_worker_added(
@@ -2571,6 +2714,7 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
                 request_body: None,
                 traffic: None,
                 outcome: &mut None,
+                peer_fetch: None,
             },
             None,
         )
@@ -4045,6 +4189,7 @@ async fn completion_worker_inputs_preserve_identity_and_binding_cost() {
         fixture.workers[0].clone(),
         Some((receipt, None)),
         true,
+        None,
     ));
     assert!(kv_aware_ops(policy.as_ref()).unwrap().has_affinity(
         &fixture.workers,
@@ -5033,6 +5178,7 @@ fn test_kv_policy_config() -> crate::config::PolicyConfig {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        peer_fetch: None,
     }
 }
 
@@ -5879,6 +6025,7 @@ async fn unsupported_grpc_route_does_not_leak_tracked_load() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        peer_fetch: None,
     }));
     let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "messages": [{"role": "user", "content": "hello"}]
@@ -5925,6 +6072,7 @@ async fn cancelled_transparent_backend_header_wait_releases_worker_load() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        peer_fetch: None,
     }));
 
     let request = serde_json::json!({"messages": []});
@@ -6217,6 +6365,7 @@ async fn http_completion_stream_requires_complete_model_output() {
                 request_body: None,
                 traffic: None,
                 outcome: &mut None,
+                peer_fetch: None,
             },
             None,
         )
@@ -6482,6 +6631,7 @@ async fn http_completion_nonoutput_cancel_and_error_isolate_admitted_load() {
                     request_body: None,
                     traffic: None,
                     outcome: &mut None,
+                    peer_fetch: None,
                 },
                 None,
             )
@@ -6928,6 +7078,7 @@ async fn typed_request_cancellation_before_headers_or_during_body_releases_load(
                 kv_penalty_external: 0.6,
                 kv_penalty_disk: 0.3,
                 static_kv_event_sources: Default::default(),
+                peer_fetch: None,
             }));
         let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hello"}], "stream": streaming,
@@ -6996,6 +7147,7 @@ async fn typed_request_success_and_errors_release_only_the_current_attempt() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        peer_fetch: None,
     }));
     router.retry_config.max_retries = 0;
     worker.increment_load(); // An unrelated request must remain counted.
@@ -7276,6 +7428,7 @@ fn select_for_test(
             cache_salt: None,
             affinity_key: None,
             cache_read_fallback: None,
+            allow_transfer_plan: true,
         },
         Destination::Native {
             workers: &router.available_workers(None),
@@ -7341,6 +7494,7 @@ fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
                 cache_salt: None,
                 affinity_key: None,
                 cache_read_fallback: None,
+                allow_transfer_plan: true,
             },
             Destination::Program {
                 target,
@@ -7877,6 +8031,7 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
             cache_salt: None,
             affinity_key: None,
             cache_read_fallback: None,
+            allow_transfer_plan: true,
         }
         .select(&workers, None, &[], Some(&affinity), Some(key), |_| {
             panic!("cache-aware does not use legacy inputs")
@@ -8147,6 +8302,7 @@ async fn streaming_response_pulls_from_the_worker_only_as_the_client_reads() {
         kv_penalty_external: 0.6,
         kv_penalty_disk: 0.3,
         static_kv_event_sources: Default::default(),
+        peer_fetch: None,
     }));
     let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "messages": [{"role": "user", "content": "hello"}], "stream": true,
@@ -8286,6 +8442,7 @@ async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
                 request_body: None,
                 traffic: None,
                 outcome: &mut None,
+                peer_fetch: None,
             },
             None,
         )
@@ -8442,6 +8599,7 @@ async fn assert_stalled_client_is_cut_off(transparent: bool) {
                     request_body: None,
                     traffic: None,
                     outcome: &mut None,
+                    peer_fetch: None,
                 },
                 None,
             )

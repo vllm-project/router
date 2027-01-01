@@ -12,8 +12,12 @@ mod cache_aware;
 mod consistent_hash;
 mod factory;
 mod kv_aware;
+mod kv_cost;
 mod least_load;
 pub(crate) mod pd;
+mod peer_directory;
+mod peer_fetch;
+pub mod peer_fetch_capability;
 mod power_of_two;
 mod random;
 mod registry;
@@ -35,17 +39,23 @@ pub use kv_aware::{
     cost_components, kv_aware_ops, AffinityKey, AffinityRecord, CandidateView, CostComponents,
     CostDecision, CostParams, DecodeWorkEstimate, InMemorySlotManager, KvAffinityTable, KvAwareOps,
     KvAwarePolicy, KvRequestSlot, KvRequestTokens, KvSelectionReceipt, LoadProvider, LoadSample,
-    MultiplicativeScorer, Picker, PrefillWorkEstimate, PromptHashes, Scorer, SelectionError,
-    SlotManager, StagePick, TemperaturePicker, TieredMatchProvider, TransferCredits,
-    WorkerTokenInputs,
+    MultiplicativeScorer, Picker, PrefillWorkEstimate, PromptHashes, QualifiedKvInput, Scorer,
+    SelectionError, SlotManager, StagePick, TemperaturePicker, TieredMatchProvider,
+    TransferCredits, WorkerTokenInputs,
 };
 pub(crate) use kv_aware::{
     register_kv_target_for_policy, select_with_kv_observation,
     select_with_kv_observation_and_history, CompletionHistoryRequest, HistoryObservation,
-    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, QualifiedKvInput, SelectionIdentity,
+    HistoryPlugin, ObservedKvSelection, ObservedPrefillWork, SelectionIdentity,
     ValidatedWorkPrices,
 };
 pub use least_load::{least_by_load, LeastLoadPolicy};
+pub(crate) use peer_fetch::store_peer_fetch_enabled;
+#[cfg(test)]
+pub(crate) use peer_fetch::PeerFetchLimiter;
+pub(crate) use peer_fetch::PeerFetchRules;
+pub(crate) use peer_fetch::{CostRulePeerFetchPlanner, PeerFetchPermit, PeerFetchRequestOutcome};
+pub use peer_fetch::{PeerEndpoint, TransferCapability};
 pub use power_of_two::PowerOfTwoPolicy;
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;

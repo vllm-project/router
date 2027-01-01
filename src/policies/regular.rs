@@ -34,6 +34,8 @@ pub(crate) struct RegularRequest<'a> {
     pub cache_salt: Option<&'a str>,
     pub affinity_key: Option<&'a AffinityKey>,
     pub cache_read_fallback: Option<&'static str>,
+    /// Whether a peer fetch may be planned for the picked worker.
+    pub allow_transfer_plan: bool,
 }
 
 impl RegularRequest<'_> {
@@ -42,6 +44,7 @@ impl RegularRequest<'_> {
             tokens: self.tokens,
             eligibility,
             cache_read_fallback: self.cache_read_fallback,
+            allow_transfer_plan: self.allow_transfer_plan,
         }
     }
 
@@ -295,6 +298,7 @@ mod tests {
             cache_salt: None,
             affinity_key: None,
             cache_read_fallback: None,
+            allow_transfer_plan: true,
         };
         let pin = SessionAffinity::hard(60);
         let pick = |pin, key| {
@@ -342,6 +346,7 @@ mod tests {
             cache_salt: None,
             affinity_key: None,
             cache_read_fallback: None,
+            allow_transfer_plan: true,
         };
         let pick = |excluded: &[String]| {
             request
@@ -390,6 +395,7 @@ mod tests {
             cache_salt: None,
             affinity_key: None,
             cache_read_fallback: None,
+            allow_transfer_plan: true,
         }
     }
 
