@@ -5995,6 +5995,90 @@ async fn retry_discards_a_silent_untracked_stream_before_returning_the_replaceme
 }
 
 #[tokio::test]
+async fn static_pd_service_delegation_retries_only_before_committing_output() {
+    const FIRST: &str = "data: {\"choices\":[{\"text\":\"first\"}]}\n\n";
+    const COMPLETE: &str = "data: {\"choices\":[{\"text\":\"fallback\"}]}\n\ndata: [DONE]\n\n";
+
+    let mut primary = completion_response_fixture_for_model(Some("m")).await;
+    let mut secondary = completion_response_fixture_for_model(Some("m")).await;
+    let router = Arc::get_mut(&mut primary.router).unwrap();
+    router.policy_registry = Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
+    router.worker_registry.register(secondary.worker.clone());
+    router.retry_config = RetryConfig {
+        max_retries: 2,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        jitter_factor: 0.0,
+        ..Default::default()
+    };
+    primary
+        .responses
+        .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
+        .unwrap();
+    secondary
+        .responses
+        .send(Response::new(Body::from(COMPLETE)))
+        .unwrap();
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "prompt": [1, 2, 3], "stream": true
+    }))
+    .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        router.route_typed_request(None, &request, "/v1/completions", None),
+    )
+    .await
+    .expect("a rejected service must allow retry to the healthy service");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 1024).await.unwrap(),
+        COMPLETE
+    );
+    for service in [&mut primary.requests, &mut secondary.requests] {
+        let request: serde_json::Value =
+            serde_json::from_slice(&service.try_recv().unwrap()).unwrap();
+        assert_eq!(request["prompt"], serde_json::json!([1, 2, 3]));
+        assert!(request["kv_transfer_params"].is_null());
+    }
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+    primary
+        .responses
+        .send(Response::new(Body::from_stream(
+            UnboundedReceiverStream::new(rx),
+        )))
+        .unwrap();
+    tx.send(Ok(bytes::Bytes::from_static(FIRST.as_bytes())))
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        router.route_typed_request(None, &request, "/v1/completions", None),
+    )
+    .await
+    .expect("an accepted response must start streaming");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let first = tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, FIRST);
+    tx.send(Err(std::io::Error::other("downstream stream interrupted")))
+        .unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(5), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .is_err());
+    assert!(primary.requests.try_recv().is_ok());
+    assert!(
+        secondary.requests.try_recv().is_err(),
+        "started stream was replayed"
+    );
+}
+
+#[tokio::test]
 async fn untracked_stream_disconnect_cancels_a_silent_http_producer() {
     let mut fixture = completion_response_fixture().await;
     Arc::get_mut(&mut fixture.router).unwrap().policy_registry =
