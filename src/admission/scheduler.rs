@@ -307,16 +307,29 @@ impl Admission {
             );
             return;
         }
+        // Observations are target-scoped and can arrive before the first
+        // Program request registers a model pool. Keep them for that initial
+        // placement, while pruning unregistered targets that disappeared from
+        // the current scrape. Stale epochs were already rejected above.
+        {
+            let ProgramSchedulerState {
+                targets,
+                observations: samples,
+                ..
+            } = &mut *state;
+            samples.retain(|target_id, _| {
+                targets.contains_key(target_id) || epoch.checkpoints.contains_key(target_id)
+            });
+        }
         for raw in observations {
             let target_id = raw.target_id.clone();
             let Some(checkpoint) = epoch.checkpoints.get(&raw.target_id) else {
                 continue;
             };
-            if !state.targets.contains_key(&target_id)
-                || checkpoint
-                    .source
-                    .as_ref()
-                    .is_some_and(|source| !(source.0)())
+            if checkpoint
+                .source
+                .as_ref()
+                .is_some_and(|source| !(source.0)())
             {
                 continue;
             }
@@ -1032,6 +1045,70 @@ mod tests {
                 .target_usage(&state, "rank-0", Instant::now()),
             550.0
         );
+    }
+
+    #[tokio::test]
+    async fn observations_before_pool_registration_bind_first_program_to_idle_rank() {
+        let config = ProgramSchedulerConfig {
+            pd_mode: true,
+            binding_strategy: ProgramBindingStrategy::CacheAware,
+            admission_waiting_request_threshold: 4,
+            progress_ttl: ProgressTtlConfig {
+                token_capacity: Some(100_000),
+                ..ProgressTtlConfig::default()
+            },
+            ..ProgramSchedulerConfig::default()
+        };
+        let scheduler = ProgramScheduler::new(config);
+        let busy = ProgramTarget {
+            id: "http://busy".into(),
+            base_url: "http://busy".into(),
+            dp_rank: None,
+        };
+        let idle = ProgramTarget {
+            id: "http://idle".into(),
+            base_url: "http://idle".into(),
+            dp_rank: None,
+        };
+        let targets = [busy.clone(), idle.clone()];
+        let sample = |target: &ProgramTarget, usage: f64, waiting: usize| BackendObservation {
+            target_id: target.id.clone(),
+            base_url: target.base_url.clone(),
+            dp_rank: target.dp_rank,
+            kv_cache_usage: Some(usage),
+            running_requests: Some(0),
+            waiting_requests: Some(waiting),
+            observed_at: Instant::now(),
+        };
+        assert!(scheduler.model_pools().is_empty());
+        // Mirror the background observer: decode targets are scraped and
+        // applied before the first Program request registers its model pool.
+        scheduler.apply_observations(
+            scheduler.begin_observation(&targets),
+            [sample(&busy, 0.98, 50), sample(&idle, 0.05, 0)],
+        );
+        let identity = ProgramIdentity::from_request(
+            None,
+            Some(&json!({"vllm_xargs":{"agentic_context":{
+                "program_id":"first","expected_resume":true
+            }}})),
+            Some("pd-pool"),
+        )
+        .unwrap()
+        .unwrap();
+        let dispatch = tokio::time::timeout(
+            Duration::from_secs(1),
+            scheduler.acquire(
+                identity,
+                crate::program_core::ContextTokens::estimated(100),
+                &targets,
+                None,
+            ),
+        )
+        .await
+        .expect("first Program request must not wait for another scrape")
+        .unwrap();
+        assert_eq!(dispatch.target_id, idle.id);
     }
 
     #[test]
