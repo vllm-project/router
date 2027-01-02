@@ -1,6 +1,10 @@
 //! Inputs shared across attempts of one typed request. Each retry still
 //! resolves the live policy, target and exclusions after admission.
-use super::{placement::Destination, Router};
+use super::{
+    overload::{candidates, without},
+    placement::Destination,
+    Router,
+};
 use crate::backend::preprocess::{
     chat_render_endpoints_missing, http_cache_read_fallback, prepare_completion_direct_inputs,
     prepare_http_kv_inputs,
@@ -42,6 +46,8 @@ pub(super) struct TypedPlacement<'a, T> {
     cache_key: OnceLock<String>,
     tool_chat_fallback: OnceLock<Option<ConfirmedToolChat>>,
     http_inputs: Mutex<Option<Arc<PreparedHttpInputs>>>,
+    /// Workers that the next attempt leaves out, once one had a full queue.
+    avoided: Mutex<Vec<Arc<dyn Worker>>>,
 }
 
 struct PreparedHttpInputs {
@@ -82,7 +88,41 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             cache_key: OnceLock::new(),
             tool_chat_fallback: OnceLock::new(),
             http_inputs: Mutex::new(None),
+            avoided: Mutex::default(),
         }
+    }
+
+    /// The worker refused this request because its queue is full. Its circuit
+    /// stays closed, so this request and, for a moment, all others avoid it here.
+    pub(super) fn avoid_full_queue(&self, worker: Arc<dyn Worker>) {
+        self.router.full_queues.mark(worker.url());
+        self.avoided.lock().push(worker);
+    }
+
+    /// The worker failed for another reason. If a full worker is left out, leave
+    /// this one out too. Otherwise all retries could go to this one.
+    pub(super) fn avoid_after_refusal(&self, failed: Arc<dyn Worker>) {
+        let mut avoided = self.avoided.lock();
+        if !avoided.is_empty() || self.router.full_queues.any() {
+            avoided.push(failed);
+        }
+    }
+
+    /// The workers that are left for the next attempt: first without those that
+    /// were full a moment ago, then only without those that this request tried.
+    /// Once it tried all, start again with all of them.
+    fn without_avoided(&self, workers: &[Arc<dyn Worker>]) -> Option<Vec<Arc<dyn Worker>>> {
+        let mut avoided = self.avoided.lock();
+        let mut full = self.router.full_queues.among(workers);
+        if avoided.is_empty() && full.is_empty() {
+            return None;
+        }
+        full.extend(avoided.iter().cloned());
+        let rest = without(workers, &full).or_else(|| without(workers, &avoided));
+        if rest.is_none() {
+            avoided.clear();
+        }
+        rest
     }
 
     fn cache_read_fallback(&self) -> Option<&'static str> {
@@ -246,6 +286,16 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
     ) -> Option<(SelectedWorker, Option<ToolChatPrefix>)> {
         let workers = self.router.available_workers(self.model_id);
         let kv = kv_aware_ops(policy);
+        // KV-aware routing and session pins need the whole list to keep their
+        // bindings. They get the workers to leave out as an exclusion.
+        let retry = !excluded.is_empty();
+        let rest = self.without_avoided(&workers);
+        let (candidates, excluded) = candidates(
+            &workers,
+            rest.as_deref(),
+            excluded,
+            kv.is_some() || pin.is_some(),
+        );
         let keys = self.router.placement_keys(
             policy,
             pin.is_some(),
@@ -283,11 +333,17 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             }
             KvRequestTokens::Shared(Some(ids))
         } else if kv.is_some() || policy.needs_cache_routing_key() {
-            let skip_rpc = excluded.is_empty()
+            // Do not wait for a render of a worker that is left out. A bound
+            // session needs no render at all if it can go to its worker.
+            let usable = match rest.as_deref() {
+                Some(rest) if target.is_none() => rest,
+                _ => workers.as_slice(),
+            };
+            let skip_rpc = !retry
                 && keys.kv.as_ref().is_some_and(|key| {
-                    kv.is_some_and(|ops| ops.has_affinity(&workers, lora_name, cache_salt, key))
+                    kv.is_some_and(|ops| ops.has_affinity(usable, lora_name, cache_salt, key))
                 });
-            http_inputs = self.http_tokens(&workers, kv.is_some(), skip_rpc).await;
+            http_inputs = self.http_tokens(usable, kv.is_some(), skip_rpc).await;
             http_inputs
                 .as_deref()
                 .map(KvRequestTokens::PerWorker)
@@ -301,8 +357,8 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 expected_model,
             },
             None => Destination::Native {
-                workers: &workers,
-                excluded,
+                workers: candidates,
+                excluded: &excluded,
                 pin,
                 session: keys.session.as_deref(),
             },
@@ -310,6 +366,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
         let mut tool_chat = None;
         let selection = self.router.place(
             RegularRequest {
+                retry,
                 policy,
                 model_id: self.model_id,
                 tokens,

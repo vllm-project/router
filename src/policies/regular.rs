@@ -26,6 +26,8 @@ pub(crate) enum LegacyText {
 }
 
 pub(crate) struct RegularRequest<'a> {
+    /// An earlier attempt of this request failed.
+    pub retry: bool,
     pub policy: &'a dyn LoadBalancingPolicy,
     pub history: Option<&'a CompletionHistoryRequest>,
     pub model_id: Option<&'a str>,
@@ -98,6 +100,7 @@ impl RegularRequest<'_> {
                     registered: available,
                     candidates: available,
                     excluded,
+                    retry: self.retry,
                     stage: "regular",
                     hold: None,
                 },
@@ -287,6 +290,7 @@ mod tests {
             })
             .collect();
         let request = RegularRequest {
+            retry: false,
             history: None,
             policy: &TextPolicy,
             model_id: None,
@@ -334,6 +338,7 @@ mod tests {
         let affinity = SessionAffinity::hard(60);
         let policy = RoundRobinPolicy::new();
         let request = RegularRequest {
+            retry: false,
             history: None,
             policy: &policy,
             model_id: None,
@@ -382,6 +387,7 @@ mod tests {
 
     fn regular_request<'a>(policy: &'a RoundRobinPolicy) -> RegularRequest<'a> {
         RegularRequest {
+            retry: false,
             history: None,
             policy,
             model_id: None,

@@ -20,7 +20,7 @@ use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[test]
@@ -1910,10 +1910,19 @@ async fn check_program_retry(remove_named_worker: bool) {
             }
             active
                 .responses
-                .send(StatusCode::SERVICE_UNAVAILABLE.into_response())
+                .send(
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({"error": {"message": QUEUE_FULL}})),
+                    )
+                        .into_response(),
+                )
                 .unwrap();
         }
     }
+    // A Program stays bound to its worker. Only the breaker can move it, so a
+    // full queue still counts there.
+    assert_eq!(fixture.worker.circuit_breaker().total_failures(), 1);
     if remove_named_worker {
         assert_eq!(fixture.worker.load(), 0);
         assert_eq!(
@@ -2556,6 +2565,7 @@ async fn test_inference_and_get_paths_strip_connection_headers() {
         .send_typed_request(
             &serde_json::json!({"model": "test", "messages": []}),
             TypedDispatch {
+                queue_full: &mut false,
                 headers: Some(&headers),
                 route: "/v1/chat/completions",
                 worker_url: &worker_url,
@@ -2938,6 +2948,778 @@ async fn test_route_transparent_unfollowed_3xx_counts_as_worker_failure() {
     assert!(!worker.is_available());
     server.abort();
     let _ = server.await;
+}
+
+const QUEUE_FULL: &str = "The engine is currently busy and cannot accept new requests. \
+                          Please try again later or on a different instance.";
+
+const SGLANG_QUEUE_FULL: &str = "The request queue is full.";
+const BROKEN: &str = "broken";
+
+/// An engine that answers 200, or an error if `answer` returns a message for
+/// this request. Its arguments are the number of earlier requests and the headers.
+async fn spawn_engine(
+    answer: impl Fn(usize, &HeaderMap) -> Option<&'static str> + Clone + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |headers: HeaderMap| async move {
+            let earlier = counter.fetch_add(1, Ordering::Relaxed);
+            let Some(message) = answer(earlier, &headers) else {
+                return axum::Json(serde_json::json!({"choices": []})).into_response();
+            };
+            let status = if message == BROKEN {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            let body = serde_json::json!({"error": {"message": message}});
+            (status, [("retry-after", "7")], axum::Json(body)).into_response()
+        }),
+    );
+    let (url, server) = spawn_mock_http_worker(app).await;
+    (url, requests, server)
+}
+
+fn worker_at(url: String, failure_threshold: u32) -> Arc<dyn Worker> {
+    let config = CircuitBreakerConfig {
+        failure_threshold,
+        ..Default::default()
+    };
+    Arc::new(BasicWorker::new(url, WorkerType::Regular).with_circuit_breaker_config(config))
+}
+
+/// Status of one short chat request of this session.
+async fn ask(router: &Router, session: &str) -> StatusCode {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", session.parse().unwrap());
+    let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    router
+        .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
+        .await
+        .status()
+}
+
+fn router_for(workers: &[&Arc<dyn Worker>]) -> Router {
+    let mut router = create_test_regular_router();
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    for worker in workers {
+        router.worker_registry.register(Arc::clone(worker));
+    }
+    router.retry_config = RetryConfig {
+        max_retries: 2,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        jitter_factor: 0.0,
+        ..Default::default()
+    };
+    router
+}
+
+#[tokio::test]
+async fn full_queue_leaves_the_circuit_breaker_alone() {
+    const FAULTED: &str = "The engine has faulted and cannot accept new requests. \
+                           Please try again later or on a different instance.";
+    for (message, failures) in [(QUEUE_FULL, 0), (FAULTED, 3)] {
+        for stream in [false, true] {
+            let (url, _, server) = spawn_engine(move |_, _| Some(message)).await;
+            let worker = worker_at(url, 3);
+            let mut router = router_for(&[&worker]);
+            router.retry_config.max_retries = 0;
+            let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "stream": stream, "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            for _ in 0..3 {
+                let response = router
+                    .route_typed_request(None, &request, "/v1/chat/completions", None)
+                    .await;
+                // The client still gets the answer of the worker.
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(response.headers()["retry-after"], "7");
+                let body = to_bytes(response.into_body(), 1024).await.unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["message"], message);
+            }
+            let breaker = worker.circuit_breaker();
+            let case = format!("{message} stream={stream}");
+            assert_eq!(breaker.total_failures(), failures, "{case}");
+            assert_eq!(breaker.total_successes(), 0, "{case}");
+            assert_eq!(worker.is_available(), failures == 0, "{case}");
+            server.abort();
+        }
+    }
+}
+
+/// These policies map a request to one worker. The retry must not go back to it
+/// while its queue is full, because the breaker no longer takes it out. The
+/// cooldown is reset before each request, so that each one meets the full worker.
+#[tokio::test]
+async fn retry_after_a_full_queue_goes_to_another_worker() {
+    use crate::config::PolicyConfig;
+    for policy in [
+        PolicyConfig::ConsistentHash { virtual_nodes: 160 },
+        PolicyConfig::RendezvousHash,
+        PolicyConfig::RoundRobin,
+    ] {
+        let (url, refusals, full_server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+        let full = worker_at(url, 3);
+        let (url, _, idle_server) = spawn_engine(|_, _| None).await;
+        let idle = worker_at(url, 3);
+        let mut router = router_for(&[&full, &idle]);
+        router.policy_registry = Arc::new(PolicyRegistry::new(policy.clone()));
+        // Enough sessions that some of them belong to the full worker.
+        for session in 0..32 {
+            router.full_queues = Default::default();
+            let status = ask(&router, &session.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{policy:?} {session}");
+        }
+        assert_eq!(full.circuit_breaker().total_failures(), 0, "{policy:?}");
+        // Each request asks the full worker at most once.
+        let refusals = refusals.load(Ordering::Relaxed);
+        assert!((1..=32).contains(&refusals), "{policy:?} {refusals}");
+        full_server.abort();
+        idle_server.abort();
+    }
+}
+
+/// A full worker may have room again. It is a better choice than a broken one.
+#[tokio::test]
+async fn retry_returns_to_a_full_worker_if_the_other_one_is_broken() {
+    for first in ["full", "broken"] {
+        let (url, _, full_server) =
+            spawn_engine(|earlier, _| (earlier == 0).then_some(QUEUE_FULL)).await;
+        let full = worker_at(url, 100);
+        let (url, _, broken_server) = spawn_engine(|_, _| Some(BROKEN)).await;
+        let broken = worker_at(url, 100);
+        let workers = if first == "full" {
+            [&full, &broken]
+        } else {
+            [&broken, &full]
+        };
+        let mut router = router_for(&workers);
+        router.retry_config.max_retries = 5;
+        assert_eq!(ask(&router, "s").await, StatusCode::OK, "{first}");
+        full_server.abort();
+        broken_server.abort();
+    }
+}
+
+/// One worker is full, two are broken and one is idle. The retries must try each
+/// of them once before they return to one.
+#[tokio::test]
+async fn retries_reach_an_idle_worker_past_a_full_and_two_broken_ones() {
+    use crate::config::PolicyConfig;
+    let (url, refusals, full_server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+    let full = worker_at(url, 1000);
+    let errors = Arc::new(AtomicUsize::new(0));
+    let (counter, other) = (errors.clone(), errors.clone());
+    let (url, _, broken_server) = spawn_engine(move |_, _| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Some(BROKEN)
+    })
+    .await;
+    let broken = worker_at(url, 1000);
+    let (url, _, other_server) = spawn_engine(move |_, _| {
+        other.fetch_add(1, Ordering::Relaxed);
+        Some(BROKEN)
+    })
+    .await;
+    let other_broken = worker_at(url, 1000);
+    let (url, _, idle_server) = spawn_engine(|_, _| None).await;
+    let idle = worker_at(url, 1000);
+    let mut router = router_for(&[&full, &broken, &other_broken, &idle]);
+    router.policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHash {
+        virtual_nodes: 160,
+    }));
+    router.retry_config.max_retries = 4;
+    let count = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
+    let mut past_all = 0;
+    for session in 0..128 {
+        let before = (count(&refusals), count(&errors));
+        router.full_queues = Default::default();
+        let status = ask(&router, &session.to_string()).await;
+        let (refused, failed) = (count(&refusals) - before.0, count(&errors) - before.1);
+        // A session of a broken worker stays there until its circuit opens.
+        if refused > 0 {
+            assert_eq!(status, StatusCode::OK, "{session}");
+            assert_eq!(refused, 1, "{session}");
+            past_all += usize::from(failed == 2);
+        }
+    }
+    assert!(past_all > 0);
+    for server in [full_server, broken_server, other_server, idle_server] {
+        server.abort();
+    }
+}
+
+/// Requests of a bound session avoid its worker while that is full. The binding
+/// stays, so the session returns once there is room.
+#[tokio::test]
+async fn bound_session_returns_after_a_full_queue() {
+    use crate::config::PolicyConfig;
+    use crate::session_affinity::SessionAffinity;
+    let ttl = Duration::from_secs(60);
+    let kv_aware: PolicyConfig =
+        serde_json::from_value(serde_json::json!({"type": "kv_aware"})).unwrap();
+    for (policy, pinned) in [(PolicyConfig::RoundRobin, true), (kv_aware, false)] {
+        // The index of the full engine and of the one that answered last.
+        let full = Arc::new(AtomicUsize::new(usize::MAX));
+        let last = Arc::new(AtomicUsize::new(usize::MAX));
+        let (mut workers, mut servers) = (Vec::new(), Vec::new());
+        for index in 0..3 {
+            let (full, last) = (full.clone(), last.clone());
+            let (url, _, server) = spawn_engine(move |_, _| {
+                if full.load(Ordering::Relaxed) == index {
+                    return Some(QUEUE_FULL);
+                }
+                last.store(index, Ordering::Relaxed);
+                None
+            })
+            .await;
+            workers.push(worker_at(url, 3));
+            servers.push(server);
+        }
+        let mut router = router_for(&workers.iter().collect::<Vec<_>>());
+        let mut policies = PolicyRegistry::new_with_affinity_ttl(policy.clone(), Some(ttl));
+        if pinned {
+            policies = policies.with_session_affinity(Arc::new(SessionAffinity::hard(60)));
+        } else {
+            router.kv_aware_session_affinity_ttl_secs = Some(ttl.as_secs());
+        }
+        router.policy_registry = Arc::new(policies);
+        if !pinned {
+            for worker in &workers {
+                router.register_kv_target(worker, None);
+            }
+        }
+        assert_eq!(ask(&router, "s").await, StatusCode::OK, "{policy:?}");
+        let home = last.load(Ordering::Relaxed);
+        full.store(home, Ordering::Relaxed);
+        // The first request is refused and retried, the next ones avoid the worker.
+        for _ in 0..3 {
+            assert_eq!(ask(&router, "s").await, StatusCode::OK, "{policy:?}");
+            assert_ne!(last.load(Ordering::Relaxed), home, "{policy:?}");
+        }
+        full.store(usize::MAX, Ordering::Relaxed);
+        router.full_queues = Default::default();
+        assert_eq!(ask(&router, "s").await, StatusCode::OK, "{policy:?}");
+        assert_eq!(last.load(Ordering::Relaxed), home, "{policy:?}");
+        assert_eq!(workers[home].circuit_breaker().total_failures(), 0);
+        for server in servers {
+            server.abort();
+        }
+    }
+}
+
+/// Placement must not wait for the render of a worker that it leaves out.
+#[tokio::test]
+async fn an_avoided_worker_gets_no_render_call() {
+    use crate::config::PolicyConfig;
+    let cache_aware: PolicyConfig = serde_json::from_value(serde_json::json!({
+        "type": "cache_aware", "cache_threshold": 0.5, "balance_abs_threshold": 32,
+        "balance_rel_threshold": 1.5, "eviction_interval_secs": 60, "max_tree_size": 1000
+    }))
+    .unwrap();
+    let body = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
+    let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    let path = "/v1/chat/completions";
+    for (policy, transparent, scheduler) in [
+        (None, false, false),
+        (None, true, false),
+        (None, true, true),
+        (Some(cache_aware.clone()), false, false),
+        (Some(cache_aware), true, false),
+    ] {
+        let ids = vec![1, 2, 3, 4, 5, 6];
+        let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+        if let Some(policy) = policy {
+            fixture.router.policy_registry = Arc::new(PolicyRegistry::new(policy));
+        }
+        if scheduler {
+            let config = ProgramSchedulerConfig::default();
+            fixture.router.program_scheduler = Some(Arc::new(ProgramScheduler::new(config)));
+        }
+        for avoided in [0, 1] {
+            fixture.router.full_queues = Default::default();
+            let url = fixture.workers[avoided].url();
+            fixture.router.full_queues.mark(url);
+            fixture.calls.lock().clear();
+            let router = &fixture.router;
+            let response = if transparent {
+                router
+                    .route_transparent(None, path, &Method::POST, body.clone())
+                    .await
+            } else {
+                router.route_typed_request(None, &request, path, None).await
+            };
+            assert_eq!(selected_http_worker(response).await, 1 - avoided);
+            let calls = fixture.calls.lock();
+            assert!(calls.iter().any(|(_, path, _)| path.ends_with("/render")));
+            assert!(calls.iter().all(|(worker, _, _)| *worker != avoided));
+        }
+    }
+}
+
+/// The scheduler can bind a Program to any worker, so its inputs are prepared for
+/// all of them, also for one that other requests avoid.
+#[tokio::test]
+async fn a_transparent_program_still_prepares_every_worker() {
+    let ids = vec![1, 2, 3, 4, 5, 6];
+    let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+    let config = ProgramSchedulerConfig::default();
+    fixture.router.program_scheduler = Some(Arc::new(ProgramScheduler::new(config)));
+    let url = fixture.workers[0].url();
+    fixture.router.full_queues.mark(url);
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}}
+    });
+    let response = fixture
+        .router
+        .route_transparent(None, "/v1/chat/completions", &Method::POST, body)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = fixture.calls.lock();
+    for index in [0, 1] {
+        let rendered = |(worker, path, _): &(usize, String, serde_json::Value)| {
+            *worker == index && path.ends_with("/render")
+        };
+        assert!(calls.iter().any(rendered), "{index}");
+    }
+}
+
+/// Soft pins move a session off a busy worker, also while a third worker is avoided.
+#[tokio::test]
+async fn soft_pin_keeps_fair_share_while_another_worker_is_avoided() {
+    use crate::config::PolicyConfig;
+    use crate::session_affinity::SessionAffinity;
+    let (mut workers, mut requests, mut servers) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..3 {
+        let (url, count, server) = spawn_engine(|_, _| None).await;
+        workers.push(worker_at(url, 3));
+        requests.push(count);
+        servers.push(server);
+    }
+    let mut router = router_for(&workers.iter().collect::<Vec<_>>());
+    router.policy_registry = Arc::new(
+        PolicyRegistry::new(PolicyConfig::RoundRobin)
+            .with_session_affinity(Arc::new(SessionAffinity::soft(60))),
+    );
+    assert_eq!(ask(&router, "s").await, StatusCode::OK);
+    let asked = |index: usize| requests[index].load(Ordering::Relaxed);
+    let home = (0..3).find(|&index| asked(index) == 1).unwrap();
+    let (avoided, idle) = ((home + 1) % 3, (home + 2) % 3);
+    for _ in 0..8 {
+        workers[home].increment_load();
+    }
+    router.full_queues.mark(workers[avoided].url());
+    assert_eq!(ask(&router, "s").await, StatusCode::OK);
+    assert_eq!((asked(home), asked(avoided), asked(idle)), (1, 0, 1));
+    for server in servers {
+        server.abort();
+    }
+}
+
+/// The first worker that a pinned request asks is broken, the second is full and
+/// the third is idle. The last attempt must not go back to the broken one.
+#[tokio::test]
+async fn pinned_retry_remembers_a_failure_before_the_refusal() {
+    use crate::config::PolicyConfig;
+    use crate::session_affinity::SessionAffinity;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (mut workers, mut servers) = (Vec::new(), Vec::new());
+    for index in 0..3 {
+        let asked = asked.clone();
+        let (url, _, server) = spawn_engine(move |_, _| {
+            let mut asked = asked.lock();
+            if !asked.contains(&index) {
+                asked.push(index);
+            }
+            let position = asked.iter().position(|worker| *worker == index);
+            [Some(BROKEN), Some(QUEUE_FULL), None][position.unwrap()]
+        })
+        .await;
+        workers.push(worker_at(url, 1000));
+        servers.push(server);
+    }
+    let mut router = router_for(&workers.iter().collect::<Vec<_>>());
+    router.policy_registry = Arc::new(
+        PolicyRegistry::new(PolicyConfig::RoundRobin)
+            .with_session_affinity(Arc::new(SessionAffinity::hard(60))),
+    );
+    router.retry_config.max_retries = 3;
+    for session in 0..24 {
+        asked.lock().clear();
+        router.full_queues = Default::default();
+        let status = ask(&router, &session.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(asked.lock().len(), 3);
+    }
+    for server in servers {
+        server.abort();
+    }
+}
+
+/// One refusal is enough for all requests to avoid the worker for a second, with
+/// each policy and without retries.
+#[tokio::test]
+async fn other_requests_avoid_a_worker_that_was_just_full() {
+    use crate::config::PolicyConfig;
+    let kv_aware: PolicyConfig =
+        serde_json::from_value(serde_json::json!({"type": "kv_aware"})).unwrap();
+    for policy in [
+        kv_aware,
+        PolicyConfig::RoundRobin,
+        PolicyConfig::PowerOfTwo {
+            load_check_interval_secs: 1,
+        },
+        PolicyConfig::ConsistentHash { virtual_nodes: 160 },
+        PolicyConfig::RendezvousHash,
+        PolicyConfig::StickyLeastLoaded,
+    ] {
+        let (url, refusals, full_server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+        let full = worker_at(url, 1000);
+        let (url, _, idle_server) = spawn_engine(|_, _| None).await;
+        let idle = worker_at(url, 1000);
+        let mut router = router_for(&[&full, &idle]);
+        router.policy_registry = Arc::new(PolicyRegistry::new(policy.clone()));
+        router.retry_config.max_retries = 0;
+        let started = Instant::now();
+        let mut failed = 0;
+        for session in 0..32 {
+            let status = ask(&router, &session.to_string()).await;
+            failed += u64::from(status != StatusCode::OK);
+        }
+        // A slow machine may need more than one cooldown.
+        let allowed = 1 + started.elapsed().as_secs();
+        assert!(failed <= allowed, "{policy:?} {failed}");
+        assert_eq!(refusals.load(Ordering::Relaxed) as u64, failed);
+        full_server.abort();
+        idle_server.abort();
+    }
+}
+
+/// Requests that the router passes through unchanged, such as `/v1/responses`, have
+/// no retry. A full queue is no failure there either, and the next request avoids
+/// the worker.
+#[tokio::test]
+async fn transparent_requests_avoid_a_full_worker() {
+    use crate::config::PolicyConfig;
+    use crate::session_affinity::SessionAffinity;
+    let kv_aware: PolicyConfig =
+        serde_json::from_value(serde_json::json!({"type": "kv_aware"})).unwrap();
+    for (policy, pinned) in [
+        (PolicyConfig::RoundRobin, false),
+        (PolicyConfig::RoundRobin, true),
+        (PolicyConfig::RendezvousHash, false),
+        (kv_aware, false),
+    ] {
+        let (url, _, full_server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+        let full = worker_at(url, 1);
+        let (url, _, idle_server) = spawn_engine(|_, _| None).await;
+        let idle = worker_at(url, 1);
+        let mut router = router_for(&[&full, &idle]);
+        let mut policies = PolicyRegistry::new(policy.clone());
+        if pinned {
+            policies = policies.with_session_affinity(Arc::new(SessionAffinity::hard(60)));
+        }
+        router.policy_registry = Arc::new(policies);
+        let mut refused = 0;
+        for session in 0..32 {
+            router.full_queues = Default::default();
+            let mut headers = HeaderMap::new();
+            headers.insert("x-session-id", session.to_string().parse().unwrap());
+            let request = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+            let path = "/v1/chat/completions";
+            let response = router
+                .route_transparent(Some(&headers), path, &Method::POST, request.clone())
+                .await;
+            if response.status() == StatusCode::OK {
+                continue;
+            }
+            refused += 1;
+            // The client still gets the answer of the worker.
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["message"], QUEUE_FULL);
+            let response = router
+                .route_transparent(Some(&headers), path, &Method::POST, request)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK, "{policy:?} {session}");
+        }
+        assert!(refused > 0, "{policy:?}");
+        assert_eq!(full.circuit_breaker().total_failures(), 0, "{policy:?}");
+        full_server.abort();
+        idle_server.abort();
+    }
+}
+
+/// A worker in its cooldown may have room again. It is a better choice than one
+/// that is broken, also for a request that it did not refuse.
+#[tokio::test]
+async fn retry_leaves_a_broken_worker_for_one_in_its_cooldown() {
+    use crate::config::PolicyConfig;
+    for policy in [PolicyConfig::RoundRobin, PolicyConfig::RendezvousHash] {
+        let (url, _, server) = spawn_engine(|_, _| None).await;
+        let was_full = worker_at(url, 1000);
+        let (url, errors, broken_server) = spawn_engine(|_, _| Some(BROKEN)).await;
+        let broken = worker_at(url, 1000);
+        let mut router = router_for(&[&was_full, &broken]);
+        router.policy_registry = Arc::new(PolicyRegistry::new(policy.clone()));
+        for session in 0..8 {
+            router.full_queues.mark(was_full.url());
+            let status = ask(&router, &session.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{policy:?} {session}");
+        }
+        assert_eq!(errors.load(Ordering::Relaxed), 8, "{policy:?}");
+        server.abort();
+        broken_server.abort();
+    }
+}
+
+#[tokio::test]
+async fn full_queue_leaves_a_half_open_circuit_half_open() {
+    let (url, _, server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorker::new(url, WorkerType::Regular).with_circuit_breaker_config(
+            CircuitBreakerConfig {
+                failure_threshold: 1,
+                timeout_duration: Duration::from_millis(1),
+                ..Default::default()
+            },
+        ),
+    );
+    worker.circuit_breaker().record_failure();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    assert!(worker.circuit_breaker().is_half_open());
+    let mut router = router_for(&[&worker]);
+    router.retry_config.max_retries = 0;
+    assert_eq!(ask(&router, "s").await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(worker.circuit_breaker().is_half_open());
+    assert_eq!(worker.circuit_breaker().times_opened(), 1);
+    server.abort();
+}
+
+/// A server with as many ranks as a request has attempts is full. The retries
+/// must go to the other server, and not through the ranks of the full one.
+#[tokio::test]
+async fn kv_and_pinned_retries_leave_a_full_server_with_many_ranks() {
+    use crate::config::PolicyConfig;
+    use crate::core::DPAwareWorker;
+    use crate::session_affinity::SessionAffinity;
+    const RANKS: usize = 5;
+    let kv_aware: PolicyConfig =
+        serde_json::from_value(serde_json::json!({"type": "kv_aware"})).unwrap();
+    for (policy, pinned) in [
+        (kv_aware, false),
+        (PolicyConfig::RoundRobin, true),
+        (
+            PolicyConfig::PowerOfTwo {
+                load_check_interval_secs: 1,
+            },
+            true,
+        ),
+    ] {
+        let (full_url, refusals, full_server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+        let (idle_url, _, idle_server) = spawn_engine(|_, _| None).await;
+        let workers: Vec<Arc<dyn Worker>> = [full_url, idle_url]
+            .iter()
+            .flat_map(|url| {
+                (0..RANKS).map(|rank| {
+                    Arc::new(DPAwareWorker::new(
+                        url.clone(),
+                        rank,
+                        RANKS,
+                        WorkerType::Regular,
+                    )) as Arc<dyn Worker>
+                })
+            })
+            .collect();
+        let mut router = router_for(&workers.iter().collect::<Vec<_>>());
+        router.intra_node_data_parallel_size = RANKS;
+        router.retry_config.max_retries = RANKS as u32;
+        let mut policies = PolicyRegistry::new(policy.clone());
+        if pinned {
+            policies = policies.with_session_affinity(Arc::new(SessionAffinity::hard(60)));
+        }
+        router.policy_registry = Arc::new(policies);
+        for session in 0..32 {
+            let before = refusals.load(Ordering::Relaxed);
+            router.full_queues = Default::default();
+            let status = ask(&router, &session.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{policy:?} {session}");
+            // One refusal is enough to leave the server.
+            assert!(refusals.load(Ordering::Relaxed) - before <= 1, "{policy:?}");
+        }
+        assert!(refusals.load(Ordering::Relaxed) > 0, "{policy:?}");
+        full_server.abort();
+        idle_server.abort();
+    }
+}
+
+/// The router does not read a 503 of unknown or large size to look for the message.
+#[tokio::test]
+async fn only_a_small_503_of_known_size_is_read() {
+    for length in [None, Some(4096)] {
+        let mut body = serde_json::json!({"error": {"message": QUEUE_FULL}}).to_string();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || async move {
+                body.push_str(&" ".repeat(length.unwrap_or(0)));
+                let body = if length.is_some() {
+                    Body::from(body)
+                } else {
+                    Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(body)]))
+                };
+                (StatusCode::SERVICE_UNAVAILABLE, body)
+            }),
+        );
+        let (url, server) = spawn_mock_http_worker(app).await;
+        let worker = worker_at(url, 3);
+        let mut router = router_for(&[&worker]);
+        router.retry_config.max_retries = 0;
+        assert_eq!(ask(&router, "s").await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(worker.circuit_breaker().total_failures(), 1, "{length:?}");
+        server.abort();
+    }
+}
+
+/// Both workers refuse at first, and only one has room later. The retries must try
+/// both again, and not only the one that the session maps to.
+#[tokio::test]
+async fn all_full_workers_are_tried_again() {
+    use crate::config::PolicyConfig;
+    let (url, refusals, full_server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+    let full = worker_at(url, 3);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counter = asked.clone();
+    let (url, _, other_server) = spawn_engine(move |_, _| {
+        (counter.fetch_add(1, Ordering::Relaxed) == 0).then_some(QUEUE_FULL)
+    })
+    .await;
+    let other = worker_at(url, 3);
+    let mut router = router_for(&[&full, &other]);
+    router.policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RendezvousHash));
+    router.retry_config.max_retries = 5;
+    let mut of_full_worker = 0;
+    for session in 0..32 {
+        asked.store(0, Ordering::Relaxed);
+        router.full_queues = Default::default();
+        let before = refusals.load(Ordering::Relaxed);
+        let status = ask(&router, &session.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        of_full_worker += usize::from(refusals.load(Ordering::Relaxed) - before == 2);
+    }
+    assert!(of_full_worker > 0);
+    full_server.abort();
+    other_server.abort();
+}
+
+/// SGLang has one queue for each data-parallel rank, and there may be only one
+/// server. vLLM has one limit for the server, so another server comes first.
+#[tokio::test]
+async fn retry_after_a_full_rank_finds_another_rank_or_server() {
+    use crate::config::PolicyConfig;
+    use crate::core::DPAwareWorker;
+    for policy in [
+        PolicyConfig::ConsistentHash { virtual_nodes: 160 },
+        PolicyConfig::RendezvousHash,
+    ] {
+        let ranks = |url: &str| -> Vec<Arc<dyn Worker>> {
+            (0..2)
+                .map(|rank| {
+                    Arc::new(DPAwareWorker::new(
+                        url.to_string(),
+                        rank,
+                        2,
+                        WorkerType::Regular,
+                    )) as Arc<dyn Worker>
+                })
+                .collect()
+        };
+        let (url, refusals, full_server) = spawn_engine(|_, headers| {
+            (headers["x-data-parallel-rank"] == "0").then_some(SGLANG_QUEUE_FULL)
+        })
+        .await;
+        let mut workers = ranks(&url);
+        let mut router = router_for(&workers.iter().collect::<Vec<_>>());
+        router.intra_node_data_parallel_size = 2;
+        router.policy_registry = Arc::new(PolicyRegistry::new(policy.clone()));
+        for session in 0..16 {
+            router.full_queues = Default::default();
+            let status = ask(&router, &session.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{policy:?} {session}");
+        }
+        // Some sessions belong to the full rank.
+        assert!(refusals.load(Ordering::Relaxed) > 16, "{policy:?}");
+        full_server.abort();
+
+        // Both ranks of the first server are full. One retry is enough.
+        let (url, _, full_server) = spawn_engine(|_, _| Some(QUEUE_FULL)).await;
+        let (idle_url, _, idle_server) = spawn_engine(|_, _| None).await;
+        workers = ranks(&url);
+        workers.extend(ranks(&idle_url));
+        let mut router = router_for(&workers.iter().collect::<Vec<_>>());
+        router.intra_node_data_parallel_size = 2;
+        router.policy_registry = Arc::new(PolicyRegistry::new(policy.clone()));
+        router.retry_config.max_retries = 2;
+        for session in 0..32 {
+            router.full_queues = Default::default();
+            let status = ask(&router, &session.to_string()).await;
+            assert_eq!(status, StatusCode::OK, "{policy:?} {session}");
+        }
+        full_server.abort();
+        idle_server.abort();
+    }
+}
+
+/// The body of a 503 is read before the retry. A worker that hangs after the
+/// headers must not hold the request.
+#[tokio::test]
+async fn hung_body_of_a_503_does_not_hold_up_the_retry() {
+    let mut fixture = completion_response_fixture().await;
+    let router = Arc::get_mut(&mut fixture.router).unwrap();
+    router.policy_registry = Arc::new(PolicyRegistry::new(crate::config::PolicyConfig::RoundRobin));
+    router.retry_config = RetryConfig {
+        max_retries: 2,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        jitter_factor: 0.0,
+        ..Default::default()
+    };
+    let (_upstream, rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+    let hung = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(http::header::CONTENT_LENGTH, 100)
+        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+        .unwrap();
+    fixture.responses.send(hung).unwrap();
+    fixture
+        .responses
+        .send(Response::new(Body::from("data: [DONE]\n\n")))
+        .unwrap();
+    let request: CompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "m", "prompt": [1], "stream": true
+    }))
+    .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture
+            .router
+            .route_typed_request(None, &request, "/v1/completions", None),
+    )
+    .await
+    .expect("the retry waited for the hung body");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(fixture.worker.circuit_breaker().total_failures(), 1);
 }
 
 #[tokio::test]
@@ -4263,6 +5045,11 @@ async fn http_affinity_hits_skip_render_on_typed_and_transparent_paths() {
         let body = serde_json::json!({"messages":[{"role":"user","content":"hello"}], "session_params":{"session_id":"session"}});
         let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
         for turn in 0..2 {
+            if turn == 1 {
+                // Another worker that was just full must not cause a render.
+                let other = fixture.workers[1].url();
+                fixture.router.full_queues.mark(other);
+            }
             let response = if transparent {
                 fixture
                     .router
@@ -4291,6 +5078,19 @@ async fn http_affinity_hits_skip_render_on_typed_and_transparent_paths() {
                 }
             }
         }
+        // So must a binding to a worker that is avoided.
+        let bound = fixture.workers[0].url();
+        fixture.router.full_queues = Default::default();
+        fixture.router.full_queues.mark(bound);
+        let response = fixture
+            .router
+            .route_typed_request(None, &request, "/v1/chat/completions", None)
+            .await;
+        assert_eq!(selected_http_worker(response).await, 1);
+        let rendered = |(_, path, _): &(_, String, _)| path.ends_with("/render");
+        assert!(fixture.calls.lock().iter().any(rendered));
+        fixture.calls.lock().clear();
+        fixture.router.full_queues = Default::default();
         // An unavailable binding must return to preparation and fresh selection.
         fixture.workers[0].set_healthy(false);
         let response = fixture
@@ -5195,6 +5995,7 @@ fn create_test_regular_router() -> Router {
         kv_index_supervisor: None,
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
+        full_queues: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
         completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
@@ -5236,6 +6037,7 @@ fn create_test_grpc_router() -> Router {
         kv_index_supervisor: None,
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
+        full_queues: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
         completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
@@ -6205,6 +7007,7 @@ async fn http_completion_stream_requires_complete_model_output() {
         .send_typed_request(
             &request,
             TypedDispatch {
+                queue_full: &mut false,
                 headers: None,
                 route: "/v1/completions",
                 worker_url: worker.url(),
@@ -6470,6 +7273,7 @@ async fn http_completion_nonoutput_cancel_and_error_isolate_admitted_load() {
             .send_typed_request(
                 &request,
                 TypedDispatch {
+                    queue_full: &mut false,
                     headers: None,
                     route: "/v1/completions",
                     worker_url: fixture.worker.url(),
@@ -7208,6 +8012,7 @@ fn create_test_consistent_hash_router() -> Router {
         kv_index_supervisor: None,
         kv_reconcile_handle: None,
         kv_membership: Default::default(),
+        full_queues: Default::default(),
         kv_aware_session_affinity_ttl_secs: None,
         completion_history: None,
         prefix_preparation_timeout: Duration::from_secs(1),
@@ -7268,6 +8073,7 @@ fn select_for_test(
     let policy = router.policy_for_model(None);
     router.place(
         RegularRequest {
+            retry: false,
             history: None,
             policy: policy.as_ref(),
             model_id: None,
@@ -7333,6 +8139,7 @@ fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
     let select_bound = |target: &str| {
         router.place(
             RegularRequest {
+                retry: false,
                 history: None,
                 policy: policy.as_ref(),
                 model_id: None,
@@ -7869,6 +8676,7 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
     let affinity = crate::session_affinity::SessionAffinity::hard(7200);
     let pick = |key: &str, ids: &[u32]| {
         RegularRequest {
+            retry: false,
             history: None,
             policy: &policy,
             model_id: Some("m"),
@@ -8274,6 +9082,7 @@ async fn stalled_stream_response(worker: &FailingStreamWorker) -> Response {
         .send_typed_request(
             &serde_json::json!({"model": "test", "messages": [], "stream": true}),
             TypedDispatch {
+                queue_full: &mut false,
                 headers: None,
                 route: "/v1/chat/completions",
                 worker_url: &worker.url,
@@ -8430,6 +9239,7 @@ async fn assert_stalled_client_is_cut_off(transparent: bool) {
             .send_typed_request(
                 &serde_json::json!({"model": "test", "messages": [], "stream": true}),
                 TypedDispatch {
+                    queue_full: &mut false,
                     headers: None,
                     route: "/v1/chat/completions",
                     worker_url: &url,

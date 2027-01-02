@@ -2,6 +2,7 @@
 //! stream forwarding and settlement never consult the placement policy.
 use super::{
     emit_http_first_sse, hold_request_load_until_body_done, http_stages_json, insert_router_stages,
+    overload::detect_refusal,
     runtime::{
         dispatch_span, hold_forwarded_stream, hold_request_load_with_output_frame, OutcomeStream,
         WorkerAttempt,
@@ -62,6 +63,7 @@ impl Router {
             request_body,
             traffic,
             outcome,
+            queue_full,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
@@ -291,6 +293,19 @@ impl Router {
                     .into_response();
             }
         };
+
+        // A full queue is no sign of a broken worker, and no sign of a working
+        // one. Leave its circuit breaker alone; the retry goes to another worker.
+        // A Program stays bound to its worker, so only the breaker can move it.
+        let (res, refused) = if program_completion.is_none() {
+            detect_refusal(res).await
+        } else {
+            (res, false)
+        };
+        if refused {
+            outcome.take();
+            *queue_full = true;
+        }
 
         let status = StatusCode::from_u16(res.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -681,6 +696,11 @@ impl Router {
         .await
         {
             Ok(response) => {
+                let (response, refused) = if program_completion.is_none() {
+                    detect_refusal(response).await
+                } else {
+                    (response, false)
+                };
                 let status = response.status();
                 let kv_attempt = load.response_observation(
                     status,
@@ -711,6 +731,9 @@ impl Router {
                 // requests can return 304 without a worker failure.
                 let outcome = if status.is_success() {
                     Some(outcome)
+                } else if refused {
+                    self.full_queues.mark(worker.url());
+                    None
                 } else {
                     outcome.record(status == StatusCode::NOT_MODIFIED || status.is_client_error());
                     None

@@ -276,6 +276,7 @@ pub(super) fn select_stage(
                 registered: &registered,
                 candidates: &projected,
                 excluded: retry,
+                retry: false,
                 stage: stage_label(stage),
                 hold,
             },

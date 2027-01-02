@@ -227,6 +227,16 @@ vllm-router \
 
 On the regular HTTP router, a 2xx response counts once its body ends: a worker
 that breaks a stream partway counts as a failure, a client that disconnects does not.
+A 503 because the queue of vLLM or SGLang is full counts as neither: the worker is
+busy, not broken. For one second after such an answer, all requests prefer other
+workers. Then the worker is tried again, so without retries a worker that stays full
+fails some requests every second. If every worker is full, requests can use up their
+retries. The router only recognizes such a 503 with a `Content-Length` of at most 1024
+bytes. This does not apply to Program scheduling, gRPC workers, and `/v1/messages` of
+SGLang, which hides the reason. Requests that the router passes through unchanged,
+such as `/v1/responses`, avoid a full worker too, but have no retry. For a streaming
+request, SGLang reports a full queue inside a 200 response, which the router does not
+detect.
 
 **Retry Policy:** Retries on HTTP status codes 408/429/500/502/503/504, with backoff/jitter between attempts.
 

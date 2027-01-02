@@ -75,8 +75,11 @@ pub struct PinRequest<'a> {
     /// The workers as the policy ranks them. A P/D stage passes views that
     /// report the stage's sampled load.
     pub candidates: &'a [Arc<dyn Worker>],
-    /// URLs that already failed this request.
+    /// URLs that this attempt must not use.
     pub excluded: &'a [String],
+    /// An earlier attempt of this request failed. Workers can also be excluded
+    /// on the first attempt, and that must not stop soft fair share.
+    pub retry: bool,
     /// `stage` label of the prefix routing metric.
     pub stage: &'static str,
     /// Decode commit reuses the admission binder so `finish_session` cannot
@@ -403,6 +406,7 @@ impl SessionAffinity {
             RouteHold {
                 held: request.hold,
                 loads: load_view,
+                retry: request.retry,
             },
             |counts, avoid| {
                 let base = retry_exclusions(request.candidates, request.excluded);
@@ -498,6 +502,7 @@ impl SessionAffinity {
             RouteHold {
                 held: None,
                 loads: None,
+                retry: !excluded.is_empty(),
             },
             |counts, _avoid| first_pick(counts),
         )
@@ -589,7 +594,7 @@ impl SessionAffinity {
                 // A retry keeps the pin that is current now. A concurrent turn
                 // may already have moved it off the worker this attempt failed
                 // on; soft fair share must not overwrite that newer pin.
-                if self.mode != Mode::Soft || !excluded.is_empty() {
+                if self.mode != Mode::Soft || route.retry {
                     touch(&mut store, key, self.ttl, now);
                     return Some((idx, RouteResult::StickyHit));
                 }
@@ -697,6 +702,7 @@ impl SessionAffinity {
 struct RouteHold<'a> {
     held: Option<&'a SessionHold>,
     loads: Option<&'a [usize]>,
+    retry: bool,
 }
 
 /// Binder held from deferred admission until the decode commit finishes.
@@ -939,6 +945,7 @@ mod tests {
             registered: workers,
             candidates: workers,
             excluded,
+            retry: !excluded.is_empty(),
             stage: "regular",
             hold: None,
         }
@@ -1269,6 +1276,7 @@ mod tests {
                     registered: &registered,
                     candidates: &idle,
                     excluded: &[],
+                    retry: false,
                     stage: "prefill",
                     hold: None,
                 },
@@ -1284,6 +1292,7 @@ mod tests {
                     registered: &registered,
                     candidates: &idle,
                     excluded: &[],
+                    retry: false,
                     stage: "prefill",
                     hold: None,
                 },
@@ -1300,6 +1309,7 @@ mod tests {
                     registered: &registered,
                     candidates: &busy,
                     excluded: &[],
+                    retry: false,
                     stage: "prefill",
                     hold: None,
                 },
@@ -1651,6 +1661,7 @@ mod tests {
                         registered: &registered,
                         candidates: &candidates,
                         excluded,
+                        retry: !excluded.is_empty(),
                         stage: "regular",
                         hold: None,
                     },
@@ -2055,6 +2066,7 @@ mod tests {
                     registered: &workers,
                     candidates: &workers,
                     excluded: &[],
+                    retry: false,
                     stage: "decode",
                     hold: Some(&hold),
                 },

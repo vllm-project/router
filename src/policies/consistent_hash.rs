@@ -4,7 +4,7 @@
 //! session ID or user ID, ensuring that requests from the same user/session are
 //! consistently routed to the same worker for better cache locality.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use tracing::debug;
@@ -69,6 +69,13 @@ impl ConsistentHashPolicy {
             if *current == worker_urls {
                 return; // No change needed
             }
+            // The lookup skips workers that are not in the list, which gives the
+            // same result as a ring without them. A retry that leaves out a full
+            // worker must not rebuild the ring for everyone.
+            let known: HashSet<&str> = current.iter().map(String::as_str).collect();
+            if worker_urls.iter().all(|url| known.contains(url.as_str())) {
+                return;
+            }
         }
 
         // Rebuild hash ring
@@ -101,7 +108,7 @@ impl ConsistentHashPolicy {
     }
 
     /// Find the worker for a given hash key using consistent hashing
-    fn find_worker_by_hash(&self, hash_key: &str) -> Option<String> {
+    fn find_worker_by_hash(&self, hash_key: &str, workers: &[Arc<dyn Worker>]) -> Option<String> {
         let hash_value = Self::fbi_hash(hash_key);
 
         let ring = self.hash_ring.read().unwrap();
@@ -109,12 +116,12 @@ impl ConsistentHashPolicy {
             return None;
         }
 
-        // Find the first worker with hash >= our hash value
-        // If none found, wrap around to the first worker (smallest hash)
+        // Find the first of these workers with hash >= our hash value
+        // If none found, wrap around to the smallest hash
         let selected_worker = ring
             .range(hash_value..)
-            .next()
-            .or_else(|| ring.iter().next())
+            .chain(ring.range(..hash_value))
+            .find(|(_, url)| workers.iter().any(|worker| worker.url() == url.as_str()))
             .map(|(_, worker_url)| worker_url.clone());
 
         if let Some(ref worker) = selected_worker {
@@ -173,7 +180,7 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
         info!("CONSISTENT_HASH_DEBUG: Extracted hash key: {}", hash_key);
 
         // Find target worker using consistent hashing
-        let target_worker_url = match self.find_worker_by_hash(&hash_key) {
+        let target_worker_url = match self.find_worker_by_hash(&hash_key, workers) {
             Some(url) => {
                 info!(
                     "CONSISTENT_HASH_DEBUG: Hash key '{}' mapped to worker: {}",
@@ -441,6 +448,32 @@ mod tests {
                 Arc::new(BasicWorker::new(url.to_string(), WorkerType::Regular)) as Arc<dyn Worker>
             })
             .collect()
+    }
+
+    #[test]
+    fn a_shorter_worker_list_keeps_the_ring_and_moves_only_its_sessions() {
+        let workers: Vec<Arc<dyn Worker>> = (0..4)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://w{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let pick = |policy: &ConsistentHashPolicy, workers: &[Arc<dyn Worker>], key: usize| {
+            let index = policy.select_worker(workers, Some(&format!("session {key}")));
+            workers[index.unwrap()].url().to_string()
+        };
+        let policy = ConsistentHashPolicy::new();
+        let before: Vec<_> = (0..200).map(|key| pick(&policy, &workers, key)).collect();
+        let fresh = ConsistentHashPolicy::new();
+        for (key, before) in before.iter().enumerate() {
+            let after = pick(&policy, &workers[1..], key);
+            // The same choice as with a ring of the shorter list.
+            assert_eq!(after, pick(&fresh, &workers[1..], key));
+            assert!(after == *before || before == workers[0].url());
+        }
+        assert_eq!(policy.current_workers.read().unwrap().len(), 4);
     }
 
     #[test]
