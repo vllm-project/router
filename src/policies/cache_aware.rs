@@ -73,6 +73,7 @@ use crate::protocols::spec::cache_routing;
 use crate::tree::{PrefixMatchResult, Tree};
 use dashmap::DashMap;
 use rand::Rng;
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
@@ -93,7 +94,7 @@ pub struct CacheAwarePlacement {
     pub match_rate: f32,
 }
 
-/// Prefix matching prepared before PD admission; selection samples fresh load.
+/// Prefix matching prepared before admission; selection samples fresh load.
 pub struct PreparedCacheSelection {
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
@@ -132,6 +133,8 @@ impl PreparedCacheSelection {
 #[derive(Debug)]
 pub struct CacheAwarePolicy {
     config: CacheAwareConfig,
+    // Custom workers may omit Worker::load_state.
+    fallback_selection: SelectionContext,
     trees: Arc<DashMap<String, Arc<Tree>>>, // model_id -> Arc<Tree>
     eviction_handle: Option<thread::JoinHandle<()>>,
 }
@@ -170,6 +173,7 @@ impl CacheAwarePolicy {
 
         Self {
             config,
+            fallback_selection: SelectionContext::default(),
             trees,
             eviction_handle,
         }
@@ -305,12 +309,12 @@ impl CacheAwarePolicy {
         self.select_prepared(workers, prepared.as_ref(), stage, false)
     }
 
-    pub(crate) fn select_worker_with_tool_chat_prefix(
+    pub(super) fn prepare_tool_chat_prefix(
         &self,
         workers: &[Arc<dyn Worker>],
         key: &str,
         model_id: Option<&str>,
-    ) -> Option<usize> {
+    ) -> Option<PreparedCacheSelection> {
         let healthy = get_healthy_worker_indices(workers);
         let first = workers.get(*healthy.first()?)?;
         let tree = self.tree_for_model(model_id.unwrap_or_else(|| first.model_id()));
@@ -325,12 +329,11 @@ impl CacheAwarePolicy {
                 (url.to_owned(), (Vec::new(), f64::from(rate)))
             })
             .collect();
-        let prepared = PreparedCacheSelection {
+        Some(PreparedCacheSelection {
             tree,
             candidates,
             text_fallback: true,
-        };
-        self.select_prepared(workers, Some(&prepared), "regular", false)
+        })
     }
 
     pub(crate) fn tool_chat_prefix(
@@ -460,6 +463,44 @@ impl CacheAwarePolicy {
         stage: &'static str,
         probe: bool,
     ) -> Option<usize> {
+        self.commit_prepared(workers, prepared, stage, probe, |index| index)
+    }
+
+    pub(super) fn reserve_regular<T>(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        prepared: Option<&PreparedCacheSelection>,
+        reserve: impl FnOnce(usize) -> T,
+    ) -> Option<T> {
+        // Candidate lists can overlap, reorder or contain clones sharing load.
+        // Lock each distinct counter once in address order, even across aliases.
+        let mut locks: SmallVec<[_; 8]> = workers
+            .iter()
+            .map(|worker| {
+                worker
+                    .load_state()
+                    .map_or(&self.fallback_selection.lock, |load| &load.cache_selection)
+            })
+            .collect();
+        locks.sort_unstable_by_key(|lock| std::ptr::from_ref(*lock));
+        locks.dedup_by(|a, b| std::ptr::eq(*a, *b));
+        let guards: SmallVec<[_; 8]> = locks.into_iter().map(|lock| lock.lock()).collect();
+        self.commit_prepared(workers, prepared, "regular", false, |index| {
+            let result = reserve(index);
+            // Release before writing prefix history or publishing the selection.
+            drop(guards);
+            result
+        })
+    }
+
+    fn commit_prepared<T>(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        prepared: Option<&PreparedCacheSelection>,
+        stage: &'static str,
+        probe: bool,
+        commit: impl FnOnce(usize) -> T,
+    ) -> Option<T> {
         let healthy = get_healthy_worker_indices(workers);
         let (min_load, max_load) = self.load_range(workers, &healthy);
         let imbalanced = self.is_imbalanced(min_load, max_load);
@@ -480,8 +521,9 @@ impl CacheAwarePolicy {
                 );
             }
             let index = Self::least_loaded(workers, &healthy)?;
+            let result = commit(index);
             Self::record_selection(workers, index);
-            return Some(index);
+            return Some(result);
         };
         let best_rate = matches
             .iter()
@@ -494,6 +536,7 @@ impl CacheAwarePolicy {
                 .map(|i| (i, workers[healthy[i]].load())),
         )?;
         let index = healthy[position];
+        let result = commit(index);
         for key in &matches[position].0 {
             prepared.tree.insert(key, workers[index].url());
         }
@@ -518,7 +561,7 @@ impl CacheAwarePolicy {
             "Cache prefix decision"
         );
         Self::record_selection(workers, index);
-        Some(index)
+        Some(result)
     }
 
     fn select_worker_min_load(
@@ -1566,6 +1609,38 @@ mod tests {
             ),
             Some((1, true))
         );
+    }
+
+    #[test]
+    fn regular_reservation_holds_lock_for_tokens_fallback_and_missing_inputs() {
+        let (policy, workers) = cache_fixture(3, CacheAwareConfig::default());
+        let tokens = policy
+            .prepare_selection(
+                &workers,
+                KvRequestTokens::Shared(Some(&[1, 2, 3])),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let text = policy
+            .prepare_tool_chat_prefix(&workers, "tool input", None)
+            .unwrap();
+        let selection = |i: usize| &workers[i].load_state().unwrap().cache_selection;
+        let candidates = [workers[1].clone(), workers[0].clone(), workers[1].clone()];
+        for prepared in [Some(&tokens), Some(&text), None] {
+            let guard = policy
+                .reserve_regular(&candidates, prepared, |index| {
+                    assert!(selection(0).try_lock().is_none());
+                    assert!(selection(1).try_lock().is_none());
+                    assert!(selection(2).try_lock().is_some());
+                    WorkerLoadGuard::new(candidates[index].as_ref())
+                })
+                .unwrap();
+            assert!(selection(0).try_lock().is_some());
+            assert!(selection(1).try_lock().is_some());
+            drop(guard);
+        }
     }
 
     #[test]

@@ -15,6 +15,24 @@ pub(crate) struct SelectedWorker {
     pub worker: Arc<dyn Worker>,
     pub kv_receipt: Option<ObservedKvSelection>,
     pub history: Option<HistoryObservation>,
+    pub reservation: Option<RegularReservation>,
+}
+
+/// Holds load until dispatch adopts it or the selection is abandoned.
+pub(crate) struct RegularReservation(Option<Arc<dyn Worker>>);
+
+impl RegularReservation {
+    pub fn into_worker(mut self) -> Arc<dyn Worker> {
+        self.0.take().expect("reservation owns its worker")
+    }
+}
+
+impl Drop for RegularReservation {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            worker.decrement_load();
+        }
+    }
 }
 
 /// Materialize routing text only when the selected placement path uses it.
@@ -63,6 +81,7 @@ impl RegularRequest<'_> {
             worker,
             kv_receipt,
             history: None,
+            reservation: None,
         }
     }
 
@@ -127,36 +146,36 @@ impl RegularRequest<'_> {
                 worker: available.get(receipt.worker_index)?.clone(),
                 kv_receipt: Some((receipt, prediction, trace)),
                 history,
+                reservation: None,
             });
-        } else {
-            self.pick(available, legacy_input)?
-        };
-        Some(SelectedWorker {
-            worker: available.get(index)?.clone(),
-            kv_receipt: None,
-            history: None,
-        })
-    }
-
-    fn pick<'a>(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        legacy_input: impl FnOnce(LegacyText) -> (Option<Cow<'a, str>>, Option<RequestHeaders>),
-    ) -> Option<usize> {
-        if let Some(cache) = cache_aware_policy(self.policy) {
-            if matches!(self.tokens, KvRequestTokens::PerWorker(inputs) if inputs.is_empty()) {
-                if let (Some(key), _) = legacy_input(LegacyText::ToolChatFallback) {
-                    return cache.select_worker_with_tool_chat_prefix(workers, &key, self.model_id);
+        } else if let Some(cache) = cache_aware_policy(self.policy) {
+            // The fallback callback also arranges success-only learning on retries.
+            let tool_key = match self.tokens {
+                KvRequestTokens::PerWorker(inputs) if inputs.is_empty() => {
+                    legacy_input(LegacyText::ToolChatFallback).0
                 }
-            }
-            cache.select_worker_with_inputs(
-                workers,
-                self.tokens,
-                self.model_id,
-                self.lora_name,
-                self.cache_salt,
-                "regular",
-            )
+                _ => None,
+            };
+            let prepared = match tool_key {
+                Some(key) => cache.prepare_tool_chat_prefix(available, &key, self.model_id),
+                None => cache.prepare_selection(
+                    available,
+                    self.tokens,
+                    self.model_id,
+                    self.lora_name,
+                    self.cache_salt,
+                ),
+            };
+            return cache.reserve_regular(available, prepared.as_ref(), |index| {
+                let worker = &available[index];
+                worker.increment_load();
+                SelectedWorker {
+                    worker: worker.clone(),
+                    kv_receipt: None,
+                    history: None,
+                    reservation: Some(RegularReservation(Some(worker.clone()))),
+                }
+            });
         } else {
             let (text, headers) = legacy_input(if self.policy.needs_cache_routing_key() {
                 LegacyText::CacheKey
@@ -164,8 +183,14 @@ impl RegularRequest<'_> {
                 LegacyText::Request
             });
             self.policy
-                .select_worker_with_headers(workers, text.as_deref(), headers.as_ref())
-        }
+                .select_worker_with_headers(available, text.as_deref(), headers.as_ref())?
+        };
+        Some(SelectedWorker {
+            worker: available.get(index)?.clone(),
+            kv_receipt: None,
+            history: None,
+            reservation: None,
+        })
     }
 
     fn first_pick<'a>(
