@@ -141,6 +141,33 @@ fn session_id_value(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Resolve explicit identities on a parsed chat request without scanning messages or tools.
+/// The policy handles headers and the no-identity fallback separately.
+pub(crate) fn chat_hash_key(
+    chat: &crate::protocols::spec::ChatCompletionRequest,
+) -> Option<String> {
+    // Keep the existing chat path's blank-session check without trimming real IDs.
+    if let Some(id) = session_id_value(
+        chat.session_params
+            .as_ref()
+            .and_then(|params| params.get("session_id")),
+    )
+    .filter(|id| !id.trim().is_empty())
+    {
+        return Some(format!("session:{id}"));
+    }
+    if let Some(id) = chat.user.as_deref().filter(|id| !id.is_empty()) {
+        return Some(format!("user:{id}"));
+    }
+    if let Some(id) = session_id_value(chat.other.get("session_id")) {
+        return Some(format!("session:{id}"));
+    }
+    if let Some(id) = session_id_value(chat.other.get("user_id")) {
+        return Some(format!("user:{id}"));
+    }
+    None
+}
+
 /// Extract hash key from HTTP headers
 pub(crate) fn extract_hash_key_from_headers(headers: &RequestHeaders) -> Option<String> {
     header_key(|name| headers.get(name).map(String::as_str))
@@ -327,6 +354,7 @@ pub(crate) fn extract_field_value(text: &str, field_name: &str) -> Option<String
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::protocols::spec::ChatCompletionRequest;
     use std::collections::HashMap;
 
     // === extract_field_value tests ===
@@ -675,5 +703,182 @@ mod tests {
         assert_eq!(extract_session_id(Some(body), None), Some("u".to_string()));
         let body = r#"{"session_params": "s", "user": {"id": 1}, "session_id": "c"}"#;
         assert_eq!(extract_session_id(Some(body), None), Some("c".to_string()));
+    }
+
+    fn chat_with_session_params(session_id: serde_json::Value) -> ChatCompletionRequest {
+        let mut params = HashMap::new();
+        params.insert("session_id".to_string(), session_id);
+        ChatCompletionRequest {
+            session_params: Some(params),
+            ..Default::default()
+        }
+    }
+
+    fn chat_with_other(pairs: &[(&str, serde_json::Value)]) -> ChatCompletionRequest {
+        let mut chat = ChatCompletionRequest::default();
+        for (key, value) in pairs {
+            chat.other.insert(key.to_string(), value.clone());
+        }
+        chat
+    }
+
+    #[test]
+    fn test_chat_hash_key_session_params() {
+        let chat = chat_with_session_params(serde_json::json!("sess-1"));
+        assert_eq!(chat_hash_key(&chat), Some("session:sess-1".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_user() {
+        let chat = ChatCompletionRequest {
+            user: Some("alice".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(chat_hash_key(&chat), Some("user:alice".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_other_session_id() {
+        let chat = chat_with_other(&[("session_id", serde_json::json!("legacy123"))]);
+        assert_eq!(chat_hash_key(&chat), Some("session:legacy123".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_other_user_id() {
+        let chat = chat_with_other(&[("user_id", serde_json::json!("uid456"))]);
+        assert_eq!(chat_hash_key(&chat), Some("user:uid456".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_precedence() {
+        // All four sources present: session_params wins, then user, then the
+        // passthrough session_id, then the passthrough user_id.
+        let mut chat = chat_with_other(&[
+            ("session_id", serde_json::json!("c")),
+            ("user_id", serde_json::json!("d")),
+        ]);
+        chat.user = Some("b".to_string());
+        let mut params = HashMap::new();
+        params.insert("session_id".to_string(), serde_json::json!("a"));
+        chat.session_params = Some(params);
+        assert_eq!(chat_hash_key(&chat), Some("session:a".to_string()));
+
+        chat.session_params = None;
+        assert_eq!(chat_hash_key(&chat), Some("user:b".to_string()));
+
+        chat.user = None;
+        assert_eq!(chat_hash_key(&chat), Some("session:c".to_string()));
+
+        chat.other.remove("session_id");
+        assert_eq!(chat_hash_key(&chat), Some("user:d".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_session_params_overrides_other_session_id() {
+        let mut chat = chat_with_other(&[("session_id", serde_json::json!("shadow"))]);
+        let mut params = HashMap::new();
+        params.insert("session_id".to_string(), serde_json::json!("typed"));
+        chat.session_params = Some(params);
+        assert_eq!(chat_hash_key(&chat), Some("session:typed".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_empty_session_params_falls_through() {
+        let mut chat = chat_with_session_params(serde_json::json!(""));
+        chat.user = Some("alice".to_string());
+        assert_eq!(chat_hash_key(&chat), Some("user:alice".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_blank_nested_session_does_not_mask_user() {
+        let mut chat = chat_with_session_params(serde_json::json!(" \t\n"));
+        assert_eq!(chat_hash_key(&chat), None);
+        chat.user = Some("alice".to_string());
+        assert_eq!(chat_hash_key(&chat).as_deref(), Some("user:alice"));
+
+        let chat = chat_with_session_params(serde_json::json!(" s "));
+        assert_eq!(chat_hash_key(&chat).as_deref(), Some("session: s "));
+    }
+
+    #[test]
+    fn test_chat_hash_key_non_string_session_params_falls_through() {
+        // Booleans, null, objects and arrays are not session ids; the search
+        // continues with the next field instead of giving up.
+        for bad in [
+            serde_json::json!(true),
+            serde_json::json!(null),
+            serde_json::json!({"id": 1}),
+            serde_json::json!(["s"]),
+        ] {
+            let mut chat = chat_with_session_params(bad);
+            chat.user = Some("alice".to_string());
+            assert_eq!(chat_hash_key(&chat), Some("user:alice".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_chat_hash_key_session_params_without_session_id_falls_through() {
+        let mut params = HashMap::new();
+        params.insert("other".to_string(), serde_json::json!("val"));
+        let chat = ChatCompletionRequest {
+            session_params: Some(params),
+            user: Some("alice".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(chat_hash_key(&chat), Some("user:alice".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_empty_user_falls_through() {
+        let mut chat = chat_with_other(&[("session_id", serde_json::json!("legacy123"))]);
+        chat.user = Some(String::new());
+        assert_eq!(chat_hash_key(&chat), Some("session:legacy123".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_invalid_other_session_id_falls_through() {
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!(null),
+            serde_json::json!(false),
+            serde_json::json!({"id": 1}),
+        ] {
+            let chat = chat_with_other(&[
+                ("session_id", bad),
+                ("user_id", serde_json::json!("uid456")),
+            ]);
+            assert_eq!(chat_hash_key(&chat), Some("user:uid456".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_chat_hash_key_numeric_ids() {
+        let chat = chat_with_session_params(serde_json::json!(42));
+        assert_eq!(chat_hash_key(&chat), Some("session:42".to_string()));
+
+        let chat = chat_with_other(&[("session_id", serde_json::json!(7))]);
+        assert_eq!(chat_hash_key(&chat), Some("session:7".to_string()));
+
+        let chat = chat_with_other(&[("user_id", serde_json::json!(99))]);
+        assert_eq!(chat_hash_key(&chat), Some("user:99".to_string()));
+    }
+
+    #[test]
+    fn test_chat_hash_key_none_when_missing() {
+        let chat = ChatCompletionRequest::default();
+        assert_eq!(chat_hash_key(&chat), None);
+    }
+
+    #[test]
+    fn test_chat_hash_key_none_when_all_invalid() {
+        let mut chat = chat_with_other(&[
+            ("session_id", serde_json::json!(null)),
+            ("user_id", serde_json::json!(["u"])),
+        ]);
+        chat.user = Some(String::new());
+        let mut params = HashMap::new();
+        params.insert("session_id".to_string(), serde_json::json!(false));
+        chat.session_params = Some(params);
+        assert_eq!(chat_hash_key(&chat), None);
     }
 }
