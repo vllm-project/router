@@ -139,6 +139,7 @@ class RouterArgs:
     decode_session_affinity_ttl_secs: Optional[int] = None
     # JSON encoder orchestration. Appended so existing positional slots stay put.
     epd_config: Optional[str] = None
+    grpc_worker_metrics_port: Optional[int] = None
 
     @staticmethod
     def add_cli_args(
@@ -177,6 +178,12 @@ class RouterArgs:
             nargs="*",
             default=[],
             help="List of worker URLs (e.g., http://worker1:8000 http://worker2:8000)",
+        )
+        parser.add_argument(
+            f"--{prefix}grpc-worker-metrics-port",
+            type=int,
+            default=RouterArgs.grpc_worker_metrics_port,
+            help="Shared HTTP metrics port on gRPC worker hosts; omit to disable scraping",
         )
 
         parser.add_argument(

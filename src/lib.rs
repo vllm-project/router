@@ -6,6 +6,7 @@ pub mod backend;
 pub mod config;
 pub mod logging;
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 
 pub mod core;
 pub mod data_connector;
@@ -66,6 +67,7 @@ struct Router {
     host: String,
     port: u16,
     worker_urls: Vec<String>,
+    grpc_worker_metrics_port: Option<NonZeroU16>,
     policy: PolicyType,
     router_temperature: f64,
     kv_penalty_host: f64,
@@ -482,7 +484,8 @@ impl Router {
         decode_session_affinity = None,
         prefill_session_affinity_ttl_secs = None,
         decode_session_affinity_ttl_secs = None,
-        epd_config = None
+        epd_config = None,
+        grpc_worker_metrics_port = None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -583,6 +586,7 @@ impl Router {
         prefill_session_affinity_ttl_secs: Option<u64>,
         decode_session_affinity_ttl_secs: Option<u64>,
         epd_config: Option<String>,
+        grpc_worker_metrics_port: Option<u16>,
     ) -> PyResult<Self> {
         use clap::ValueEnum;
         let worker_metric_label = config::WorkerMetricLabel::from_str(&worker_metric_label, false)
@@ -617,10 +621,20 @@ impl Router {
                 "wasm_middleware_sha256 requires wasm_middleware",
             ));
         }
+        let grpc_worker_metrics_port = grpc_worker_metrics_port
+            .map(|port| {
+                NonZeroU16::new(port).ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "grpc_worker_metrics_port must be nonzero",
+                    )
+                })
+            })
+            .transpose()?;
         Ok(Router {
             host,
             port,
             worker_urls,
+            grpc_worker_metrics_port,
             policy,
             router_temperature,
             kv_penalty_host,
@@ -796,9 +810,14 @@ impl Router {
                 },
             };
             let interval = std::time::Duration::from_secs(self.worker_canary_interval_secs);
-            server::startup_with_prefill_bypass(config, interval, self.pd_prefill_bypass)
-                .await
-                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
+            server::startup_with_grpc_worker_metrics(
+                config,
+                interval,
+                self.pd_prefill_bypass,
+                self.grpc_worker_metrics_port,
+            )
+            .await
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))
         })
     }
 }

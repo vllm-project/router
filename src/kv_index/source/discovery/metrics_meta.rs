@@ -149,7 +149,7 @@ mod tests {
     #[test]
     fn parses_each_dp_engine_separately() {
         let metrics = r#"
-    vllm:cache_config_info{block_size="16",engine="1"} 1.0
+    vllm:cache_config_info{block_size=16,aux="x,} \"y\"\q",ignored,engine="1"} 1.0
     vllm:cache_config_info{block_size="32",engine="0"} 1.0
     "#;
         let (engines, _) = parse_cache_config_info(metrics);

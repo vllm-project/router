@@ -417,10 +417,12 @@ class TestSessionAffinityArgs:
             "prefill_session_affinity_ttl_secs",
             "decode_session_affinity_ttl_secs",
             "epd_config",
+            "grpc_worker_metrics_port",
         ]
         assert signature.parameters["allow_plaintext_grpc_worker_auth"].default is False
         assert signature.parameters["kv_aware_completion_history"].default is False
         assert signature.parameters["epd_config"].default is None
+        assert signature.parameters["grpc_worker_metrics_port"].default is None
 
         from vllm_router_rs import PolicyType
 
