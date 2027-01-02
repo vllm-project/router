@@ -28,7 +28,7 @@ use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{debug, error, info, warn};
 
 /// Administrative probes may send the shared key only to configured transports.
@@ -1641,56 +1641,44 @@ impl PdRouterBase {
     }
 
     pub fn readiness(&self) -> Response {
-        // PD router is ready if it has at least one healthy prefill AND one healthy decode worker
         let prefill_workers = self.worker_registry.get_prefill_workers();
         let decode_workers = self.worker_registry.get_decode_workers();
-
         let healthy_prefill_count = prefill_workers.iter().filter(|w| w.is_healthy()).count();
-
         let healthy_decode_count = decode_workers.iter().filter(|w| w.is_healthy()).count();
-
-        let total_prefill = prefill_workers.len();
-        let total_decode = decode_workers.len();
-
-        if healthy_prefill_count > 0 && healthy_decode_count > 0 {
-            Json(json!({
-                "status": "ready",
-                "prefill": {
-                    "healthy": healthy_prefill_count,
-                    "total": total_prefill
-                },
-                "decode": {
-                    "healthy": healthy_decode_count,
-                    "total": total_decode
+        let prefill_in_flight: usize = prefill_workers.iter().map(|w| w.load()).sum();
+        let decode_in_flight: usize = decode_workers.iter().map(|w| w.load()).sum();
+        let sampled_at_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let mut summary = json!({
+            "status": "ready",
+            "prefill": {
+                "healthy": healthy_prefill_count,
+                "total": prefill_workers.len()
+            },
+            "decode": {
+                "healthy": healthy_decode_count,
+                "total": decode_workers.len()
+            },
+            "pd_service": {
+                "version": 1,
+                "load_sample": {
+                    "sampled_at_unix_ms": sampled_at_unix_ms,
+                    "prefill_in_flight": prefill_in_flight,
+                    "decode_in_flight": decode_in_flight
                 }
-            }))
-            .into_response()
-        } else {
-            let mut reasons = Vec::new();
-            if healthy_prefill_count == 0 {
-                reasons.push("no healthy prefill workers");
             }
-            if healthy_decode_count == 0 {
-                reasons.push("no healthy decode workers");
-            }
-
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "status": "not_ready",
-                    "reason": reasons.join(", "),
-                    "prefill": {
-                        "healthy": healthy_prefill_count,
-                        "total": total_prefill
-                    },
-                    "decode": {
-                        "healthy": healthy_decode_count,
-                        "total": total_decode
-                    }
-                })),
-            )
-                .into_response()
-        }
+        });
+        let reason = match (healthy_prefill_count, healthy_decode_count) {
+            (0, 0) => "no healthy prefill workers, no healthy decode workers",
+            (0, _) => "no healthy prefill workers",
+            (_, 0) => "no healthy decode workers",
+            _ => return Json(summary).into_response(),
+        };
+        summary["status"] = json!("not_ready");
+        summary["reason"] = json!(reason);
+        (StatusCode::SERVICE_UNAVAILABLE, Json(summary)).into_response()
     }
 }
 
@@ -1703,6 +1691,50 @@ mod tests {
     use crate::routers::test_support::{
         start_admin_auth_mock_server, start_pd_admin_auth_mock_server,
     };
+
+    #[tokio::test]
+    async fn readiness_reports_pd_service_load_sample_when_a_stage_is_unavailable() {
+        let router = create_test_pd_router();
+        let p = Arc::new(BasicWorker::new(
+            "http://prefill".into(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+        ));
+        let d = Arc::new(BasicWorker::new("http://decode".into(), WorkerType::Decode));
+        p.set_healthy(true);
+        d.set_healthy(true);
+        for worker in [&p, &d] {
+            router.worker_registry.register(worker.clone());
+        }
+        p.increment_load();
+        for healthy in [true, false] {
+            d.set_healthy(healthy);
+            let response = router.readiness();
+            assert_eq!(
+                response.status(),
+                if healthy {
+                    StatusCode::OK
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            );
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let summary: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(summary["prefill"], json!({"healthy":1, "total":1}));
+            assert_eq!(
+                summary["decode"],
+                json!({"healthy":usize::from(healthy), "total":1})
+            );
+            assert_eq!(summary["pd_service"]["version"], 1);
+            let sample = &summary["pd_service"]["load_sample"];
+            assert!(sample["sampled_at_unix_ms"].as_u64().unwrap() > 0);
+            assert_eq!(sample["prefill_in_flight"], 1);
+            assert_eq!(sample["decode_in_flight"], 0);
+        }
+    }
 
     #[tokio::test]
     async fn pd_load_monitor_omits_a_failed_probe_beside_a_positive_load() {

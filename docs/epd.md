@@ -256,6 +256,36 @@ handoff. D receives the same featured prompt with KV transfer parameters,
 without P's EC handles. P errors or missing NIXL KV handles stop the pipeline.
 Dynamic P/D discovery is not supported with EPD yet.
 
+## P/D service readiness
+
+The downstream P/D Router's `GET /readiness` reports the healthy and total
+worker counts for Prefill and Decode. The `pd_service` object identifies
+version 1 of the service summary and includes a timestamped sample of
+Router-tracked in-flight work for both stages:
+
+```json
+{
+  "status": "ready",
+  "prefill": {"healthy": 1, "total": 1},
+  "decode": {"healthy": 2, "total": 2},
+  "pd_service": {
+    "version": 1,
+    "load_sample": {
+      "sampled_at_unix_ms": 1798900000000,
+      "prefill_in_flight": 1,
+      "decode_in_flight": 3
+    }
+  }
+}
+```
+
+The timestamp is the Unix time in milliseconds when the downstream Router
+sampled its local request counters. Consume that timestamp when deciding
+whether to reuse a previous sample. These counters describe Router-tracked
+work at each stage, including registered DP ranks. Each stage counts
+independently. When one stage has no healthy workers, `/readiness` returns
+HTTP 503 with the same summary and a reason.
+
 ## Data-parallel consumers
 
 E and P/PD instance counts are independent. For example, 2E+1PD or 4E+2PD
