@@ -1,6 +1,6 @@
 //! Bounded SSE hand-off for HTTP proxy responses.
 use super::stream_output::OutputFrameProducer;
-use crate::metrics::RouterMetrics;
+use crate::metrics::{RouterMetrics, UsageSample};
 use futures_util::Stream;
 use parking_lot::Mutex;
 use std::future::Future;
@@ -37,7 +37,7 @@ pub(crate) const SSE_FORWARD_QUEUE_CHUNKS: usize = 8;
 /// `fail()` must be followed by dropping `SseForward`: closing its sender wakes
 /// the body, which does not have a separate waker for this slot.
 struct SseForwardState {
-    terminal: Mutex<Option<String>>,
+    terminal: Mutex<Option<Result<UsageSample, String>>>,
     route: String,
     stop_recorded: AtomicBool,
 }
@@ -46,12 +46,8 @@ impl SseForwardState {
     fn set_error(&self, message: String) {
         let mut slot = self.terminal.lock();
         if slot.is_none() {
-            *slot = Some(message);
+            *slot = Some(Err(message));
         }
-    }
-
-    fn take_error(&self) -> Option<String> {
-        self.terminal.lock().take()
     }
 
     fn record_stop(&self, reason: &'static str) {
@@ -141,6 +137,11 @@ impl SseForward {
         self.state.set_error(message);
     }
 
+    /// Publish usage only when the response body drains the last queued frame.
+    pub(crate) fn finish_with_usage(&self, usage: UsageSample) {
+        self.state.terminal.lock().get_or_insert(Ok(usage));
+    }
+
     fn expire(&self) -> HandOff {
         self.state.record_stop("stall_timeout");
         warn!(
@@ -174,7 +175,15 @@ impl Stream for SseForwardBody {
             // told the stream failed without losing frames it is owed.
             Poll::Ready(None) if !this.read_terminal => {
                 this.read_terminal = true;
-                Poll::Ready(this.state.take_error().map(Err))
+                let terminal = this.state.terminal.lock().take();
+                match terminal {
+                    Some(Err(error)) => Poll::Ready(Some(Err(error))),
+                    Some(Ok(usage)) => {
+                        usage.record();
+                        Poll::Ready(None)
+                    }
+                    None => Poll::Ready(None),
+                }
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
@@ -298,7 +307,7 @@ mod tests {
             forward.send(bytes::Bytes::from_static(b"a")).await,
             HandOff::ClientGone
         );
-        assert!(forward.state.take_error().is_none());
+        assert!(forward.state.terminal.lock().is_none());
         let rendered = handle.render();
         assert!(rendered.contains(
             "vllm_router_sse_forward_stops_total{route=\"other\",reason=\"client_gone\"} 1\n"

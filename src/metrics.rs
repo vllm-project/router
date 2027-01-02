@@ -85,6 +85,14 @@ pub fn init_metrics() {
         "Total number of request retries by route"
     );
     describe_histogram!(
+        "vllm_router_input_tokens",
+        "Input tokens reported in final HTTP usage by route"
+    );
+    describe_histogram!(
+        "vllm_router_output_tokens",
+        "Output tokens reported in final HTTP usage by route"
+    );
+    describe_histogram!(
         "vllm_router_retry_backoff_duration_seconds",
         "Backoff duration in seconds by attempt index"
     );
@@ -702,6 +710,8 @@ fn set_program_scheduling_buckets(builder: PrometheusBuilder) -> PrometheusBuild
         "vllm_router_agent_aware_admission_used_tokens",
         "vllm_router_agent_aware_admission_required_tokens",
         "vllm_router_agent_aware_admission_growth_reserve_tokens",
+        "vllm_router_input_tokens",
+        "vllm_router_output_tokens",
         "vllm_router_pd_new_prefill_tokens",
     ] {
         builder = set(builder, name, TOKEN_BUCKETS);
@@ -761,6 +771,24 @@ impl PlacementLookups {
 
 fn kv_placement_lookup_counter(result: &'static str) -> metrics::Counter {
     counter!("vllm_router_kv_placement_lookups_total", "result" => result)
+}
+
+pub(crate) struct UsageSample {
+    pub(crate) route: &'static str,
+    pub(crate) counts: (Option<u64>, Option<u64>),
+}
+
+impl UsageSample {
+    pub(crate) fn record(self) {
+        let route = self.route;
+        let (input, output) = self.counts;
+        if let Some(n) = input {
+            histogram!("vllm_router_input_tokens", "route" => route).record(n as f64);
+        }
+        if let Some(n) = output {
+            histogram!("vllm_router_output_tokens", "route" => route).record(n as f64);
+        }
+    }
 }
 
 pub struct RouterMetrics;

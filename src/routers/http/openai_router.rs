@@ -328,17 +328,19 @@ impl super::super::RouterTrait for OpenAIRouter {
         let status = StatusCode::from_u16(resp.status().as_u16())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
-        if !body.stream {
-            // Capture Content-Type before consuming response body
-            let content_type = resp.headers().get(CONTENT_TYPE).cloned();
+        let response = if !body.stream {
+            let mut headers = HeaderMap::new();
+            for name in [CONTENT_TYPE, http::header::CONTENT_ENCODING] {
+                for value in resp.headers().get_all(&name) {
+                    headers.append(name.clone(), value.clone());
+                }
+            }
             match resp.bytes().await {
                 Ok(body) => {
                     self.circuit_breaker.record_success();
                     let mut response = Response::new(axum::body::Body::from(body));
                     *response.status_mut() = status;
-                    if let Some(ct) = content_type {
-                        response.headers_mut().insert(CONTENT_TYPE, ct);
-                    }
+                    *response.headers_mut() = headers;
                     response
                 }
                 Err(e) => {
@@ -354,15 +356,20 @@ impl super::super::RouterTrait for OpenAIRouter {
             // Stream SSE bytes to client, bounded by the same Router-owned queue
             // the rest of the HTTP path uses: an unbounded hand-off lets this task
             // pull from the worker faster than the client reads.
-            let stream = resp.bytes_stream();
             // Bound each wait for downstream capacity, independently of stream age.
             let (forward, body_stream) = crate::backend::sse::sse_forward_channel(
                 self.sse_forward_stall_timeout,
                 &self.base_url,
                 "/v1/chat/completions",
             );
+            let mut response = Response::new(Body::from_stream(body_stream));
+            for coding in resp.headers().get_all(http::header::CONTENT_ENCODING) {
+                response
+                    .headers_mut()
+                    .append(http::header::CONTENT_ENCODING, coding.clone());
+            }
             tokio::spawn(async move {
-                let mut s = stream;
+                let mut s = resp.bytes_stream();
                 while let Some(chunk) = s.next().await {
                     match chunk {
                         Ok(bytes) => {
@@ -377,13 +384,13 @@ impl super::super::RouterTrait for OpenAIRouter {
                     }
                 }
             });
-            let mut response = Response::new(Body::from_stream(body_stream));
             *response.status_mut() = status;
             response
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
             response
-        }
+        };
+        super::usage_metrics::track(response, "/v1/chat/completions", body.stream)
     }
 
     async fn route_completion(
@@ -601,6 +608,29 @@ mod tests {
             "chat_template_kwargs",
         ] {
             assert!(forwarded.get(key).is_none(), "forwarded {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn encoded_response_is_not_observed_as_plain_chat() {
+        use http::header::CONTENT_ENCODING;
+        // Gzip-compressed {"choices":[]}. The proxy forwards the original encoding and bytes.
+        const GZIP: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\x56\x4a\xce\xc8\xcf\x4c\x4e\x2d\x56\xb2\x8a\x8e\xad\x05\x00\x4b\x9e\xba\xad\x0e\x00\x00\x00";
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { ([(CONTENT_ENCODING, "gzip")], GZIP) }),
+        );
+        let router = router_for(app).await;
+        for stream in [false, true] {
+            let request = serde_json::from_value(json!({
+                "messages": [{"role":"user","content":"hello"}], "stream":stream
+            }))
+            .unwrap();
+            let response = router.route_chat(None, &request, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let codings = response.headers().get_all(CONTENT_ENCODING);
+            assert_eq!(codings.iter().collect::<Vec<_>>(), ["gzip"]);
+            assert_eq!(read_body(response).await, GZIP);
         }
     }
 
