@@ -16,6 +16,8 @@ When a cached push needs no Prefill metadata, a missing or non-object
 acknowledgement is optional. An explicit Prefill failure, including a choice
 with `finish_reason` set to `error` or `abort`, counts as `failed` even if
 Decode succeeds or times out. This does not change the HTTP status.
+When static Mooncake Decode fails first, the router returns its error
+immediately and records the result after the Prefill response is drained.
 
 For Responses, a `queued` or `in_progress` Prefill reply leaves the outcome
 open. A Decode failure still counts, but a successful Decode response alone

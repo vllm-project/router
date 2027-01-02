@@ -197,6 +197,45 @@ async fn concurrent_prefill_failure_precedes_decode_outcome_in_metrics() {
     check_prefill_failure(Fixture::mooncake(timeout).await).await;
 }
 
+#[tokio::test]
+async fn mooncake_prefill_error_after_decode_504_is_a_failed_handoff() {
+    let f = Fixture::mooncake(Duration::from_secs(3)).await;
+    f.warmup().await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    f.control.p_wait.store(true, Ordering::SeqCst);
+    f.control.d_status.store(504, Ordering::SeqCst);
+    let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        f.request("/v1/chat/completions", "p-choice-error", false),
+    )
+    .await
+    .expect("Decode error must reach the client while Prefill is blocked");
+    assert_error(response, 504, "decode").await;
+    f.control.p_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while f
+            .context
+            .worker_registry
+            .get_all()
+            .iter()
+            .any(|w| w.load() != 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Prefill must release its load after the drain");
+    let scrape = recorder.handle().render();
+    assert!(
+        scrape
+            .lines()
+            .any(|line| line == r#"vllm_router_pd_handoff_total{result="failed"} 1"#),
+        "{scrape}"
+    );
+    assert!(!scrape.contains(r#"vllm_router_pd_handoff_total{result="timeout"}"#));
+}
+
 async fn check_prefill_failure(f: Fixture) {
     f.warmup().await;
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

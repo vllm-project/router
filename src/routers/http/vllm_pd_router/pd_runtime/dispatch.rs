@@ -626,6 +626,7 @@ impl PdRuntime {
         merge_logprobs: bool,
         attempt: &PdAttempt,
         profiling: &mut RequestProfiling,
+        (path, handoff): (&str, &mut crate::routers::http::pd_handoff::Handoff),
     ) -> Result<(Option<Value>, reqwest::Result<reqwest::Response>), PdDispatchError>
     where
         F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
@@ -643,8 +644,22 @@ impl PdRuntime {
                     let profiler = self.profiler.clone();
                     let generation = profiling.prefill.take();
                     let url = prefill_base.to_owned();
+                    let path = path.to_owned();
+                    let mut handoff = std::mem::take(handoff);
+                    let mut outcome = match &result {
+                        Ok(response) => HandoffOutcome::status(response.status()),
+                        Err(error) => HandoffOutcome::transport(error),
+                    };
                     attempt.drain_leg(Stage::Prefill, async move {
-                        drop(p.await);
+                        // Decode's response can reach the client before the
+                        // drain observes an explicit failure in Prefill's body.
+                        if let Ok(bytes) = p.await {
+                            match mooncake_prefill_fields(&bytes, false) {
+                                Ok(reply) => handoff.prefill(&path, &reply),
+                                Err(_) => outcome = HandoffOutcome::Failed,
+                            }
+                        }
+                        handoff.finish(outcome);
                         profiler.stop(&url, generation).await;
                     });
                     return Ok((None, result));
@@ -787,6 +802,7 @@ impl PdRuntime {
                     && needs_logprobs_merge(&decode_request),
                 &attempt,
                 profiling,
+                (path, &mut request_metrics.handoff),
             )
             .await
         } else {
