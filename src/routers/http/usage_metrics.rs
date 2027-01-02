@@ -130,7 +130,7 @@ impl FinalUsage {
         if data.is_empty() {
             return;
         }
-        if data == b"[DONE]" {
+        if data.trim_ascii() == b"[DONE]" {
             if self.route != "/v1/responses" {
                 self.terminal = true;
             } else if !self.terminal {
@@ -416,6 +416,17 @@ mod tests {
             None
         );
         assert_eq!(parse(RESP, true, DONE), None);
+    }
+
+    #[test]
+    fn padded_chat_done_records_final_usage() {
+        for done in [DONE, "data:  [DONE] \n\n", "data:\t[DONE]\t\r\n\r\n"] {
+            assert_eq!(
+                parse(CHAT, true, &format!("{USAGE}{done}")),
+                Some((Some(7), Some(0))),
+                "terminal frame: {done:?}"
+            );
+        }
     }
 
     #[tokio::test]
