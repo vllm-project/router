@@ -33,6 +33,32 @@ identifies `http://a:8000` as `vllm_router_worker_load{worker="0"}`.
 
 `--session-affinity` defaults to `off`. See [Session pin](#session-pin).
 
+## Delegate requests to downstream P/D Routers
+
+An upper Router can use regular HTTP routing to choose between statically
+configured P/D Routers serving the same model and API. Use the downstream
+Router URLs as the workers:
+
+```bash
+vllm-router \
+  --worker-urls http://pd-a:8000 http://pd-b:8000 \
+  --policy round_robin \
+  --health-check-endpoint /readiness \
+  --retry-max-retries 2
+```
+
+Start both downstream Routers before the upper Router. At runtime, the upper
+Router uses each downstream's readiness to check whether a healthy Prefill
+and Decode are available. Each downstream Router owns worker selection and
+KV transfer for every attempt it receives.
+
+With this configuration, a retryable failure before response commitment gives
+the upper Router up to one more attempt. After the upper Router accepts a
+successful response, a body error terminates that response. SSE already sent
+to the client is never replayed to another service. For session affinity,
+apply an upper-layer routing policy if the client needs successive requests
+to favor the same downstream.
+
 ---
 
 ## Consistent Hash
