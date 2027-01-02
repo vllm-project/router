@@ -155,6 +155,14 @@ impl<'a> Arrival<'a> {
                 arrived_at,
             );
             let reference = handle.program().clone();
+            if state
+                .decisions
+                .get(&reference)
+                .is_some_and(|d| d.terminate_when_idle)
+            {
+                state.runtime.cancel_request(&handle);
+                return Err(ScheduleError::ProgramTerminated);
+            }
             let continuity = state
                 .runtime
                 .view(&reference)
@@ -333,6 +341,12 @@ impl<'a> Arrival<'a> {
             }
             let current_tokens = state.decisions[&reference]
                 .private_tokens(ledger.config.progress_ttl.decode_buffer_tokens);
+            ledger.recheck_idle_execution_capacity(
+                state,
+                &reference,
+                previous_tokens,
+                arrived_at,
+            );
             if let Some(placement) = state
                 .runtime
                 .view(&reference)
@@ -405,6 +419,13 @@ impl WaitingTurn<'_> {
         let handle = self.handle();
         let wake_at = {
             let state = ledger.state.lock();
+            if state
+                .decisions
+                .get(handle.program())
+                .is_none_or(|decision| decision.terminate_when_idle)
+            {
+                return Err(ScheduleError::ProgramTerminated);
+            }
             if state.runtime.is_front(handle)
                 && !ledger.waits_for_completion(&state, handle.program())
             {
@@ -433,9 +454,24 @@ impl WaitingTurn<'_> {
         {
             self.check_deadline()?;
             let mut state = ledger.state.lock();
+            if state
+                .decisions
+                .get(handle.program())
+                .is_none_or(|decision| decision.terminate_when_idle)
+            {
+                return Err(ScheduleError::ProgramTerminated);
+            }
             if state.runtime.is_front(handle) {
                 ledger.run_request_arrival_decisions(&mut state, Instant::now());
             }
+        } else if ledger
+            .state
+            .lock()
+            .decisions
+            .get(handle.program())
+            .is_none_or(|decision| decision.terminate_when_idle)
+        {
+            return Err(ScheduleError::ProgramTerminated);
         }
         self.check_deadline()
     }
@@ -559,6 +595,11 @@ impl Admission {
         let Some(after) = state.runtime.view(program) else {
             return;
         };
+        if self.uses_tao_admission() && after.in_flight_requests == 0 {
+            if let Some(d) = state.decisions.get_mut(program) {
+                d.tao_reserved_tokens = None;
+            }
+        }
         if was_front && (!self.config.pd_mode || after.in_flight_requests == 0) {
             state.runtime.notify_front(program);
         }
@@ -652,6 +693,9 @@ impl Admission {
     }
 
     pub(super) fn schedule_waiting(&self, state: &mut ProgramSchedulerState, now: Instant) -> bool {
+        if self.uses_tao_admission() {
+            return self.schedule_tao_admission(state, now);
+        }
         if self.config.global_queue {
             self.schedule_global_waiting(state, now)
         } else {
@@ -744,7 +788,7 @@ impl Admission {
         });
     }
 
-    fn resume_tier_cmp(
+    pub(super) fn resume_tier_cmp(
         &self,
         state: &ProgramSchedulerState,
         left: &ProgramRef,
@@ -772,7 +816,7 @@ impl Admission {
             .then_with(|| right_priority.cmp(&left_priority))
     }
 
-    fn segment_yield_cmp(
+    pub(super) fn segment_yield_cmp(
         &self,
         state: &ProgramSchedulerState,
         left: &ProgramRef,
@@ -793,7 +837,9 @@ impl Admission {
         let left_state = &state.decisions[left];
         let right_state = &state.decisions[right];
         match self.config.resume_order {
-            ProgramResumeOrder::Fcfs => self.fcfs_resume_cmp(state, left, right),
+            ProgramResumeOrder::Fcfs | ProgramResumeOrder::DpAdmissionTAO => {
+                self.fcfs_resume_cmp(state, left, right)
+            }
             ProgramResumeOrder::Mru => right_state
                 .last_request_finished_at
                 .cmp(&left_state.last_request_finished_at)
@@ -957,7 +1003,7 @@ impl Admission {
                 - decision.private_tokens(self.decode_buffer_tokens()))
             .max(0.0);
         }
-        self.plan_for_rank(state, target_id, &demand, &active, usage)
+        self.plan_for_rank(state, target_id, &demand, &active, usage, now)
     }
 
     pub(super) fn capacity_demand(
@@ -1027,6 +1073,7 @@ impl Admission {
         demand: &CapacityDemand,
         active: &[RuntimeProgramViewRef<'_>],
         used_tokens: f64,
+        now: Instant,
     ) -> Option<RankAdmissionPlan> {
         let CapacityDemand {
             context_tokens,
@@ -1034,8 +1081,16 @@ impl Admission {
             shared_prefix_tokens,
             forced,
         } = *demand;
+        if !self.capacity_ready(state, target_id, now) {
+            return None;
+        }
+        if self.config.dynamic_token_capacity
+            && required_tokens > self.dynamic_headroom(state, target_id, now)?
+        {
+            return None;
+        }
         let active_count = active.len();
-        let capacity = self.config.progress_ttl.token_capacity;
+        let capacity = self.target_capacity(state, target_id, now);
         // P KV pressure tightens the cap back to the P prefill permits so the
         // shared prefill cache is not thrashed by exclusive D admission.
         let active_cap = self.effective_active_cap(state);
@@ -1174,6 +1229,9 @@ impl Admission {
         }
         self.adopt_front_context(state, program);
         let decision = state.decisions.get_mut(program).unwrap();
+        let resume_info = decision
+            .last_pause_reason
+            .map(|reason| (reason, decision.paused_at));
         if self.capacity_first() {
             if let Some(context) = state.runtime.front_context(program) {
                 decision.context = context;
@@ -1221,6 +1279,11 @@ impl Admission {
             capacity_tokens = ?plan.capacity_tokens,
             "Program scheduling decision"
         );
+        if let Some((reason, paused_at)) = resume_info {
+            info!(event="program_resume", program=%program.redacted_id(), target=target_id,
+                reason=reason.as_str(), pause_elapsed_seconds=?paused_at.map(|t| now.saturating_duration_since(t).as_secs_f64()),
+                "Program resumed");
+        }
         if !self.config.binding_only {
             let observation = state.observations.get(target_id);
             RouterMetrics::record_agent_aware_admission(
@@ -1230,9 +1293,12 @@ impl Admission {
                     required_tokens: plan.required_tokens,
                     reserve_tokens: plan.reserve_tokens,
                     capacity_tokens: plan.capacity_tokens,
-                    backend_kv_usage_ratio: observation.and_then(|value| value.kv_cache_usage),
-                    backend_running_requests: observation.and_then(|value| value.running_requests),
-                    backend_waiting_requests: observation.and_then(|value| value.waiting_requests),
+                    backend_kv_usage_ratio: observation
+                        .and_then(|value| value.kv_cache_usage),
+                    backend_running_requests: observation
+                        .and_then(|value| value.running_requests),
+                    backend_waiting_requests: observation
+                        .and_then(|value| value.waiting_requests),
                     observation_age: observation
                         .and_then(|value| value.observed_at)
                         .map(|observed_at| now.saturating_duration_since(observed_at)),
@@ -1294,6 +1360,22 @@ impl Admission {
             Self::restart_shared_prefix_freshness(decision, now);
         }
         Self::adjust_usage(state, &target_id, -tokens);
+        // An active TAO return can become a waiter here, bypassing the normal
+        // queued-arrival path. Start its fairness clock without resetting age.
+        if self.uses_tao_admission()
+            && state
+                .runtime
+                .view(program)
+                .is_some_and(|v| v.waiting_requests > 0)
+        {
+            let needs_deadline = state
+                .decisions
+                .get(program)
+                .is_some_and(|d| d.force_resume_deadline.is_none());
+            if needs_deadline {
+                self.queue_head(state, program, now);
+            }
+        }
         info!(
             event = "program_pause",
             program = %program.redacted_id(),
@@ -1306,7 +1388,7 @@ impl Admission {
         true
     }
 
-    pub(crate) fn restart_shared_prefix_freshness(
+    pub(super) fn restart_shared_prefix_freshness(
         decision: &mut super::scheduler_state::ProgramDecisionState,
         pause_at: Instant,
     ) {
@@ -1336,7 +1418,7 @@ impl AdmissionTransaction<'_> {
         }
         let view = state.runtime.view(program)?;
         let live = view.in_flight_requests > 0;
-        if config.pd_mode && live {
+        if (config.pd_mode || ledger.uses_tao_admission()) && live {
             return None;
         }
         let decision = state.decisions.get(program);
@@ -2501,10 +2583,7 @@ mod tests {
             .await
             .unwrap();
         let state = scheduler.test_ledger().state.lock();
-        assert_eq!(
-            state.observations["rank-0"].active_program_token_delta,
-            100.0
-        );
+        assert_eq!(state.observations["rank-0"].active_program_token_delta, 100.0);
         drop(state);
         scheduler.complete(&first, true, false, Some(100), Some(0.1));
         scheduler.complete(&second, true, true, Some(200), Some(0.1));
@@ -2819,6 +2898,8 @@ mod tests {
                     target_id: t.id,
                     base_url: t.base_url,
                     dp_rank: t.dp_rank,
+                    token_capacity: None,
+                    num_gpu_blocks: None,
                     kv_cache_usage: Some(usage),
                     running_requests: Some(0),
                     waiting_requests: Some(0),

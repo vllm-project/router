@@ -108,6 +108,16 @@ impl RequestPool {
         request
     }
 
+    /// Drop every waiter from this generation and wake even non-front requests.
+    pub(crate) fn cancel_all(&mut self, program: &ProgramRef) {
+        if let Some(queue) = self.requests.remove(program) {
+            self.retained_request_count -= queue.len();
+            for request in queue {
+                request.notifier.notify_one();
+            }
+        }
+    }
+
     /// Cancel one request regardless of its position in the Program FIFO.
     ///
     /// Returns whether the removed request was the front request so the caller
@@ -124,6 +134,11 @@ impl RequestPool {
             self.requests.remove(handle.program());
         }
         Some(was_front)
+    }
+
+    /// Routing text belongs to the current front request, including after cancel.
+    pub(crate) fn front_routing_text(&self, program: &ProgramRef) -> Option<&str> {
+        self.requests.get(program)?.front()?.routing_text.as_deref()
     }
 
     /// Wake the front retained request for one Program generation.

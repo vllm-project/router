@@ -314,6 +314,8 @@ async fn batch_gain_reconsiders_skipped_heads_before_the_next_admission() {
                     base_url: rank.base_url.clone(),
                     dp_rank: rank.dp_rank,
                     kv_cache_usage: Some(kv),
+                    token_capacity: None,
+                    num_gpu_blocks: None,
                     running_requests: Some(running),
                     waiting_requests: Some(waiting),
                     observed_at: Instant::now(),

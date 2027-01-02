@@ -251,6 +251,11 @@ impl ProgramRuntime {
         true
     }
 
+    /// Preserve placement until release_program accounts for the final dispatch.
+    pub(crate) fn cancel_successors(&mut self, program: &ProgramRef) {
+        self.request_pool.cancel_all(program);
+    }
+
     /// Cancel one retained request and report whether it was present.
     pub fn cancel_request(&mut self, handle: &ProgramRequestHandle) -> bool {
         let Some(was_front) = self.withdraw_request(handle) else {
@@ -419,6 +424,10 @@ impl ProgramRuntime {
     /// Whether no request is currently retained for admission.
     pub fn request_pool_is_empty(&self) -> bool {
         self.request_pool.is_empty()
+    }
+
+    pub(crate) fn front_routing_text(&self, program_ref: &ProgramRef) -> Option<&str> {
+        self.request_pool.front_routing_text(program_ref)
     }
 
     /// Request-scoped hints associated with the Program's front waiter.

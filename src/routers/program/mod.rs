@@ -19,20 +19,21 @@ use std::sync::Arc;
 pub struct ProgramScheduler {
     admission: Admission,
     strategy: ProgramBindingStrategy,
-    selector: BindingSelector,
+    selector: Arc<BindingSelector>,
 }
 
 impl ProgramScheduler {
     /// Construct an opt-in scheduler without changing native Router policy.
     pub fn new(config: ProgramSchedulerConfig) -> Self {
-        let selector = crate::program_core::binding::initial_policy(
+        let policy = crate::program_core::binding::initial_policy(
             config.binding_strategy,
             config.hash_virtual_nodes,
         );
+        let selector = Arc::new(BindingSelector::new(policy));
         Self {
             strategy: config.binding_strategy,
-            admission: Admission::new(config),
-            selector: BindingSelector::new(selector),
+            admission: Admission::with_selector(config, Arc::clone(&selector)),
+            selector,
         }
     }
 

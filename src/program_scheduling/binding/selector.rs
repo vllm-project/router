@@ -93,6 +93,21 @@ impl BindingSelector {
     pub(crate) fn remove_target(&self, model: &str, target: &str) {
         self.policy.lock().remove_target(model, target);
     }
+
+    pub(crate) fn estimated_cached_tokens(
+        &self,
+        pool: &str,
+        text: &str,
+        target: &str,
+        total: usize,
+    ) -> usize {
+        let ratio = self.policy.lock().prefix_match_rate(pool, text, target);
+        if ratio.is_finite() {
+            ((total as f64 * ratio.clamp(0.0, 1.0)).floor() as usize).min(total)
+        } else {
+            0
+        }
+    }
 }
 
 #[cfg(all(test, feature = "cpu", feature = "ready"))]

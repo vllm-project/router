@@ -62,6 +62,7 @@ pub(crate) struct ProgramDecisionState {
     /// Input-token demand currently reserved in the rank ledger and its provenance.
     pub(crate) context: ContextTokens,
     pub(crate) output_token_reservation: Option<usize>,
+    pub(crate) tao_reserved_tokens: Option<usize>,
     /// Remains true through the last attempt of a concurrent group.
     pub(super) overlapping_turns: bool,
     pub(crate) context_shrink_observations: u8,
@@ -133,6 +134,7 @@ impl ProgramDecisionState {
             home_target,
             context,
             output_token_reservation: None,
+            tao_reserved_tokens: None,
             overlapping_turns: false,
             context_shrink_observations: 0,
             completed_requests: 0,
@@ -240,14 +242,19 @@ impl std::fmt::Debug for ObservationSource {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RankObservationState {
     pub(super) source: Option<ObservationSource>,
+    pub(crate) backend_token_capacity: Option<usize>,
+    pub(crate) backend_available_tokens: Option<f64>,
+    pub(crate) backend_usable_token_capacity: Option<usize>,
     pub(crate) kv_cache_usage: Option<f64>,
     pub(crate) running_requests: Option<usize>,
     pub(crate) waiting_requests: Option<usize>,
+    pub(crate) observed_at: Option<Instant>,
+    // Monotonic charges between scrapes: logical pauses do not free physical KV.
+    pub(crate) admitted_token_debits: f64,
     pub(crate) router_active_reasoning_programs: usize,
     pub(crate) router_active_reasoning_requests: usize,
     pub(crate) estimated_active_reasoning_tokens: Option<f64>,
     pub(crate) estimated_active_program_tokens: Option<f64>,
-    pub(crate) observed_at: Option<Instant>,
     pub(crate) active_program_token_delta: f64,
     pub(super) reserved_at_sample: f64,
     pub(super) reservation_revision: u64,
@@ -276,6 +283,9 @@ impl RankObservationState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CapacityAccountingSource {
+    BackendHeadroomEstimate,
+    BackendCacheConfigTao,
+    BackendHeadroomUnavailable,
     BackendObservation,
     RouterLedgerMissingObservation,
     RouterLedgerStaleObservation,
@@ -285,6 +295,9 @@ pub(crate) enum CapacityAccountingSource {
 impl CapacityAccountingSource {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
+            Self::BackendHeadroomEstimate => "backend_headroom_estimate",
+            Self::BackendCacheConfigTao => "backend_usage_plus_reservations_tao",
+            Self::BackendHeadroomUnavailable => "backend_headroom_unavailable",
             Self::BackendObservation => "backend_observation",
             Self::RouterLedgerMissingObservation => "router_ledger_missing_observation",
             Self::RouterLedgerStaleObservation => "router_ledger_stale_observation",
@@ -308,6 +321,7 @@ pub(super) struct ProgramSchedulerState {
     /// FIFO heads waiting for a new seat or for room to grow on their seat.
     pub(super) capacity_waiters: std::collections::HashSet<ProgramRef>,
     pub(super) rank_queues: HashMap<String, VecDeque<ProgramRef>>,
+    pub(super) tao_batch_cursor: HashMap<String, String>,
     pub(super) global_queues: HashMap<String, VecDeque<ProgramRef>>,
     pub(super) observations: HashMap<String, RankObservationState>,
     pub(super) rank_factors: HashMap<String, ProgressTtlFactors>,
@@ -393,6 +407,7 @@ impl ProgramSchedulerState {
             target_pool_revisions: HashMap::new(),
             capacity_waiters: Default::default(),
             rank_queues: HashMap::new(),
+            tao_batch_cursor: HashMap::new(),
             global_queues: HashMap::new(),
             observations: HashMap::new(),
             rank_factors: HashMap::new(),

@@ -3,6 +3,7 @@
 //! Rank-local and global decision algorithms live in sibling modules. This
 //! file owns atomic state access, target discovery, and observation rebasing.
 
+use super::dynamic_capacity::TargetTokenCapacity;
 use super::runtime::RuntimeProgramViewRef;
 use super::scheduler_admission::CapacityDemand;
 use super::scheduler_state::{
@@ -14,21 +15,36 @@ use super::{
     ProgramSchedulerConfig, ProgramState, ProgramStatus, ProgramTarget, ProgressTtlPolicyMath,
 };
 use crate::config::types::PredictionMode;
+use crate::program_core::binding::BindingSelector;
 use parking_lot::Mutex;
 use std::collections::{hash_map::Entry, HashMap};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-/// Owns the logical ledger. No selector, executor or I/O handle is stored here.
+/// Owns the logical ledger. No executor or I/O handle is stored here.
 #[derive(Debug)]
 pub(crate) struct Admission {
     pub(super) config: ProgramSchedulerConfig,
     pub(super) policy: ProgressTtlPolicyMath,
     pub(super) state: Mutex<ProgramSchedulerState>,
+    pub(super) selector: Arc<BindingSelector>,
 }
 
 impl Admission {
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
     pub(crate) fn new(config: ProgramSchedulerConfig) -> Self {
+        let policy = crate::program_core::binding::initial_policy(
+            config.binding_strategy,
+            config.hash_virtual_nodes,
+        );
+        Self::with_selector(config, Arc::new(BindingSelector::new(policy)))
+    }
+
+    pub(crate) fn with_selector(
+        config: ProgramSchedulerConfig,
+        selector: Arc<BindingSelector>,
+    ) -> Self {
         let policy = ProgressTtlPolicyMath::new(config.progress_ttl.clone());
         let mut state = ProgramSchedulerState::new(&config);
         if config.prediction_profile.mode != PredictionMode::Off {
@@ -55,6 +71,7 @@ impl Admission {
             config,
             policy,
             state: Mutex::new(state),
+            selector,
         }
     }
 
@@ -247,6 +264,7 @@ impl Admission {
                     target.id.clone(),
                     ObservationCheckpoint {
                         ledger_checkpoint: observed.map_or(0.0, |o| o.active_program_token_delta),
+                        debit_checkpoint: observed.map_or(0.0, |o| o.admitted_token_debits),
                         reservation_revision: observed.map_or(0, |o| o.reservation_revision),
                         ..ObservationCheckpoint::default()
                     },
@@ -320,12 +338,37 @@ impl Admission {
             {
                 continue;
             }
-            if raw
-                .kv_cache_usage
-                .is_some_and(|usage| !usage.is_finite() || !(0.0..=1.0).contains(&usage))
+            if !self.config.dynamic_token_capacity
+                && raw
+                    .kv_cache_usage
+                    .is_some_and(|usage| !usage.is_finite() || !(0.0..=1.0).contains(&usage))
             {
                 continue;
             }
+            if state
+                .observations
+                .get(&target_id)
+                .and_then(|o| o.observed_at)
+                .is_some_and(|previous| raw.observed_at <= previous)
+            {
+                continue;
+            }
+            let backend_available_tokens = raw
+                .token_capacity
+                .zip(raw.num_gpu_blocks)
+                .zip(raw.kv_cache_usage)
+                .filter(|((capacity, blocks), usage)| {
+                    *capacity > 0 && *blocks > 1 && usage.is_finite() && (0.0..=1.0).contains(usage)
+                })
+                .map(|((capacity, blocks), usage)| {
+                    // vLLM's usage denominator excludes the reserved null block,
+                    // whereas its reference token capacity uses the full pool.
+                    // This is reference-token headroom, not an exact allocation
+                    // oracle for hybrid KV layouts: cache groups, sliding-window
+                    // reclamation and state allocation make candidate block cost
+                    // depend on the request, not only its logical token count.
+                    ((1.0 - usage) * capacity as f64 * (blocks - 1) as f64 / blocks as f64).floor()
+                });
             let native_used_tokens = raw
                 .kv_cache_usage
                 .zip(self.config.progress_ttl.token_capacity)
@@ -357,6 +400,17 @@ impl Admission {
             };
             let observation = state.observations.entry(target_id.clone()).or_default();
             observation.active_program_token_delta -= checkpoint.ledger_checkpoint;
+            observation.admitted_token_debits =
+                (observation.admitted_token_debits - checkpoint.debit_checkpoint).max(0.0);
+            observation.backend_token_capacity = raw.token_capacity;
+            observation.backend_usable_token_capacity = raw
+                .token_capacity
+                .zip(raw.num_gpu_blocks)
+                .filter(|(capacity, blocks)| *capacity > 0 && *blocks > 1)
+                .map(|(capacity, blocks)| {
+                    ((capacity as u128 * (blocks - 1) as u128) / blocks as u128) as usize
+                });
+            observation.backend_available_tokens = backend_available_tokens;
             observation.kv_cache_usage = raw.kv_cache_usage;
             observation.running_requests = raw.running_requests;
             observation.waiting_requests = raw.waiting_requests;
@@ -391,7 +445,8 @@ impl Admission {
                 observed_active_program_tokens = ?estimated_active_program_tokens,
                 active_program_token_delta,
                 estimated_total_tokens,
-                capacity_tokens = ?self.config.progress_ttl.token_capacity,
+                capacity_tokens = ?self.target_capacity(&state, &target_id, raw.observed_at),
+                backend_available_tokens = ?backend_available_tokens,
                 "Program scheduling diagnostic"
             );
         }
@@ -481,8 +536,7 @@ impl Admission {
         let required_tokens = estimated_context_tokens
             .saturating_add(self.config.progress_ttl.decode_buffer_tokens)
             as f64;
-        let capacity = self.config.progress_ttl.token_capacity;
-        target_ids
+        let candidates: Vec<_> = target_ids
             .iter()
             .filter_map(|target_id| {
                 if decision.is_some_and(|decision| !decision.target_is_eligible(target_id))
@@ -490,41 +544,70 @@ impl Admission {
                 {
                     return None;
                 }
+                let capacity_state = self.target_capacity_state(state, target_id, now);
+                let capacity = capacity_state.limit();
                 let summary = &summaries[target_id.as_str()];
                 let target_usage = self
                     .observed_usage_with(state, target_id, now, || summary.router_usage)
                     .unwrap_or(summary.router_usage);
                 let immediately_admissible = if let Some(demand) = demand {
-                    if !self.binding_reservation_fits(state, target_id, now, demand.required_tokens)
+                    if capacity_state == TargetTokenCapacity::Unknown
+                        || !self.binding_reservation_fits(
+                            state,
+                            target_id,
+                            now,
+                            demand.required_tokens,
+                        )
                     {
                         return None;
                     }
-                    self.plan_for_rank(state, target_id, demand, &summary.active, target_usage)?;
+                    self.plan_for_rank(
+                        state,
+                        target_id,
+                        demand,
+                        &summary.active,
+                        target_usage,
+                        now,
+                    )?;
                     true
                 } else {
-                    summary.active_programs.saturating_add(1)
-                        <= self.config.max_active_programs_per_target
+                    capacity_state != TargetTokenCapacity::Unknown
+                        && summary.active_programs.saturating_add(1)
+                            <= self.config.max_active_programs_per_target
                         && capacity.is_none_or(|capacity| {
                             target_usage + required_tokens
                                 <= capacity as f64 * self.config.progress_ttl.low_watermark_ratio
                         })
                 };
-                Some(ProgramBindingCandidate {
+                let candidate = ProgramBindingCandidate {
                     target_id: target_id.clone(),
                     accounted_programs: summary.accounted_programs,
                     accounted_tokens: summary.accounted_tokens,
-                    capacity_tokens: self.config.progress_ttl.token_capacity,
-                    kv_pressure: capacity.map_or(0.0, |capacity| {
-                        if capacity == 0 {
-                            1.0
-                        } else {
-                            ((target_usage + summary.pending_new_program_tokens) / capacity as f64)
+                    capacity_tokens: capacity,
+                    kv_pressure: match capacity_state {
+                        TargetTokenCapacity::Unrestricted => 0.0,
+                        TargetTokenCapacity::Unknown | TargetTokenCapacity::Limited(0) => 1.0,
+                        TargetTokenCapacity::Limited(tokens) => {
+                            ((target_usage + summary.pending_new_program_tokens) / tokens as f64)
                                 .clamp(0.0, 1.0)
                         }
-                    }),
+                    },
                     immediately_admissible,
-                })
+                };
+                Some((candidate, capacity_state))
             })
+            .collect();
+        // Unknown dynamic headroom is not an empty backend. Even when no
+        // candidate fits immediately, prefer a known target for queue binding.
+        let prefer_known = self.config.binding_strategy
+            == crate::program_core::ProgramBindingStrategy::CacheAware
+            && candidates
+                .iter()
+                .any(|(_, capacity)| *capacity != TargetTokenCapacity::Unknown);
+        candidates
+            .into_iter()
+            .filter(|(_, capacity)| !prefer_known || *capacity != TargetTokenCapacity::Unknown)
+            .map(|(candidate, _)| candidate)
             .collect()
     }
 
@@ -622,6 +705,29 @@ impl Admission {
         observation: Option<&RankObservationState>,
         now: Instant,
     ) -> CapacityAccountingSource {
+        if self.config.dynamic_token_capacity {
+            return if observation.is_some_and(|o| {
+                self.observation_is_fresh(o, now)
+                    && if self.uses_tao_admission() {
+                        o.backend_token_capacity.is_some_and(|c| c > 0)
+                            && o.backend_available_tokens.is_some_and(|free| {
+                                free.is_finite()
+                                    && free >= 0.0
+                                    && free <= o.backend_token_capacity.unwrap() as f64
+                            })
+                    } else {
+                        o.backend_available_tokens.is_some()
+                    }
+            }) {
+                if self.uses_tao_admission() {
+                    CapacityAccountingSource::BackendCacheConfigTao
+                } else {
+                    CapacityAccountingSource::BackendHeadroomEstimate
+                }
+            } else {
+                CapacityAccountingSource::BackendHeadroomUnavailable
+            };
+        }
         let Some(observation) = observation else {
             return CapacityAccountingSource::RouterLedgerMissingObservation;
         };
@@ -655,7 +761,12 @@ impl Admission {
             let observation_age_seconds = observation
                 .observed_at
                 .map(|observed_at| now.saturating_duration_since(observed_at).as_secs_f64());
-            if source == CapacityAccountingSource::BackendObservation {
+            if matches!(
+                source,
+                CapacityAccountingSource::BackendObservation
+                    | CapacityAccountingSource::BackendCacheConfigTao
+                    | CapacityAccountingSource::BackendHeadroomEstimate
+            ) {
                 if let Some(previous) = previous {
                     info!(
                         event = "capacity_observation_recovered",
@@ -674,7 +785,7 @@ impl Admission {
                     capacity_accounting_source = source.as_str(),
                     observation_age_seconds = ?observation_age_seconds,
                     freshness_threshold_seconds = self.config.metrics_interval.saturating_mul(3).as_secs_f64(),
-                    "Program scheduling is using Router-ledger capacity accounting"
+                    "Program scheduling capacity source changed; dynamic unavailable blocks new admissions"
                 );
             }
         }
@@ -686,6 +797,12 @@ impl Admission {
         target_id: &str,
         now: Instant,
     ) -> f64 {
+        if self.uses_tao_admission() {
+            return self.tao_accounted_tokens(state, target_id) as f64;
+        }
+        if self.config.dynamic_token_capacity {
+            return self.ledger_usage(state, target_id);
+        }
         self.observed_target_usage(state, target_id, now)
             .unwrap_or_else(|| self.logical_target_usage(state, target_id))
     }
@@ -708,6 +825,9 @@ impl Admission {
         target_id: &str,
         now: Instant,
     ) -> Option<f64> {
+        if self.config.dynamic_token_capacity {
+            return Some(self.ledger_usage(state, target_id));
+        }
         self.observed_usage_with(state, target_id, now, || {
             self.logical_target_usage(state, target_id)
         })
@@ -879,11 +999,9 @@ impl Admission {
         target_id: &str,
         delta_tokens: f64,
     ) {
-        state
-            .observations
-            .entry(target_id.to_string())
-            .or_default()
-            .active_program_token_delta += delta_tokens;
+        let observation = state.observations.entry(target_id.to_string()).or_default();
+        observation.active_program_token_delta += delta_tokens;
+        observation.admitted_token_debits += delta_tokens.max(0.0);
     }
 }
 
@@ -931,6 +1049,7 @@ impl BackendObservationEpoch {
 struct ObservationCheckpoint {
     source: Option<ObservationSource>,
     ledger_checkpoint: f64,
+    debit_checkpoint: f64,
     reservation_revision: u64,
     active_reasoning_programs: usize,
     active_reasoning_requests: usize,
@@ -1016,6 +1135,8 @@ mod tests {
         scheduler.apply_observations(
             epoch,
             [BackendObservation {
+                token_capacity: None,
+                num_gpu_blocks: None,
                 target_id: "rank-0".into(),
                 base_url: "http://worker".into(),
                 dp_rank: Some(0),
@@ -1048,6 +1169,8 @@ mod tests {
         scheduler.apply_observations(
             epoch,
             [BackendObservation {
+                token_capacity: None,
+                num_gpu_blocks: None,
                 target_id: target.id.clone(),
                 base_url: target.base_url.clone(),
                 dp_rank: target.dp_rank,
@@ -1077,6 +1200,8 @@ mod tests {
         scheduler.apply_observations(
             epoch,
             [BackendObservation {
+                token_capacity: None,
+                num_gpu_blocks: None,
                 target_id: target.id.clone(),
                 base_url: target.base_url.clone(),
                 dp_rank: target.dp_rank,

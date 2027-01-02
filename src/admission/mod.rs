@@ -5,8 +5,10 @@
 
 mod capacity;
 mod diagnostics;
+mod dynamic_capacity;
 mod lineage;
 mod request_pool;
+mod resume_dp;
 mod return_time;
 mod runtime;
 mod scheduler;
@@ -16,6 +18,7 @@ mod scheduler_global;
 mod scheduler_lifecycle;
 mod scheduler_state;
 mod scheduler_tokens;
+mod tao_admission;
 mod topology;
 mod transaction;
 

@@ -197,4 +197,8 @@ impl ProgramBindingPolicy for CacheAwareBinding {
     fn remove_target(&self, model_pool: &str, target_id: &str) {
         self.affinity.remove_placement_target(model_pool, target_id);
     }
+
+    fn prefix_match_rate(&self, model_pool: &str, text: &str, target_id: &str) -> f64 {
+        self.affinity.prefix_match_rate(model_pool, text, target_id)
+    }
 }

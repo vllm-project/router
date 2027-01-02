@@ -68,6 +68,11 @@ pub trait ProgramBindingPolicy: Send + Sync + Debug {
     fn commit_placement(&self, _model_pool: &str, _text: &str, _target_id: &str) {}
 
     fn remove_target(&self, _model_pool: &str, _target_id: &str) {}
+
+    /// Read the existing affinity tree without committing a placement.
+    fn prefix_match_rate(&self, _model_pool: &str, _text: &str, _target_id: &str) -> f64 {
+        0.0
+    }
 }
 
 /// Asynchronous ranking of an immutable candidate set, with no execution charge.

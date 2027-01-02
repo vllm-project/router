@@ -941,6 +941,9 @@ impl Router {
             ScheduleError::NoTargets => {
                 (StatusCode::SERVICE_UNAVAILABLE, error.to_string()).into_response()
             }
+            ScheduleError::ProgramTerminated => {
+                (StatusCode::CONFLICT, error.to_string()).into_response()
+            }
             ScheduleError::QueueTimeout => {
                 (StatusCode::TOO_MANY_REQUESTS, error.to_string()).into_response()
             }
