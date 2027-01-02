@@ -42,6 +42,31 @@ pub(super) struct TransparentDispatch<'a> {
     pub start: Instant,
 }
 
+pub(super) fn http_stream_headers(
+    upstream: &HeaderMap,
+    strip_usage: bool,
+    stages_on: bool,
+    http_ttfb_ms: f64,
+) -> HeaderMap {
+    let mut headers = header_utils::preserve_response_headers(upstream);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    // Both usage filtering and the leading stage comment change the wire length.
+    if strip_usage || stages_on {
+        headers.remove(CONTENT_LENGTH);
+    }
+    if stages_on {
+        insert_router_stages(&mut headers, &http_stages_json(http_ttfb_ms, http_ttfb_ms));
+    }
+    headers
+}
+
+// Prepending a comment before a UTF-8 BOM makes it part of the first SSE
+// field name. Keep timing in the header if the BOM might span chunks.
+fn can_prepend_stage_comment(first: &[u8]) -> bool {
+    let bom = b"\xef\xbb\xbf";
+    !first.starts_with(bom) && !bom.starts_with(first)
+}
+
 impl Router {
     pub(super) async fn send_typed_request<T: serde::Serialize>(
         &self,
@@ -153,6 +178,10 @@ impl Router {
 
         let kv_attempt = load.kv_attempt();
         let strip_usage = request_body.is_some();
+        let stages_on = crate::backend::stages_enabled();
+        let stage_comment =
+            is_stream && stages_on && headers.is_none_or(header_utils::permits_identity_encoding);
+        let needs_identity = strip_usage || stage_comment;
         debug_assert!(history.is_none() || !strip_usage);
         let stream_end = StreamEnd::for_http_route(route);
         let (mut request_builder, extracted_dp_rank, request_url) =
@@ -224,7 +253,7 @@ impl Router {
             for (name, value) in &forwarded {
                 if *name != CONTENT_TYPE
                     && *name != CONTENT_LENGTH
-                    && !(strip_usage && *name == http::header::ACCEPT_ENCODING)
+                    && !(needs_identity && *name == http::header::ACCEPT_ENCODING)
                     && !header_utils::TRACE_HEADER_NAMES
                         .iter()
                         .any(|&th| name.as_str().eq_ignore_ascii_case(th))
@@ -247,15 +276,10 @@ impl Router {
             request_builder = request_builder.header("X-data-parallel-rank", dp_rank.to_string());
         }
 
-        if strip_usage {
-            // The usage filter consumes SSE text. Negotiate an identity body
-            // even when the original client accepts compressed responses.
+        if needs_identity {
+            // Both the usage filter and the stage comment require plain SSE.
             request_builder = request_builder.header(http::header::ACCEPT_ENCODING, "identity");
         }
-
-        // Opt-in: VLLM_ROUTER_STAGES=1. HTTP remains a transparent proxy; the
-        // stage split reports worker header wait and first SSE byte only.
-        let stages_on = crate::backend::stages_enabled();
 
         let t_send = Instant::now();
         let res = match otel_http::send_client_request(
@@ -312,13 +336,11 @@ impl Router {
         );
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
-        if strip_usage
-            && res
-                .headers()
-                .get_all(http::header::CONTENT_ENCODING)
-                .iter()
-                .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
-        {
+        let encoded = header_utils::has_non_identity_content_encoding(res.headers());
+        // Preserve an encoded stream verbatim if the client requires a coding
+        // or the worker ignored identity.
+        let stages_on = stages_on && (!is_stream || (stage_comment && !encoded));
+        if strip_usage && encoded {
             RouterMetrics::record_agent_aware_usage_filter_error();
             if let Some(attempt) = &kv_attempt {
                 observe_unavailable(attempt, status, UnavailableReason::ResponseError);
@@ -402,20 +424,8 @@ impl Router {
                 None
             };
 
-            // Preserve headers for streaming response
-            let mut response_headers = header_utils::preserve_response_headers(res.headers());
-            if strip_usage {
-                // Filtering the injected usage changes the body length. Let
-                // the HTTP server frame the stream instead of forwarding the
-                // upstream length for a body we no longer send verbatim.
-                response_headers.remove(CONTENT_LENGTH);
-            }
-            // Ensure we set the correct content-type for SSE
-            response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-            if stages_on {
-                let header_stages = http_stages_json(http_ttfb_ms, http_ttfb_ms);
-                insert_router_stages(&mut response_headers, &header_stages);
-            }
+            let response_headers =
+                http_stream_headers(res.headers(), strip_usage, stages_on, http_ttfb_ms);
 
             let outcome = outcome.take_if(|_| status.is_success());
             let stream = usage_stream::observe_sse_stream(
@@ -451,7 +461,7 @@ impl Router {
                             if first_sse {
                                 first_sse = false;
                                 let first_ms = t_send.elapsed().as_secs_f64() * 1000.0;
-                                if stages_on {
+                                if stages_on && can_prepend_stage_comment(&bytes) {
                                     let stages = http_stages_json(http_ttfb_ms, first_ms);
                                     if emit_http_first_sse(
                                         &forward,
