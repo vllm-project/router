@@ -29,8 +29,9 @@
 //! encodes for each candidate in synthetic contexts and drops any candidate
 //! that disagrees.
 //!
-//! Not covered yet: multimodal placeholders (the gRPC path is text-only),
-//! tiktoken/tekken tokenizers, boundaries inside messages, and HTTP workers.
+//! Not covered yet: multimodal placeholders on the colocated gRPC path
+//! without `--epd-config`, tiktoken/tekken tokenizers, boundaries inside
+//! messages, and HTTP workers.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Once};

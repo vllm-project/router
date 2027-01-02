@@ -67,8 +67,13 @@ impl TestContext {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
             session_affinity_ttl_secs: 7200,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: 1000,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,
@@ -1265,6 +1270,50 @@ mod responses_endpoint_tests {
     }
 
     #[tokio::test]
+    async fn test_v1_messages_body_level_program_request_is_tracked() {
+        let config = RouterConfig {
+            policy: PolicyConfig::RoundRobin,
+            program_scheduling: Some(ProgramSchedulingConfig::default()),
+            ..Default::default()
+        };
+        let ctx = TestContext::new_with_config(
+            config,
+            vec![MockWorkerConfig {
+                port: 0,
+                worker_type: WorkerType::Regular,
+                health_status: HealthStatus::Healthy,
+                response_delay_ms: 0,
+                fail_rate: 0.0,
+            }],
+        )
+        .await;
+        let app = ctx.create_app().await;
+        let payload = json!({
+            "model": "mock-model",
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Hello Messages API"}],
+            "vllm_xargs": {"agentic_context": {
+                "program_id": "messages-program",
+                "task_id": null,
+                "expected_resume": true
+            }}
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/v1/messages")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let diagnostics = ctx.router.scheduling_diagnostics().unwrap();
+        let programs = diagnostics["ranks"][0]["programs"].as_array().unwrap();
+        assert_eq!(programs.len(), 1, "{diagnostics}");
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn test_v1_responses_streaming() {
         let ctx = TestContext::new(vec![MockWorkerConfig {
             port: 18951,
@@ -1627,8 +1676,13 @@ mod error_tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
             session_affinity_ttl_secs: 7200,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: 1000,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,
@@ -2004,8 +2058,13 @@ mod pd_mode_tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
             session_affinity_ttl_secs: 7200,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: 1000,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,
@@ -2184,8 +2243,13 @@ mod request_id_tests {
             disable_retries: false,
             disable_circuit_breaker: false,
             kv_aware_session_affinity_ttl_secs: None,
+            kv_aware_completion_history: false,
             session_affinity: vllm_router_rs::config::SessionAffinityMode::Off,
             session_affinity_ttl_secs: 7200,
+            prefill_session_affinity: None,
+            decode_session_affinity: None,
+            prefill_session_affinity_ttl_secs: None,
+            decode_session_affinity_ttl_secs: None,
             prefix_preparation_timeout_ms: 1000,
             health_check: vllm_router_rs::config::HealthCheckConfig::default(),
             enable_igw: false,

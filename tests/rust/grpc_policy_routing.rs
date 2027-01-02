@@ -737,6 +737,140 @@ async fn program_scheduling_sticks_to_program() {
 }
 
 #[tokio::test]
+async fn capacity_first_program_waits_unbound_and_reuses_the_freed_rank() {
+    let servers = workers(2, Duration::ZERO).await;
+    let urls: Vec<_> = servers
+        .iter()
+        .map(|server| server.grpc_url.clone())
+        .collect();
+    let metrics = axum::Router::new().route(
+        "/metrics",
+        axum::routing::get(|| async {
+            "vllm:kv_cache_usage_perc 0\nvllm:num_requests_waiting 0\nvllm:num_requests_running 0\n"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_url = format!("http://{}", listener.local_addr().unwrap());
+    let _metrics = tokio::spawn(async move { axum::serve(listener, metrics).await.unwrap() });
+
+    let mut cfg = config(urls.clone(), kv_aware());
+    cfg.program_scheduling = Some(
+        serde_json::from_value(json!({
+            "capacity_first_binding": true,
+            "binding_strategy": "kv_aware",
+            "token_capacity_per_dp_rank": 4096,
+            "enable_batch_gain_admission": false,
+            "max_active_programs_per_target": 1,
+            "metrics_interval_seconds": 0.05,
+            "force_resume_timeout_seconds": 15,
+            "queue_timeout_seconds": 15,
+            "metrics_base_urls": {(&urls[0]): &metrics_url, (&urls[1]): &metrics_url},
+        }))
+        .unwrap(),
+    );
+    cfg.validate().unwrap();
+    let router = Arc::new(Router::new(urls, &create_test_context(cfg)).await.unwrap());
+    router.pin_test_token_ids(vec![1]);
+    let turn = |name: &str, ids: &[i32], expected_resume: bool| {
+        prompt(
+            ids,
+            json!({"vllm_xargs": {"agentic_context": {
+                "program_id": name,
+                "session_id": name,
+                "expected_resume": expected_resume,
+                "kv_retention_ttl_seconds": 60
+            }}}),
+        )
+    };
+
+    let a = complete(&router, &servers, turn("A", &[11, 12], true)).await;
+    let b = complete(&router, &servers, turn("B", &[21, 22], true)).await;
+    assert_ne!(a, b);
+    let pending = tokio::spawn({
+        let router = Arc::clone(&router);
+        let request = serde_json::from_value(turn("C", &[31, 32], true)).unwrap();
+        async move { router.route_completion(None, &request, None).await }
+    });
+
+    let assert_unbound = |snapshot: &Value| {
+        assert_eq!(snapshot["retained_requests"], 1, "{snapshot}");
+        let ranks = snapshot["ranks"].as_array().unwrap();
+        assert_eq!(ranks.len(), 2);
+        let mut sessions = Vec::new();
+        for rank in ranks {
+            assert_eq!(rank["router_active_acting_programs"], 1, "{rank}");
+            assert_eq!(rank["router_in_flight_requests"], 0, "{rank}");
+            let programs = rank["programs"].as_array().unwrap();
+            assert_eq!(programs.len(), 1, "{rank}");
+            sessions.push(programs[0]["session_id"].as_str().unwrap());
+        }
+        sessions.sort_unstable();
+        assert_eq!(sessions, ["A", "B"]);
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = router.scheduling_diagnostics().unwrap();
+            if snapshot["retained_requests"] == 1 {
+                assert_unbound(&snapshot);
+                break;
+            }
+            assert!(
+                !pending.is_finished(),
+                "C returned while both ranks were occupied"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("C should enter the Router queue");
+    assert_eq!(hits(&servers), [1, 1]);
+
+    let native = complete(&router, &servers, prompt(&[41, 42], json!({}))).await;
+    assert_unbound(&router.scheduling_diagnostics().unwrap());
+    assert!(!pending.is_finished());
+
+    // B's terminal turn and C's queued turn can dispatch before either
+    // client observes completion. Match the worker trace by prompt IDs.
+    let request = serde_json::from_value(turn("B", &[21, 22, 23], false)).unwrap();
+    let response = router.route_completion(None, &request, None).await;
+    assert_eq!(response.status(), 200);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(3), pending)
+        .await
+        .expect("C should wake when B releases its seat")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let requests = servers[b].captured();
+    assert_eq!(requests[requests.len() - 2].token_ids, [21, 22, 23]);
+    assert_eq!(requests[requests.len() - 1].token_ids, [31, 32]);
+
+    assert_eq!(
+        complete(&router, &servers, turn("A", &[11, 12, 13], false)).await,
+        a
+    );
+    assert_eq!(
+        complete(&router, &servers, turn("C", &[31, 32, 33], false)).await,
+        b
+    );
+    let snapshot = router.scheduling_diagnostics().unwrap();
+    assert_eq!(snapshot["retained_requests"], 0);
+    for rank in snapshot["ranks"].as_array().unwrap() {
+        assert_eq!(rank["programs"], json!([]));
+        assert_eq!(rank["router_in_flight_requests"], 0);
+    }
+    let mut expected = vec![0, 0];
+    expected[a] = 2;
+    expected[b] = 4;
+    expected[native] += 1;
+    assert_eq!(hits(&servers), expected);
+}
+
+#[tokio::test]
 async fn power_of_two_spreads_across_idle_grpc_workers() {
     let servers = workers(3, Duration::ZERO).await;
     let router = start_router(

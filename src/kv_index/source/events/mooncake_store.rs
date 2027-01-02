@@ -54,20 +54,36 @@ enum StoreEvent {
     Unknown,
 }
 
-fn decode_batch(payload: &[u8]) -> Result<Vec<StoreEvent>, rmp_serde::decode::Error> {
+fn decode_batch(
+    payload: &[u8],
+) -> Result<(Option<u64>, Vec<StoreEvent>), rmp_serde::decode::Error> {
     let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(payload));
-    let (_, events, _): (IgnoredAny, Vec<StoreEvent>, IgnoredAny) =
+    // The publisher timestamp is diagnostic only. An unfamiliar timestamp
+    // must not cause an otherwise valid batch to invalidate Store coverage.
+    let (timestamp_ms, events, _): (rmpv::Value, Vec<StoreEvent>, IgnoredAny) =
         Deserialize::deserialize(&mut decoder)?;
     if decoder.position() != payload.len() as u64 {
         return Err(rmp_serde::decode::Error::Syntax(
             "trailing bytes after Mooncake event batch".into(),
         ));
     }
-    Ok(events)
+    Ok((timestamp_ms.as_u64(), events))
 }
 
 fn record_event(result: &'static str) {
     metrics::counter!("vllm_router_mooncake_events_total", "result" => result).increment(1);
+}
+
+fn record_batch(timestamp_ms: u64, seq: u64) {
+    let timestamp = metrics::gauge!("vllm_router_mooncake_last_batch_timestamp_seconds");
+    let sequence = metrics::gauge!("vllm_router_mooncake_last_batch_sequence");
+
+    // Colocated and P/D subscribers share these gauges. Serialize just the two
+    // writes so they cannot leave a timestamp and sequence from different batches.
+    static WRITERS: Mutex<()> = Mutex::new(());
+    let _guard = WRITERS.lock();
+    timestamp.set(timestamp_ms as f64 / 1000.0);
+    sequence.set(seq as f64);
 }
 
 struct PoolProjection {
@@ -77,10 +93,37 @@ struct PoolProjection {
     _index_pin: Option<StoreIndexPin>,
 }
 
-#[derive(Default)]
 struct AdapterState {
     sources: Vec<PoolProjection>,
     reported_coverage: [usize; 2],
+    idle_ttl: Duration,
+}
+
+impl Default for AdapterState {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            reported_coverage: [0; 2],
+            idle_ttl: PROJECTION_IDLE_TTL,
+        }
+    }
+}
+
+// Debug binaries can shorten process-level acceptance tests. Release builds
+// never read this environment variable and retain the production TTL.
+#[cfg(debug_assertions)]
+fn test_idle_ttl(value: Option<&str>) -> Result<Duration, String> {
+    match value {
+        None => Ok(PROJECTION_IDLE_TTL),
+        Some(value) => value
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| (1..=PROJECTION_IDLE_TTL.as_secs()).contains(seconds))
+            .map(Duration::from_secs)
+            .ok_or_else(|| {
+                "VLLM_ROUTER_TEST_MOONCAKE_IDLE_TTL_SECS must be an integer from 1 to 60".into()
+            }),
+    }
 }
 
 impl AdapterState {
@@ -93,7 +136,7 @@ impl AdapterState {
                 return true;
             }
             let since = *projection.idle_since.get_or_insert(now);
-            if now.duration_since(since) < PROJECTION_IDLE_TTL {
+            if now.duration_since(since) < self.idle_ttl {
                 return true;
             }
             source
@@ -138,7 +181,20 @@ impl MooncakeKvEventAdapter {
     pub(crate) fn start(endpoint: &str, context: Arc<zmq::Context>) -> Result<Arc<Self>, String> {
         let first = ConnectionMonitor::fresh_sub(&context, endpoint, "", Some(STORE_RECEIVE_HWM))
             .map_err(|error| error.to_string())?;
-        let adapter = Arc::new(Self::default());
+        #[cfg(debug_assertions)]
+        let idle_ttl = test_idle_ttl(
+            std::env::var("VLLM_ROUTER_TEST_MOONCAKE_IDLE_TTL_SECS")
+                .ok()
+                .as_deref(),
+        )?;
+        #[cfg(not(debug_assertions))]
+        let idle_ttl = PROJECTION_IDLE_TTL;
+        let adapter = Arc::new(Self {
+            state: Mutex::new(AdapterState {
+                idle_ttl,
+                ..AdapterState::default()
+            }),
+        });
         tokio::spawn(Self::subscribe(
             Arc::downgrade(&adapter),
             context,
@@ -350,8 +406,8 @@ impl MooncakeKvEventAdapter {
                 tracing::warn!("Mooncake event sequence gap, discarded prior Store coverage");
             }
             *expected = Some(seq + 1);
-            let events = match decode_batch(payload) {
-                Ok(events) => events,
+            let (timestamp_ms, events) = match decode_batch(payload) {
+                Ok(batch) => batch,
                 Err(error) => {
                     record_event("invalid_batch");
                     if !gap {
@@ -362,6 +418,9 @@ impl MooncakeKvEventAdapter {
                 }
             };
             adapter.apply(seq, events);
+            if let Some(ms) = timestamp_ms {
+                record_batch(ms, seq);
+            }
         }
         true
     }
@@ -853,6 +912,120 @@ mod tests {
     }
 
     #[test]
+    fn mooncake_batch_gauges_follow_only_accepted_batches() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let handle = recorder.handle();
+        let adapter = Arc::new(MooncakeKvEventAdapter::default());
+        let ctx = zmq::Context::new();
+        let sender = ctx.socket(zmq::PAIR).unwrap();
+        let receiver = ctx.socket(zmq::PAIR).unwrap();
+        sender.bind("inproc://mooncake-batch-metrics").unwrap();
+        receiver.connect("inproc://mooncake-batch-metrics").unwrap();
+        let socket = ReadableSocket::Poll(receiver);
+        let mut expected = None;
+        let mut send = |seq: u64, payload: &[u8]| {
+            sender
+                .send_multipart([&b""[..], &seq.to_be_bytes(), payload], 0)
+                .unwrap();
+            assert_eq!(socket.socket().poll(zmq::POLLIN, 1000).unwrap(), 1);
+            MooncakeKvEventAdapter::drain_live(&Arc::downgrade(&adapter), &socket, &mut expected)
+        };
+        let batch = |timestamp_ms: i64| {
+            let clear = serde_json::json!({
+                "event_type": "cleared", "backend_id": "test", "tenant_id": "tenant"
+            });
+            rmp_serde::to_vec_named(&(timestamp_ms, [clear], 0_u32)).unwrap()
+        };
+        let check = |seq: u64, seconds: f64| {
+            let scrape = handle.render();
+            assert!(scrape
+                .lines()
+                .any(|line| line == format!("vllm_router_mooncake_last_batch_sequence {seq}")));
+            assert!(scrape.lines().any(|line| line
+                == format!("vllm_router_mooncake_last_batch_timestamp_seconds {seconds}")));
+        };
+
+        assert!(send(4, &batch(1_730_000_000_125)));
+        check(4, 1_730_000_000.125);
+        let mut invalid = batch(1_730_000_001_000);
+        invalid.push(0xc1);
+        assert!(send(5, &invalid));
+        check(4, 1_730_000_000.125);
+        assert!(send(6, &batch(-1)));
+        check(4, 1_730_000_000.125);
+        // A gap clears coverage but still admits the new batch.
+        assert!(send(8, &batch(1_730_000_002_500)));
+        check(8, 1_730_000_002.5);
+        assert!(!send(7, &batch(1_730_000_003_000)));
+        check(8, 1_730_000_002.5);
+    }
+
+    #[test]
+    fn mooncake_batch_gauge_writes_do_not_interleave() {
+        use metrics::{
+            Counter, Gauge, GaugeFn, Histogram, Key, KeyName, Metadata, Recorder, SharedString,
+            Unit,
+        };
+
+        // Capture each set in order and give the other writer a chance to run.
+        #[derive(Default)]
+        struct Writes(Mutex<Vec<f64>>);
+        impl GaugeFn for Writes {
+            fn increment(&self, _: f64) {
+                unreachable!()
+            }
+            fn decrement(&self, _: f64) {
+                unreachable!()
+            }
+            fn set(&self, value: f64) {
+                self.0.lock().push(value);
+                std::thread::yield_now();
+            }
+        }
+
+        #[derive(Default)]
+        struct BatchRecorder {
+            writes: Arc<Writes>,
+        }
+        impl Recorder for BatchRecorder {
+            fn describe_counter(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
+            fn register_counter(&self, _: &Key, _: &Metadata<'_>) -> Counter {
+                Counter::noop()
+            }
+            fn register_histogram(&self, _: &Key, _: &Metadata<'_>) -> Histogram {
+                Histogram::noop()
+            }
+            fn register_gauge(&self, _: &Key, _: &Metadata<'_>) -> Gauge {
+                Gauge::from_arc(self.writes.clone())
+            }
+        }
+
+        const BATCHES: usize = 128;
+        let recorder = BatchRecorder::default();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (ms, seq) in [(40_125, 40), (41_500, 41)] {
+                let (recorder, start) = (&recorder, &start);
+                scope.spawn(move || {
+                    let _guard = metrics::set_default_local_recorder(recorder);
+                    start.wait();
+                    for _ in 0..BATCHES {
+                        record_batch(ms, seq);
+                    }
+                });
+            }
+        });
+        let writes = recorder.writes.0.lock();
+        assert_eq!(writes.len(), 2 * BATCHES * 2);
+        for pair in writes.chunks_exact(2) {
+            assert!(pair == [40.125, 40.0] || pair == [41.5, 41.0], "{pair:?}");
+        }
+    }
+
+    #[test]
     fn mooncake_coverage_metrics_sum_across_adapters() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
@@ -940,6 +1113,40 @@ mod tests {
         assert!(query().is_empty());
         adapter.apply(6, [store(), clear(), store()]);
         assert_eq!(query()[0].segments, [(0, 1)]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn acceptance_idle_ttl_override_is_bounded_and_default_is_unchanged() {
+        assert_eq!(test_idle_ttl(None).unwrap(), Duration::from_secs(60));
+        assert_eq!(test_idle_ttl(Some("5")).unwrap(), Duration::from_secs(5));
+        for invalid in ["", "0", "61", "-1", "5ms"] {
+            assert!(test_idle_ttl(Some(invalid)).is_err());
+        }
+    }
+
+    #[test]
+    fn configured_idle_ttl_controls_retirement_boundary() {
+        let index = Arc::new(KvBlockIndexer::new());
+        let adapter = Arc::new(MooncakeKvEventAdapter {
+            state: Mutex::new(AdapterState {
+                idle_ttl: Duration::from_secs(5),
+                ..AdapterState::default()
+            }),
+        });
+        let pool = adapter
+            .register(access(16), index.clone(), None, 32, None)
+            .unwrap();
+        adapter.apply(1, [event(Stored, "a", [7; 32], "cpu")]);
+        let target = pool.owner.target();
+        drop(pool);
+        let now = tokio::time::Instant::now();
+        let mut state = adapter.state.lock();
+        state.expire_idle(now);
+        state.expire_idle(now + Duration::from_secs(4));
+        assert!(index.with_source_snapshot(&target, |_| ()).is_some());
+        state.expire_idle(now + Duration::from_secs(5));
+        assert!(index.with_source_snapshot(&target, |_| ()).is_none());
     }
 
     #[test]
