@@ -574,6 +574,7 @@ mod tests {
         // An independent request must survive both releases.
         worker.increment_load();
         let request = RegularRequest {
+            chat_hash_key: None,
             history: None,
             policy: &policy,
             model_id: None,

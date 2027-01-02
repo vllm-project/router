@@ -119,8 +119,8 @@ impl ConsistentHashPolicy {
 
         if let Some(ref worker) = selected_worker {
             debug!(
-                "Consistent hash: key='{}' hash={:016x} -> worker='{}'",
-                hash_key, hash_value, worker
+                "Consistent hash: hash={:016x} -> worker='{}'",
+                hash_value, worker
             );
         }
 
@@ -139,15 +139,19 @@ impl ConsistentHashPolicy {
         }
         (worker_url.to_string(), None)
     }
-}
 
-impl LoadBalancingPolicy for ConsistentHashPolicy {
-    fn select_worker_with_headers(
+    /// A parsed body key is already namespaced. Never parse it again as request text.
+    pub(super) fn select_worker_with_body_key(
         &self,
         workers: &[Arc<dyn Worker>],
-        request_text: Option<&str>,
+        body_key: &str,
         headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
+        let header_key = headers.and_then(routing_key::extract_hash_key_from_headers);
+        self.select_by_key(workers, header_key.as_deref().unwrap_or(body_key))
+    }
+
+    fn select_by_key(&self, workers: &[Arc<dyn Worker>], hash_key: &str) -> Option<usize> {
         let healthy_indices = get_healthy_worker_indices(workers);
 
         if healthy_indices.is_empty() {
@@ -157,30 +161,9 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
         // Update hash ring if needed
         self.update_hash_ring(workers);
 
-        // Extract hash key with priority: headers > body > fallback
-        let hash_key = routing_key::extract_hash_key(request_text, headers);
-
-        // DEBUG: Log the request text and extracted hash key
-        if let Some(text) = request_text {
-            debug!("CONSISTENT_HASH_DEBUG: Request text length: {}", text.len());
-        }
-        if let Some(hdrs) = headers {
-            debug!(
-                "CONSISTENT_HASH_DEBUG: Headers available: {:?}",
-                hdrs.keys().collect::<Vec<_>>()
-            );
-        }
-        info!("CONSISTENT_HASH_DEBUG: Extracted hash key: {}", hash_key);
-
-        // Find target worker using consistent hashing
-        let target_worker_url = match self.find_worker_by_hash(&hash_key) {
-            Some(url) => {
-                info!(
-                    "CONSISTENT_HASH_DEBUG: Hash key '{}' mapped to worker: {}",
-                    hash_key, url
-                );
-                url
-            }
+        // The routing key can contain a user or session identifier.
+        let target_worker_url = match self.find_worker_by_hash(hash_key) {
+            Some(url) => url,
             None => {
                 // Fallback to first healthy worker if hash ring is empty
                 let fallback_idx = healthy_indices[0];
@@ -224,8 +207,8 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
                         idx, worker_url
                     );
                     info!(
-                        "Consistent hash routing: key='{}' -> worker='{}' (index={})",
-                        hash_key, worker_url, idx
+                        "Consistent hash routing: worker='{}' (index={})",
+                        worker_url, idx
                     );
 
                     // Increment processed counter
@@ -261,6 +244,20 @@ impl LoadBalancingPolicy for ConsistentHashPolicy {
                 Some(fallback_idx)
             }
         }
+    }
+}
+
+impl LoadBalancingPolicy for ConsistentHashPolicy {
+    fn select_worker_with_headers(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        request_text: Option<&str>,
+        headers: Option<&RequestHeaders>,
+    ) -> Option<usize> {
+        self.select_by_key(
+            workers,
+            &routing_key::extract_hash_key(request_text, headers),
+        )
     }
 
     fn name(&self) -> &'static str {

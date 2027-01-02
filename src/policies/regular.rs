@@ -26,6 +26,7 @@ pub(crate) enum LegacyText {
 }
 
 pub(crate) struct RegularRequest<'a> {
+    pub chat_hash_key: Option<&'a str>,
     pub policy: &'a dyn LoadBalancingPolicy,
     pub history: Option<&'a CompletionHistoryRequest>,
     pub model_id: Option<&'a str>,
@@ -163,6 +164,15 @@ impl RegularRequest<'_> {
             } else {
                 LegacyText::Request
             });
+            if let Some(key) = self.chat_hash_key {
+                if let Some(hash) = self
+                    .policy
+                    .as_any()
+                    .downcast_ref::<super::ConsistentHashPolicy>()
+                {
+                    return hash.select_worker_with_body_key(workers, key, headers.as_ref());
+                }
+            }
             self.policy
                 .select_worker_with_headers(workers, text.as_deref(), headers.as_ref())
         }
@@ -287,6 +297,7 @@ mod tests {
             })
             .collect();
         let request = RegularRequest {
+            chat_hash_key: None,
             history: None,
             policy: &TextPolicy,
             model_id: None,
@@ -334,6 +345,7 @@ mod tests {
         let affinity = SessionAffinity::hard(60);
         let policy = RoundRobinPolicy::new();
         let request = RegularRequest {
+            chat_hash_key: None,
             history: None,
             policy: &policy,
             model_id: None,
@@ -382,6 +394,7 @@ mod tests {
 
     fn regular_request<'a>(policy: &'a RoundRobinPolicy) -> RegularRequest<'a> {
         RegularRequest {
+            chat_hash_key: None,
             history: None,
             policy,
             model_id: None,

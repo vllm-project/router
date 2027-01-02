@@ -39,6 +39,7 @@ pub(super) struct TypedPlacement<'a, T> {
     identity: OnceLock<Option<StableIdentity>>,
     cache_read_fallback: OnceLock<Option<&'static str>>,
     routing_text: OnceLock<String>,
+    chat_hash_key: OnceLock<Option<String>>,
     cache_key: OnceLock<String>,
     tool_chat_fallback: OnceLock<Option<ConfirmedToolChat>>,
     http_inputs: Mutex<Option<Arc<PreparedHttpInputs>>>,
@@ -79,6 +80,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             identity: OnceLock::new(),
             cache_read_fallback: OnceLock::new(),
             routing_text: OnceLock::new(),
+            chat_hash_key: OnceLock::new(),
             cache_key: OnceLock::new(),
             tool_chat_fallback: OnceLock::new(),
             http_inputs: Mutex::new(None),
@@ -98,6 +100,22 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             }
             fallback
         })
+    }
+
+    fn chat_hash_key(&self, policy: &dyn LoadBalancingPolicy) -> Option<&str> {
+        if self.route != "/v1/chat/completions"
+            || !policy
+                .as_any()
+                .is::<crate::policies::ConsistentHashPolicy>()
+        {
+            return None;
+        }
+        self.chat_hash_key
+            .get_or_init(|| match self.request.grpc_request() {
+                Some(GrpcRequestRef::Chat(chat)) => crate::routing_key::chat_hash_key(chat),
+                _ => None,
+            })
+            .as_deref()
     }
 
     /// Legacy text is unused for forced targets, native pins and KV policies.
@@ -307,10 +325,16 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                 session: keys.session.as_deref(),
             },
         };
+        let chat_hash_key = if target.is_none() {
+            self.chat_hash_key(policy)
+        } else {
+            None
+        };
         let mut tool_chat = None;
         let selection = self.router.place(
             RegularRequest {
                 policy,
+                chat_hash_key,
                 model_id: self.model_id,
                 tokens,
                 lora_name,
@@ -337,6 +361,7 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
                     }
                     None
                 }
+                _ if chat_hash_key.is_some() => None,
                 _ => self.legacy_text(policy).map(Cow::Borrowed),
             },
         )?;

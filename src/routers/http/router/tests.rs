@@ -7268,6 +7268,7 @@ fn select_for_test(
     let policy = router.policy_for_model(None);
     router.place(
         RegularRequest {
+            chat_hash_key: None,
             history: None,
             policy: policy.as_ref(),
             model_id: None,
@@ -7333,6 +7334,7 @@ fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
     let select_bound = |target: &str| {
         router.place(
             RegularRequest {
+                chat_hash_key: None,
                 history: None,
                 policy: policy.as_ref(),
                 model_id: None,
@@ -7361,6 +7363,133 @@ fn missing_or_unhealthy_program_worker_never_runs_native_selection() {
     assert!(!router.available_workers(None).is_empty());
     assert!(select_bound(target.url()).is_none());
     assert!(select_bound("http://missing:8080").is_none());
+}
+
+async fn consistent_hash_chat_worker(
+    router: &Router,
+    mut body: serde_json::Value,
+    prompt: &str,
+    headers: Option<&HeaderMap>,
+) -> String {
+    body["model"] = serde_json::json!("test");
+    body["messages"] = serde_json::json!([{"role": "user", "content": prompt}]);
+    let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+    let policy = router.policy_for_model(None);
+    let placement = typed_placement::TypedPlacement::new(
+        router,
+        &request,
+        headers,
+        "/v1/chat/completions",
+        None,
+        None,
+        None,
+        None,
+    );
+    let (selected, _) = placement
+        .select(policy.as_ref(), None, None, &[], 0, None)
+        .await
+        .unwrap();
+    selected.worker.url().to_owned()
+}
+
+async fn check_typed_chat_identity(field: &str) {
+    use serde_json::json;
+    let router = create_test_consistent_hash_router();
+    // Vary both prompt and arrival order so neither prompt hashing nor round robin can pass.
+    let mut initial = Vec::new();
+    for i in 0..32 {
+        let id = format!("customer-{i}");
+        initial
+            .push(consistent_hash_chat_worker(&router, json!({(field): id}), "same", None).await);
+    }
+    assert!(
+        initial.iter().any(|url| url != &initial[0]),
+        "{field} collapsed onto one worker"
+    );
+    for i in (0..32).rev() {
+        let mut body = json!({(field): format!("customer-{i}")});
+        if field == "user" {
+            body["session_id"] = json!(format!("other-session-{i}"));
+        }
+        if field != "user_id" {
+            body["user_id"] = json!(format!("other-user-{i}"));
+        }
+        let next = consistent_hash_chat_worker(&router, body, &format!("turn-{i}"), None).await;
+        assert_eq!(initial[i], next, "{field} changed worker for ID {i}");
+    }
+}
+
+#[tokio::test]
+async fn consistent_hash_typed_chat_user() {
+    check_typed_chat_identity("user").await;
+}
+
+#[tokio::test]
+async fn consistent_hash_typed_chat_session_id() {
+    check_typed_chat_identity("session_id").await;
+}
+
+#[tokio::test]
+async fn consistent_hash_typed_chat_user_id() {
+    check_typed_chat_identity("user_id").await;
+}
+
+#[tokio::test]
+async fn consistent_hash_typed_chat_prefers_headers_then_nested_session() {
+    use serde_json::json;
+    let router = create_test_consistent_hash_router();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-user-id", HeaderValue::from_static("header-owner"));
+    let header = consistent_hash_chat_worker(&router, json!({}), "first", Some(&headers)).await;
+    let mut sessions = std::collections::HashSet::new();
+    for i in 0..32 {
+        let mut body = json!({"session_params": {"session_id": format!("session-{i}")}});
+        let nested = consistent_hash_chat_worker(&router, body.clone(), "first", None).await;
+        body["user"] = json!("other-user");
+        assert_eq!(
+            consistent_hash_chat_worker(&router, body.clone(), "next", None).await,
+            nested
+        );
+        assert_eq!(
+            consistent_hash_chat_worker(&router, body, "next", Some(&headers)).await,
+            header
+        );
+        sessions.insert(nested);
+    }
+    assert!(sessions.len() > 1);
+}
+
+#[tokio::test]
+async fn consistent_hash_chat_uses_decoded_ids_and_preserves_the_no_id_fallback() {
+    use serde_json::json;
+    let router = create_test_consistent_hash_router();
+    let workers = router.available_workers(None);
+    let policy = router.policy_for_model(None);
+    let fallback = policy.select_worker(&workers, Some("")).unwrap();
+    for i in 0..32 {
+        let prompt = format!(r#"{{"user":"message-{i}"}}"#);
+        let body = json!({"metadata":{"user":"nested"}, "user":"", "user_id":null});
+        assert_eq!(
+            consistent_hash_chat_worker(&router, body, &prompt, None).await,
+            workers[fallback].url(),
+        );
+        let id = format!(r#"name-"雪-{i}"#);
+        let by_user = consistent_hash_chat_worker(&router, json!({"user":id}), "one", None).await;
+        let by_alias =
+            consistent_hash_chat_worker(&router, json!({"user_id":id}), "two", None).await;
+        assert_eq!(by_user, by_alias);
+        let by_nested = consistent_hash_chat_worker(
+            &router,
+            json!({"session_params":{"session_id":i}}),
+            "one",
+            None,
+        )
+        .await;
+        let by_legacy =
+            consistent_hash_chat_worker(&router, json!({"session_id":i.to_string()}), "two", None)
+                .await;
+        assert_eq!(by_nested, by_legacy);
+    }
 }
 
 #[test]
@@ -7869,6 +7998,7 @@ fn a_pinned_cache_aware_turn_still_records_its_prompt() {
     let affinity = crate::session_affinity::SessionAffinity::hard(7200);
     let pick = |key: &str, ids: &[u32]| {
         RegularRequest {
+            chat_hash_key: None,
             history: None,
             policy: &policy,
             model_id: Some("m"),

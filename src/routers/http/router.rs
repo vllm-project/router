@@ -2988,6 +2988,7 @@ impl RouterTrait for Router {
             None
         };
         let request = RegularRequest {
+            chat_hash_key: None,
             history: None,
             policy: policy.as_ref(),
             model_id,
