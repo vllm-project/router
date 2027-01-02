@@ -179,7 +179,9 @@ impl Router {
         let kv_attempt = load.kv_attempt();
         let strip_usage = request_body.is_some();
         let stages_on = crate::backend::stages_enabled();
-        let needs_identity = strip_usage || (is_stream && stages_on);
+        let stage_comment =
+            is_stream && stages_on && headers.is_none_or(header_utils::permits_identity_encoding);
+        let needs_identity = strip_usage || stage_comment;
         debug_assert!(history.is_none() || !strip_usage);
         let stream_end = StreamEnd::for_http_route(route);
         let (mut request_builder, extracted_dp_rank, request_url) =
@@ -335,8 +337,9 @@ impl Router {
         let http_ttfb_ms = t_send.elapsed().as_secs_f64() * 1000.0;
 
         let encoded = header_utils::has_non_identity_content_encoding(res.headers());
-        // Preserve an encoded stream verbatim if the worker ignored identity.
-        let stages_on = stages_on && !(is_stream && encoded);
+        // Preserve an encoded stream verbatim if the client requires a coding
+        // or the worker ignored identity.
+        let stages_on = stages_on && (!is_stream || (stage_comment && !encoded));
         if strip_usage && encoded {
             RouterMetrics::record_agent_aware_usage_filter_error();
             if let Some(attempt) = &kv_attempt {

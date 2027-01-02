@@ -144,6 +144,45 @@ pub fn has_non_identity_content_encoding(headers: &HeaderMap) -> bool {
     })
 }
 
+/// Identity is acceptable unless the client explicitly assigns it a zero
+/// quality, or assigns zero to the wildcard without overriding it for identity.
+pub(super) fn permits_identity_encoding(headers: &HeaderMap) -> bool {
+    let mut has_identity = false;
+    let mut wildcard_rejects_identity = false;
+    for value in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(value) = value.to_str() else {
+            return false;
+        };
+        for entry in value.split(',') {
+            let (coding, parameters) = entry.split_once(';').unwrap_or((entry, ""));
+            let coding = coding.trim();
+            let identity = coding.eq_ignore_ascii_case("identity");
+            if !identity && coding != "*" {
+                continue;
+            }
+            let has_zero_quality = parameters
+                .split(';')
+                .filter_map(|parameter| parameter.split_once('='))
+                .any(|(key, value)| {
+                    key.trim().eq_ignore_ascii_case("q")
+                        && value
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|quality| quality == 0.0)
+                });
+            if identity {
+                if has_zero_quality {
+                    return false;
+                }
+                has_identity = true;
+            } else {
+                wildcard_rejects_identity |= has_zero_quality;
+            }
+        }
+    }
+    has_identity || !wildcard_rejects_identity
+}
+
 /// Field names that a `Connection` header points at.
 ///
 /// RFC 9110 §7.6.1 lets a message name extra hop-by-hop fields in its own

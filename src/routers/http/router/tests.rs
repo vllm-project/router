@@ -9819,12 +9819,15 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1}}\n\n";
     const DONE: &[u8] = b"data: [DONE]\n\n";
     const BOM: &[u8] = b"\xef\xbb\xbf";
-    for (exact, force_gzip, bom) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, true),
+    for (exact, force_gzip, bom, accept, rejects_identity) in [
+        (false, false, false, "gzip", false),
+        (true, false, false, "gzip", false),
+        (false, true, false, "gzip", false),
+        (false, false, true, "identity", false),
+        (true, false, true, "identity", false),
+        (false, false, false, "gzip, IDENTITY; q=0.000", true),
+        (false, false, false, "gzip, *;q=0", true),
+        (false, false, false, "gzip, identity;q=0.5, *;q=0", false),
     ] {
         let release = Arc::new(tokio::sync::Notify::new());
         let gate = release.clone();
@@ -9887,18 +9890,19 @@ async fn usage_filter_negotiates_identity_and_preserves_stream_progress() {
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::ACCEPT_ENCODING,
-            HeaderValue::from_static(if bom { "identity" } else { "gzip" }),
+            HeaderValue::from_static(accept),
         );
         let response = router
             .route_typed_request(Some(&headers), &request, "/v1/chat/completions", None)
             .await;
         assert_eq!(response.status(), StatusCode::OK);
-        let encoded = force_gzip || !(exact || stages || bom);
+        let encoded = force_gzip || rejects_identity || !(exact || stages || bom);
         assert_eq!(
             response
                 .headers()
                 .contains_key(http::header::CONTENT_ENCODING),
-            encoded
+            encoded,
+            "{accept}"
         );
         assert_eq!(
             response.headers().contains_key("x-router-stages"),
