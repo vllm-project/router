@@ -5160,6 +5160,94 @@ async fn buffered_program_attempt_settles_at_header_time_with_producer_usage() {
     assert_eq!(snapshot.ranks[0].programs[0].context_tokens, 177);
 }
 
+#[tokio::test]
+async fn direct_completion_placement_reuses_inputs_per_origin_on_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(CompletionRequest, AtomicUsize);
+
+    impl serde::Serialize for Counted {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.serialize(serializer)
+        }
+    }
+
+    impl GenerationRequest for Counted {
+        fn is_stream(&self) -> bool {
+            self.0.is_stream()
+        }
+        fn get_model(&self) -> Option<&str> {
+            self.0.get_model()
+        }
+        fn extract_text_for_routing(&self) -> String {
+            self.0.extract_text_for_routing()
+        }
+        fn grpc_request(&self) -> Option<GrpcRequestRef<'_>> {
+            self.0.grpc_request()
+        }
+    }
+
+    let mut router = create_test_regular_router();
+    router.intra_node_data_parallel_size = 2;
+    router.worker_registry = Arc::new(WorkerRegistry::new());
+    for origin in ["http://worker1:8080", "http://worker2:8080"] {
+        for rank in 0..2 {
+            router.worker_registry.register(Arc::new(DPAwareWorker::new(
+                origin.into(),
+                rank,
+                2,
+                WorkerType::Regular,
+            )));
+        }
+    }
+    assert_eq!(router.available_workers(None).len(), 4);
+    let policy = crate::policies::CacheAwarePolicy::new();
+    for (prompt, serializations, result) in [
+        (serde_json::json!([1, 2]), 0, "token_ids"),
+        (serde_json::json!([[1, 2], [3]]), 0, "token_ids"),
+        (serde_json::json!([-1]), 1, "invalid_token_ids"),
+    ] {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let request = Counted(
+            serde_json::from_value(serde_json::json!({"model":"test", "prompt":prompt})).unwrap(),
+            AtomicUsize::new(0),
+        );
+        let placement = typed_placement::TypedPlacement::new(
+            &router,
+            &request,
+            None,
+            "/v1/completions",
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut excluded = Vec::new();
+        for attempt in 0..2 {
+            let (selected, _) = placement
+                .select(&policy, None, None, &excluded, attempt, None)
+                .await
+                .unwrap();
+            excluded.push(selected.worker.url().to_owned());
+            assert_eq!(request.1.load(Ordering::Relaxed), serializations);
+            // Four ranks share two origins. The retry must reuse both preparations.
+            let scrape = handle.render();
+            assert!(
+                scrape.lines().any(|line| {
+                    line.starts_with("vllm_router_kv_routing_inputs_total{")
+                        && line.contains(r#"transport="http""#)
+                        && line.contains(&format!(r#"result="{result}""#))
+                        && line.ends_with("} 2")
+                }),
+                "attempt {attempt}: {scrape}"
+            );
+        }
+    }
+}
+
 fn create_test_regular_router() -> Router {
     // Create registries
     let worker_registry = Arc::new(WorkerRegistry::new());

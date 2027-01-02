@@ -184,16 +184,24 @@ impl<'a, T: GenerationRequest + serde::Serialize> TypedPlacement<'a, T> {
             return cached.and_then(|cached| cached.inputs.clone());
         }
 
-        let inputs = if skip_rpc {
-            // An affinity hit can skip a render. Keep a direct token plan if
-            // available, but leave the retry free to render otherwise.
-            let Some(GrpcRequestRef::Completion(request)) = self.request.grpc_request() else {
-                return None;
-            };
-            if self.route != "/v1/completions" || !request.prompt.is_token_based() {
-                return None;
+        let direct = match (self.route, self.request.grpc_request()) {
+            ("/v1/completions", Some(GrpcRequestRef::Completion(request)))
+                if request.prompt.is_token_based() =>
+            {
+                prepare_completion_direct_inputs(request, &pending)
             }
-            Some(prepare_completion_direct_inputs(request, &pending)?)
+            _ => None,
+        };
+        let inputs = if let Some(inputs) = direct {
+            if !skip_rpc {
+                for _ in inputs.keys() {
+                    RouterMetrics::record_kv_routing_input("http", "token_ids");
+                }
+            }
+            Some(inputs)
+        } else if skip_rpc {
+            // An affinity hit can skip a render, but a retry may still need it.
+            return None;
         } else if let Ok(body) = serde_json::to_value(self.request) {
             Some(
                 prepare_http_kv_inputs(
