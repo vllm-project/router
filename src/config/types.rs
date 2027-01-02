@@ -554,6 +554,11 @@ pub struct ProgramSchedulingConfig {
     pub dp_state_budget: Option<usize>,
     #[serde(default)]
     pub resume_solver_strategy: ResumeSolverStrategy,
+    /// Use closed-loop post-scrape delta accounting in TAO DP when the backend
+    /// has no waiting queue and KV usage is below 85%, avoiding 2x in-flight
+    /// double-counting while falling back to conservative accounting under congestion.
+    #[serde(default)]
+    pub tao_non_double_counting_accounting: bool,
     /// Input-token fact source used for admission, growth, and TTL cost.
     /// Defaults to `exact` with automatic verification and
     /// estimation fallback. `estimated` is a supported compatibility override;
@@ -780,6 +785,7 @@ impl Default for ProgramSchedulingConfig {
             dp_capacity_quantum: 512,
             dp_state_budget: default_dp_state_budget(),
             resume_solver_strategy: ResumeSolverStrategy::Dp,
+            tao_non_double_counting_accounting: false,
             token_count_mode: TokenCountMode::default(),
             token_count_model_pools: Vec::new(),
             token_count_verification_settlements: default_token_count_verification_settlements(),
@@ -846,6 +852,8 @@ struct ProgramSchedulingConfigInput {
     dp_state_budget: Option<usize>,
     #[serde(default)]
     resume_solver_strategy: ResumeSolverStrategy,
+    #[serde(default)]
+    tao_non_double_counting_accounting: bool,
     #[serde(default)]
     token_count_mode: TokenCountMode,
     #[serde(default)]
@@ -990,6 +998,7 @@ impl<'de> Deserialize<'de> for ProgramSchedulingConfig {
             dp_capacity_quantum: input.dp_capacity_quantum,
             dp_state_budget: input.dp_state_budget,
             resume_solver_strategy: input.resume_solver_strategy,
+            tao_non_double_counting_accounting: input.tao_non_double_counting_accounting,
             token_count_mode: input.token_count_mode,
             token_count_model_pools: input.token_count_model_pools,
             token_count_verification_settlements: input.token_count_verification_settlements,

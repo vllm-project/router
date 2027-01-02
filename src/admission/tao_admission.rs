@@ -62,17 +62,38 @@ impl Admission {
         Some(total.saturating_sub(available.floor() as usize))
     }
 
-    /// Conservative trial: some in-flight KV can be counted twice. Keep every
-    /// outstanding reservation until completion/cancellation rather than guess
-    /// whether an aggregate scrape includes that request's allocations.
+    /// Accounted KV tokens on `target`.
+    ///
+    /// Default TAO (`tao_non_double_counting_accounting == false`) keeps every
+    /// in-flight reservation added to `backend_unavailable_tokens` (2x conservative).
+    /// When `tao_non_double_counting_accounting == true`, uses closed-loop
+    /// post-observation delta accounting:
+    /// - When the backend has no waiting queue (`waiting_requests == 0`) and
+    ///   `kv_cache_usage < 0.85`, accounts `max(backend_unavailable + post_obs_debits, reserved)`
+    ///   so physical KV already reflected in the scrape is counted once, not twice.
+    /// - Under backend queueing (`waiting_requests > 0`) or high KV pressure
+    ///   (`kv_cache_usage >= 0.85`), falls back to conservative
+    ///   `backend_unavailable + reserved` so engine-queued waiters are never hidden.
     pub(super) fn tao_accounted_tokens(
         &self,
         state: &ProgramSchedulerState,
         target: &str,
     ) -> usize {
-        self.backend_unavailable_tokens(state, target)
-            .unwrap_or(0)
-            .saturating_add(self.tao_reserved_tokens(state, target))
+        let backend_unavailable = self.backend_unavailable_tokens(state, target).unwrap_or(0);
+        let reserved = self.tao_reserved_tokens(state, target);
+        let backend_congested = state.observations.get(target).is_some_and(|o| {
+            o.waiting_requests.unwrap_or(0) > 0 || o.kv_cache_usage.unwrap_or(0.0) >= 0.85
+        });
+        if !self.config.tao_non_double_counting_accounting || backend_congested {
+            return backend_unavailable.saturating_add(reserved);
+        }
+        let post_obs_debits = state
+            .observations
+            .get(target)
+            .map_or(0, |o| o.admitted_token_debits.max(0.0).ceil() as usize);
+        backend_unavailable
+            .saturating_add(post_obs_debits)
+            .max(reserved)
     }
 
     /// Reserve half the batch for earliest overdue requests; rotate the rest
@@ -174,6 +195,9 @@ impl Admission {
                 let decision = state.decisions.get_mut(&p).unwrap();
                 decision.tao_reserved_tokens = Some(cost);
                 decision.ttl_deadline = None;
+                if self.config.tao_non_double_counting_accounting {
+                    Self::adjust_usage(state, &target, cost as f64);
+                }
                 state.runtime.notify_front(&p);
             } else {
                 self.pause_idle(state, &p, ProgramPauseReason::CapacityRepair, now);
@@ -1074,5 +1098,51 @@ mod tests {
             st.decisions[next.program()].last_pause_reason,
             Some(ProgramPauseReason::CapacityRepair)
         );
+    }
+
+    #[test]
+    fn tao_non_double_counting_avoids_post_scrape_lockout_and_keeps_congestion_guard() {
+        let mut s = setup(&[1000]);
+        s.test_ledger_mut().config.tao_non_double_counting_accounting = true;
+        observe_usage(&s, "t0", 1000, Some(0.0));
+        let h = enqueue(&s, "big-agent", 600, "big-prefix");
+        s.test_ledger()
+            .schedule_waiting(&mut s.test_ledger().state.lock(), Instant::now());
+        let before_scrape = s
+            .test_ledger()
+            .tao_accounted_tokens(&s.test_ledger().state.lock(), "t0");
+        assert!((600..=602).contains(&before_scrape));
+
+        // After scrape reflects 60% KV usage with 0 waiters, post_obs_debits resets to 0.
+        // Accounted tokens stay ~600 (1x instead of 2x=1200), allowing a second 350-token request.
+        observe_usage(&s, "t0", 1000, Some(0.6));
+        let after_scrape = s
+            .test_ledger()
+            .tao_accounted_tokens(&s.test_ledger().state.lock(), "t0");
+        assert!((600..=602).contains(&after_scrape));
+        let h2 = enqueue(&s, "second-agent", 350, "other-prefix");
+        s.test_ledger()
+            .schedule_waiting(&mut s.test_ledger().state.lock(), Instant::now());
+        assert_eq!(
+            s.test_ledger()
+                .state
+                .lock()
+                .runtime
+                .view(h2.program())
+                .unwrap()
+                .state,
+            ProgramState::Active
+        );
+
+        // Once KV usage hits >=85% (congestion), accounting falls back to conservative 2x guard.
+        observe_usage(&s, "t0", 1000, Some(0.86));
+        let congested = s
+            .test_ledger()
+            .tao_accounted_tokens(&s.test_ledger().state.lock(), "t0");
+        assert!(
+            congested > 1500,
+            "expected conservative sum under >=85% KV, got {congested}"
+        );
+        let _ = h;
     }
 }

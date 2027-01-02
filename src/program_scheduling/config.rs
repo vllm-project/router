@@ -50,6 +50,7 @@ pub struct ProgramSchedulerConfig {
     pub dp_capacity_quantum: usize,
     pub dp_state_budget: Option<usize>,
     pub resume_solver_strategy: crate::config::ResumeSolverStrategy,
+    pub tao_non_double_counting_accounting: bool,
     /// Required destination-over-source headroom in complete Program contexts.
     pub cross_rank_headroom_ratio: f64,
     /// Initial Program generation binding policy.
@@ -107,6 +108,7 @@ impl Default for ProgramSchedulerConfig {
             dp_capacity_quantum: 512,
             dp_state_budget: crate::config::types::default_dp_state_budget(),
             resume_solver_strategy: crate::config::ResumeSolverStrategy::Dp,
+            tao_non_double_counting_accounting: false,
             cross_rank_headroom_ratio: 1.2,
             binding_strategy: ProgramBindingStrategy::ConsistentHash,
             hash_virtual_nodes: 160,
@@ -190,6 +192,7 @@ impl ProgramSchedulerConfig {
             dp_capacity_quantum: config.dp_capacity_quantum,
             dp_state_budget: config.dp_state_budget,
             resume_solver_strategy: config.resume_solver_strategy,
+            tao_non_double_counting_accounting: config.tao_non_double_counting_accounting,
             cross_rank_headroom_ratio: config.cross_rank_headroom_ratio,
             binding_strategy: config.binding_strategy,
             hash_virtual_nodes: config.hash_virtual_nodes,
