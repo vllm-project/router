@@ -63,6 +63,7 @@ impl Router {
             request_body,
             traffic,
             outcome,
+            queue_full,
         } = dispatch;
         if crate::backend::is_grpc_url(worker_url) {
             // gRPC workers currently support only the chat and completions
@@ -303,6 +304,7 @@ impl Router {
         };
         if refused {
             outcome.take();
+            *queue_full = true;
         }
 
         let status = StatusCode::from_u16(res.status().as_u16())
@@ -694,6 +696,11 @@ impl Router {
         .await
         {
             Ok(response) => {
+                let (response, refused) = if program_completion.is_none() {
+                    detect_refusal(response).await
+                } else {
+                    (response, false)
+                };
                 let status = response.status();
                 let kv_attempt = load.response_observation(
                     status,
@@ -724,6 +731,9 @@ impl Router {
                 // requests can return 304 without a worker failure.
                 let outcome = if status.is_success() {
                     Some(outcome)
+                } else if refused {
+                    self.full_queues.mark(worker.url());
+                    None
                 } else {
                     outcome.record(status == StatusCode::NOT_MODIFIED || status.is_client_error());
                     None

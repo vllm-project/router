@@ -147,6 +147,9 @@ struct TypedDispatch<'a> {
     /// Taken when the response body will report the outcome; otherwise the
     /// caller records it from the status.
     outcome: &'a mut Option<runtime::WorkerOutcome>,
+    /// Set when the worker refused the request because its queue is full. Then
+    /// there is no outcome to record.
+    queue_full: &'a mut bool,
 }
 
 /// Lowercase name of the header that carries the router-selected DP rank.
@@ -167,6 +170,7 @@ pub struct Router {
     api_key: Option<String>,
     retry_config: RetryConfig,
     circuit_breaker_config: CircuitBreakerConfig,
+    full_queues: overload::FullQueues,
     kv_aware_session_affinity_ttl_secs: Option<u64>,
     completion_history: Option<HistoryPlugin>,
     prefix_preparation_timeout: Duration,
@@ -747,6 +751,7 @@ impl Router {
             api_key: ctx.router_config.api_key.clone(),
             retry_config: ctx.router_config.effective_retry_config(),
             circuit_breaker_config: core_cb_config,
+            full_queues: Default::default(),
             kv_aware_session_affinity_ttl_secs: ctx
                 .router_config
                 .kv_aware_session_affinity_ttl_secs,
@@ -1919,6 +1924,7 @@ impl Router {
                         worker.url(),
                     )
                 });
+                let mut queue_full = false;
                 let mut outcome = Some(
                     self.worker_outcome(worker.clone())
                         .with_tool_chat_prefix(tool_chat_prefix),
@@ -1939,6 +1945,7 @@ impl Router {
                             request_body: injected_body.clone(),
                             traffic: UserTraffic::begin(worker.as_ref()),
                             outcome: &mut outcome,
+                            queue_full: &mut queue_full,
                         },
                         program_completion,
                     )
@@ -1946,11 +1953,10 @@ impl Router {
                     .await;
 
                 let status = response.status();
-                // Only a full queue takes the outcome of an error.
-                if !status.is_success() && outcome.is_none() {
+                if queue_full {
                     placement.avoid_full_queue(worker.clone());
-                } else {
-                    placement.allow_full_queues();
+                } else if !status.is_success() {
+                    placement.avoid_after_refusal(worker.clone());
                 }
                 if response
                     .extensions()
@@ -2944,16 +2950,24 @@ impl RouterTrait for Router {
             routing_model,
             model_id,
         );
+        // Avoid workers whose queue was full a moment ago, if there are others.
+        // There is no retry here.
+        let full = self.full_queues.among(&workers);
+        let rest = overload::without(&workers, &full).filter(|_| !full.is_empty());
+        let usable = match &rest {
+            Some(rest) if self.program_scheduler.is_none() => rest,
+            _ => &workers,
+        };
         let http_inputs = if *method == Method::POST
             && (kv_ops.is_some() || policy.needs_cache_routing_key())
             && !keys.kv.as_ref().is_some_and(|key| {
-                kv_ops.is_some_and(|ops| ops.has_affinity(&workers, lora_name, cache_salt, key))
+                kv_ops.is_some_and(|ops| ops.has_affinity(usable, lora_name, cache_salt, key))
             }) {
             Some(
                 prepare_http_kv_inputs(
                     &self.client,
                     &self.worker_registry,
-                    &workers,
+                    usable,
                     headers,
                     &body,
                     path,
@@ -2995,6 +3009,7 @@ impl RouterTrait for Router {
             None
         };
         let request = RegularRequest {
+            retry: false,
             history: None,
             policy: policy.as_ref(),
             model_id,
@@ -3004,6 +3019,12 @@ impl RouterTrait for Router {
             affinity_key: keys.kv.as_ref(),
             cache_read_fallback,
         };
+        let (candidates, excluded) = overload::candidates(
+            &workers,
+            rest.as_deref(),
+            &[],
+            kv_ops.is_some() || pin.is_some(),
+        );
         let destination = match &program_completion {
             Some(completion) => Destination::Program {
                 target: &completion.dispatch().target_id,
@@ -3011,8 +3032,8 @@ impl RouterTrait for Router {
                 expected_model: None,
             },
             None => Destination::Native {
-                workers: &workers,
-                excluded: &[],
+                workers: candidates,
+                excluded: &excluded,
                 pin: pin.as_deref(),
                 session: keys.session.as_deref(),
             },

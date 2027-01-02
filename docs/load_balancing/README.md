@@ -339,6 +339,7 @@ A session is pinned per model. An agent or thread id sent with the session (`X-C
 | Later turn, `soft`, pin below fair share | The pinned worker |
 | Later turn, `soft`, pin at or above fair share | `--policy` places again; the pin moves if that pick leaves the worker |
 | Later turn after the pin expired, or after its worker became unhealthy or left | `--policy` picks again, and the pin moves |
+| Any turn less than a second after the pinned worker refused a request because its queue was full, regular router | Another worker if there is one; the pin stays where it was |
 | Retry of a failed turn, regular router | Another worker when one is healthy; the pin stays where it was |
 | No session id | `--policy`; no pin is created |
 
