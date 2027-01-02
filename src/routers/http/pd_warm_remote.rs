@@ -710,7 +710,17 @@ async fn gate_response(
             response, None,
         )));
     }
-    let headers = header_utils::preserve_response_headers(response.headers());
+    let mut headers = header_utils::preserve_response_headers(response.headers());
+    if streaming
+        && matches!(
+            response.version(),
+            http::Version::HTTP_2 | http::Version::HTTP_3
+        )
+    {
+        // The promised byte count does not mean the stream ended. Keep the
+        // downstream body polling until upstream EOF or a late reset.
+        headers.remove(http::header::CONTENT_LENGTH);
+    }
     let mut stream: ByteStream = Box::pin(response.bytes_stream());
     let mut prefix = Vec::new();
     let mut offset = 0;
@@ -1139,6 +1149,72 @@ mod tests {
 
     fn decode_worker() -> Arc<dyn Worker> {
         Arc::new(BasicWorker::new("http://d".into(), WorkerType::Decode))
+    }
+
+    #[tokio::test]
+    async fn http2_warm_response_waits_for_transport_completion() {
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio::sync::Notify;
+
+        const WIRE: &[u8] = b"data: {\"choices\":[{\"text\":\"output\"}]}\n\ndata: [DONE]\n\n";
+        let reset = Arc::new(Notify::new());
+        let reset_from_client = reset.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (conn, _) = listener.accept().await.unwrap();
+            let service = hyper::service::service_fn(move |_| {
+                let reset = reset.clone();
+                async move {
+                    let data = futures_util::stream::iter([Ok(Bytes::from_static(WIRE))]);
+                    let late_error = futures_util::stream::once(async move {
+                        reset.notified().await;
+                        Err(std::io::Error::other(
+                            "Decode reset after its last data frame",
+                        ))
+                    });
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .header(http::header::CONTENT_LENGTH, WIRE.len())
+                            .body(Body::from_stream(data.chain(late_error)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(conn), service)
+                .await;
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .http2_prior_knowledge()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.version(), http::Version::HTTP_2);
+        let GateOutcome::Ready(response) = gate_response(response, true, 1024, 1024).await.unwrap()
+        else {
+            panic!("expected the first output to pass the gate");
+        };
+        let retained_length = response
+            .headers()
+            .contains_key(http::header::CONTENT_LENGTH);
+        let mut body = response.into_body().into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap(), WIRE);
+        reset_from_client.notify_one();
+        assert!(
+            body.next().await.unwrap().is_err(),
+            "expected an upstream reset"
+        );
+        server.abort();
+        assert!(
+            !retained_length,
+            "downstream must keep polling after the last byte to settle the turn"
+        );
     }
 
     #[test]

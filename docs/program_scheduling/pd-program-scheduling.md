@@ -199,6 +199,10 @@ Rules enforced by the Router:
 
 ## Engine and client contract for warm remote reuse
 
+For HTTP Completions, a choice ending in `abort` or `error` fails the turn even
+when the worker returns HTTP 200 and closes the stream with `[DONE]`. The next
+turn cannot reuse a KV candidate from that response.
+
 - `/v1/completions` requests must use token-id prompts with `return_token_ids: true`, `n=1`, `best_of=1`.
 - Streaming requests must also set `stream_options.include_usage=true`: the completed turn is fenced against the reported completion-token count, so without the final usage chunk no candidate is published (counted as `missing_usage`).
 - Chat-completion requests keep the cold Program path.
