@@ -3226,30 +3226,71 @@ async fn an_avoided_worker_gets_no_render_call() {
         "balance_rel_threshold": 1.5, "eviction_interval_secs": 60, "max_tree_size": 1000
     }))
     .unwrap();
-    for policy in [None, Some(cache_aware)] {
+    let body = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
+    let request: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+    let path = "/v1/chat/completions";
+    for (policy, transparent, scheduler) in [
+        (None, false, false),
+        (None, true, false),
+        (None, true, true),
+        (Some(cache_aware.clone()), false, false),
+        (Some(cache_aware), true, false),
+    ] {
         let ids = vec![1, 2, 3, 4, 5, 6];
         let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
         if let Some(policy) = policy {
             fixture.router.policy_registry = Arc::new(PolicyRegistry::new(policy));
         }
-        let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
-            "messages": [{"role": "user", "content": "hello"}]
-        }))
-        .unwrap();
+        if scheduler {
+            let config = ProgramSchedulerConfig::default();
+            fixture.router.program_scheduler = Some(Arc::new(ProgramScheduler::new(config)));
+        }
         for avoided in [0, 1] {
             fixture.router.full_queues = Default::default();
             let url = fixture.workers[avoided].url();
             fixture.router.full_queues.mark(url);
             fixture.calls.lock().clear();
-            let response = fixture
-                .router
-                .route_typed_request(None, &request, "/v1/chat/completions", None)
-                .await;
+            let router = &fixture.router;
+            let response = if transparent {
+                router
+                    .route_transparent(None, path, &Method::POST, body.clone())
+                    .await
+            } else {
+                router.route_typed_request(None, &request, path, None).await
+            };
             assert_eq!(selected_http_worker(response).await, 1 - avoided);
             let calls = fixture.calls.lock();
             assert!(calls.iter().any(|(_, path, _)| path.ends_with("/render")));
             assert!(calls.iter().all(|(worker, _, _)| *worker != avoided));
         }
+    }
+}
+
+/// The scheduler can bind a Program to any worker, so its inputs are prepared for
+/// all of them, also for one that other requests avoid.
+#[tokio::test]
+async fn a_transparent_program_still_prepares_every_worker() {
+    let ids = vec![1, 2, 3, 4, 5, 6];
+    let mut fixture = http_kv_fixture([vec![ids.clone()], vec![ids]], 0, true).await;
+    let config = ProgramSchedulerConfig::default();
+    fixture.router.program_scheduler = Some(Arc::new(ProgramScheduler::new(config)));
+    let url = fixture.workers[0].url();
+    fixture.router.full_queues.mark(url);
+    let body = serde_json::json!({
+        "messages": [{"role": "user", "content": "hello"}],
+        "vllm_xargs": {"agentic_context": {"program_id": "p", "expected_resume": false}}
+    });
+    let response = fixture
+        .router
+        .route_transparent(None, "/v1/chat/completions", &Method::POST, body)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let calls = fixture.calls.lock();
+    for index in [0, 1] {
+        let rendered = |(worker, path, _): &(usize, String, serde_json::Value)| {
+            *worker == index && path.ends_with("/render")
+        };
+        assert!(calls.iter().any(rendered), "{index}");
     }
 }
 

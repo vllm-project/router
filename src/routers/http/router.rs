@@ -1035,6 +1035,26 @@ impl Router {
         .await
     }
 
+    /// Whether the scheduler will bind this request to a worker. A request with a
+    /// broken identity counts as one, because admission rejects it.
+    fn is_program_request(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: &serde_json::Value,
+        model_id: Option<&str>,
+    ) -> bool {
+        self.program_scheduler.as_ref().is_some_and(|scheduler| {
+            let model_pool = self.resolved_program_model_pool(model_id);
+            let identity = ProgramIdentity::from_request_with_enable_key(
+                headers,
+                Some(body),
+                Some(&model_pool.scheduler_key),
+                scheduler.enable_key(),
+            );
+            !matches!(identity, Ok(None))
+        })
+    }
+
     async fn acquire_program_completion_from_payload(
         &self,
         headers: Option<&HeaderMap>,
@@ -2955,7 +2975,7 @@ impl RouterTrait for Router {
         let full = self.full_queues.among(&workers);
         let rest = overload::without(&workers, &full).filter(|_| !full.is_empty());
         let usable = match &rest {
-            Some(rest) if self.program_scheduler.is_none() => rest,
+            Some(rest) if !self.is_program_request(headers, &body, model_id) => rest,
             _ => &workers,
         };
         let http_inputs = if *method == Method::POST
