@@ -56,6 +56,12 @@ impl PdRuntime {
                 &mut profiling,
             )
             .await;
+        // An early return can stop the attempt before Decode headers arrive.
+        let status = match &result {
+            Ok(response) => response.status(),
+            Err(error) => error.status(),
+        };
+        metrics.handoff.finish(HandoffOutcome::status(status));
         if let Some(observer) = attempt.kv_observation() {
             match &result {
                 Err(PdDispatchError::Classified(PdRequestError::ProgramQueueTimeout)) => {}
@@ -334,7 +340,10 @@ impl PdRuntime {
         })
         .await;
         let prefill_response = match prepared {
-            Ok(prepared) => prepared.send().instrument(dispatch).await,
+            Ok(prepared) => {
+                request_metrics.handoff.start();
+                prepared.send().instrument(dispatch).await
+            }
             Err(error) => {
                 self.profiler
                     .stop_detached(&prefill_base_url, profiling.prefill.take());
@@ -352,6 +361,9 @@ impl PdRuntime {
             .await?;
         let prefill_response_json: Value = serde_json::from_slice(&prefill_bytes)
             .map_err(|_| PdRequestError::protocol(PdPhase::Prefill))?;
+        request_metrics
+            .handoff
+            .prefill(path, &prefill_response_json);
         if self.missing_mooncake_v2_handoff(&prefill_response_json) {
             // Keep the existing backend-error observation and skip Decode.
             request_metrics.record();
@@ -614,7 +626,8 @@ impl PdRuntime {
         merge_logprobs: bool,
         attempt: &PdAttempt,
         profiling: &mut RequestProfiling,
-    ) -> Result<(Option<Value>, reqwest::Response), PdDispatchError>
+        (path, handoff): (&str, &mut crate::routers::http::pd_handoff::Handoff),
+    ) -> Result<(Option<Value>, reqwest::Result<reqwest::Response>), PdDispatchError>
     where
         F: std::future::Future<Output = reqwest::Result<reqwest::Response>> + Send + 'static,
     {
@@ -631,12 +644,25 @@ impl PdRuntime {
                     let profiler = self.profiler.clone();
                     let generation = profiling.prefill.take();
                     let url = prefill_base.to_owned();
+                    let path = path.to_owned();
+                    let mut handoff = std::mem::take(handoff);
+                    let mut outcome = match &result {
+                        Ok(response) => HandoffOutcome::status(response.status()),
+                        Err(error) => HandoffOutcome::transport(error),
+                    };
                     attempt.drain_leg(Stage::Prefill, async move {
-                        drop(p.await);
+                        // Decode's response can reach the client before the
+                        // drain observes an explicit failure in Prefill's body.
+                        if let Ok(bytes) = p.await {
+                            match mooncake_prefill_fields(&bytes, false) {
+                                Ok(reply) => handoff.prefill(&path, &reply),
+                                Err(_) => outcome = HandoffOutcome::Failed,
+                            }
+                        }
+                        handoff.finish(outcome);
                         profiler.stop(&url, generation).await;
                     });
-                    return result.map(|response| (None, response))
-                        .map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e).into());
+                    return Ok((None, result));
                 }
                 (p.await, Some(result))
             }
@@ -654,12 +680,7 @@ impl PdRuntime {
             }
         };
         match validated {
-            Ok(json) => {
-                let response = decode_result
-                    .await
-                    .map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e))?;
-                Ok((Some(json), response))
-            }
+            Ok(json) => Ok((Some(json), decode_result.await)),
             Err(error) => {
                 let profiler = self.profiler.clone();
                 let generation = profiling.decode.take();
@@ -770,6 +791,7 @@ impl PdRuntime {
                 return Err(error.into());
             }
         };
+        request_metrics.handoff.start();
         attempt.begin_decode();
         let prefill_permit = program_prefill.and_then(|program| program.permit);
         let result = if self.kv_connector == KvConnector::Mooncake {
@@ -780,6 +802,7 @@ impl PdRuntime {
                     && needs_logprobs_merge(&decode_request),
                 &attempt,
                 profiling,
+                (path, &mut request_metrics.handoff),
             )
             .await
         } else {
@@ -798,6 +821,18 @@ impl PdRuntime {
                 .await
                 .map(|(bytes, response)| (serde_json::from_slice::<Value>(&bytes).ok(), response))
         };
+        let result = result.and_then(|(json, decode)| {
+            // Mooncake requires Prefill JSON. Push acknowledgements are optional.
+            if let Some(reply) = json
+                .as_ref()
+                .filter(|reply| self.kv_connector == KvConnector::Mooncake || reply.is_object())
+            {
+                request_metrics.handoff.prefill(path, reply);
+            }
+            let response =
+                decode.map_err(|err| PdRequestError::from_reqwest(PdPhase::Decode, err))?;
+            Ok((json, response))
+        });
         // E/P/D always gates Decode errors on Prefill. Mooncake overlap is static only.
         let decode_failed = matches!(&result, Err(PdDispatchError::Classified(e)) if matches!(e.phase(), Some(PdPhase::Decode)));
         // Disarm only after the join: a client that leaves while Decode has

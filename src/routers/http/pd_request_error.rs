@@ -468,6 +468,13 @@ impl From<PdRequestError> for PdDispatchError {
     }
 }
 impl PdDispatchError {
+    pub(super) fn status(&self) -> StatusCode {
+        match self {
+            Self::Classified(error) => error.status(),
+            Self::Http { response, .. } => response.status(),
+        }
+    }
+
     pub(super) fn http(phase: PdPhase, response: reqwest::Response) -> Self {
         Self::Http {
             phase,
@@ -512,10 +519,11 @@ pub(super) fn records_legacy_request(error: &PdRequestError) -> bool {
 /// Poll both legs, but Prefill's complete validation gates the response. If D
 /// completes first its response is held (backpressure, no output buffering).
 /// Dropping this future drops both sends; P failure immediately drops pending D.
+/// Keep a successful Prefill body available even if Decode failed.
 pub(super) async fn prefill_first<P, D, T>(
     prefill: P,
     decode: D,
-) -> Result<(T, reqwest::Response), PdDispatchError>
+) -> Result<(T, reqwest::Result<reqwest::Response>), PdDispatchError>
 where
     P: Future<Output = Result<T, PdDispatchError>>,
     D: Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -523,15 +531,8 @@ where
     tokio::pin!(prefill, decode);
     tokio::select! {
         biased;
-        p = &mut prefill => {
-            let p = p?;
-            let d = decode.await.map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e))?;
-            Ok((p, d))
-        }
-        d = &mut decode => {
-            let p = prefill.await?;
-            Ok((p, d.map_err(|e| PdRequestError::from_reqwest(PdPhase::Decode, e))?))
-        }
+        p = &mut prefill => Ok((p?, decode.await)),
+        d = &mut decode => Ok((prefill.await?, d)),
     }
 }
 
@@ -541,6 +542,7 @@ pub(super) struct RequestMetrics<'a> {
     route: &'a str,
     start: std::time::Instant,
     recorded: bool,
+    pub(super) handoff: super::pd_handoff::Handoff,
 }
 impl<'a> RequestMetrics<'a> {
     pub(super) fn new(route: &'a str) -> Self {
@@ -548,6 +550,7 @@ impl<'a> RequestMetrics<'a> {
             route,
             start: std::time::Instant::now(),
             recorded: false,
+            handoff: Default::default(),
         }
     }
     /// Returns true only for the first observation. Response-body failures

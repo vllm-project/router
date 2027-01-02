@@ -27,6 +27,7 @@ struct VerifiedPair<'a> {
     pe: EngineIdentity,
     de: EngineIdentity,
     revision: u64,
+    handoff_metric: Handoff,
 }
 
 #[derive(Debug)]
@@ -319,7 +320,7 @@ impl VerifiedPair<'_> {
 
     #[allow(clippy::result_large_err)]
     async fn read(
-        &self,
+        &mut self,
         dispatch: &ProgramDispatch,
         params: Option<&Value>,
     ) -> Result<Value, PrefillError> {
@@ -333,13 +334,14 @@ impl VerifiedPair<'_> {
             params,
             &self.remote.config,
             self.runtime.queue_deadline(dispatch),
+            &mut self.handoff_metric,
         )
         .await
     }
 
     /// Initial remote work and local fallback have exactly the same P→D contract.
     async fn handoff(
-        &self,
+        &mut self,
         attempt: &PdAttempt,
         dispatch: &ProgramDispatch,
         route: PdPath,
@@ -393,7 +395,7 @@ impl VerifiedPair<'_> {
     }
 
     async fn decode(
-        &self,
+        &mut self,
         attempt: &PdAttempt,
         dispatch: &ProgramDispatch,
         route: PdPath,
@@ -442,6 +444,11 @@ impl VerifiedPair<'_> {
         attempt.begin_decode();
         let response = crate::otel_http::send_request(request)
             .await
+            .inspect(|response| {
+                self.handoff_metric
+                    .finish(HandoffOutcome::status(response.status()))
+            })
+            .inspect_err(|error| self.handoff_metric.finish(HandoffOutcome::transport(error)))
             .map_err(|_| TurnError::Message("PD decode transport failure".into()))?;
         match gate_response(
             response,
@@ -509,7 +516,8 @@ impl WarmRequest<'_> {
                 return WarmOutcome::Declined;
             }
         };
-        let pair = VerifiedPair {
+        let mut pair = VerifiedPair {
+            handoff_metric: Handoff::default(),
             runtime,
             remote: &warm_remote,
             input: &self,
@@ -615,6 +623,7 @@ impl WarmRequest<'_> {
                     Ok(_) | Err(PrefillError::QueueTimeout) => false,
                 };
             if retry {
+                pair.handoff_metric.finish(HandoffOutcome::Failed);
                 drop(response);
                 if let Err(error) = pair.check_start(&dispatch, false).await {
                     return WarmOutcome::Rejected(error);
@@ -635,6 +644,8 @@ impl WarmRequest<'_> {
             pair.handoff(&attempt, &dispatch, plan.route, response, permit)
                 .await
         };
+        // Metadata or epoch validation can stop a handoff before Decode.
+        pair.handoff_metric.finish(HandoffOutcome::Failed);
         // Local prefill is over at the first generated output. D load and
         // the independent execution permit follow the response body.
         drop(plan.local_permit.take());
